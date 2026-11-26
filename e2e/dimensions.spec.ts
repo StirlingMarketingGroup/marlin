@@ -33,7 +33,7 @@ test.describe('Image Dimensions Display', () => {
 
   test('should display image dimensions on initial load', async ({ page }) => {
     // Ensure we're in grid view so dimensions are rendered with thumbnails
-    await page.keyboard.press('ControlOrMeta+1');
+    await page.keyboard.press('Control+1');
     await expect(page.locator('[data-testid="file-grid"]')).toBeVisible({ timeout: 5000 });
 
     // Look for the dimension text (1920×1080 for image.png)
@@ -48,7 +48,7 @@ test.describe('Image Dimensions Display', () => {
 
   test('should preserve image dimensions after page reload', async ({ page }, testInfo) => {
     // Ensure we're in grid view so dimensions are rendered with thumbnails
-    await page.keyboard.press('ControlOrMeta+1');
+    await page.keyboard.press('Control+1');
     await expect(page.locator('[data-testid="file-grid"]')).toBeVisible({ timeout: 5000 });
 
     // First verify dimensions are visible
@@ -88,7 +88,7 @@ test.describe('Image Dimensions Display', () => {
     console.log('[Test] Files visible after reload');
 
     // Ensure grid view after reload (preferences may not persist in mock mode)
-    await page.keyboard.press('ControlOrMeta+1');
+    await page.keyboard.press('Control+1');
     await expect(page.locator('[data-testid="file-grid"]')).toBeVisible({ timeout: 5000 });
 
     // Take screenshot after reload (stored with test artifacts)
@@ -104,7 +104,7 @@ test.describe('Image Dimensions Display', () => {
   test('should show dimensions in grid view', async ({ page }, testInfo) => {
     // Make sure we're in grid view (thumbnail view)
     // The dimensions should be displayed below the file name
-    await page.keyboard.press('ControlOrMeta+1');
+    await page.keyboard.press('Control+1');
     await expect(page.locator('[data-testid="file-grid"]')).toBeVisible({ timeout: 5000 });
 
     // Wait for thumbnail to load (uses the mock request_thumbnail)

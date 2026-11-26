@@ -3068,29 +3068,36 @@ pub async fn paste_items_to_location(
                         op.map(|()| Some(dest_raw))
                     }
                 }
+                // These uploads take one file. A folder waits for its provider to move onto
+                // its mount (decision 0009, choice 11).
+                ("file", "gdrive" | "smb" | "sftp")
+                    if !Path::new(&source_location.to_path_string()).is_file() =>
+                {
+                    Err(if Path::new(&source_location.to_path_string()).is_dir() {
+                        "A folder cannot be copied or moved to a remote location yet. Copy or move the files inside it instead.".to_string()
+                    } else {
+                        format!("{name} is missing or is not a file")
+                    })
+                }
                 ("file", "gdrive") => {
                     let email = dest_location
                         .authority()
                         .ok_or_else(|| "Google Drive destination missing account".to_string())?;
                     let folder_id = get_folder_id_by_path(email, dest_location.path()).await?;
                     let local_path = PathBuf::from(source_location.to_path_string());
-                    if !local_path.exists() || !local_path.is_file() {
-                        Ok(None)
-                    } else {
-                        upload_file_to_gdrive(email, &local_path, &folder_id, &name).await?;
-                        let dest_raw = join_dest_raw(&dest_scheme, &dest_dir_raw, &name);
-                        if is_cut {
-                            match remove_uploaded_source(&local_path) {
-                                Ok(true) => {
-                                    links_kept += 1;
-                                    kept_paths.push(dest_raw.clone());
-                                }
-                                Err(e) => last_error = Some(e),
-                                Ok(false) => {}
+                    upload_file_to_gdrive(email, &local_path, &folder_id, &name).await?;
+                    let dest_raw = join_dest_raw(&dest_scheme, &dest_dir_raw, &name);
+                    if is_cut {
+                        match remove_uploaded_source(&local_path) {
+                            Ok(true) => {
+                                links_kept += 1;
+                                kept_paths.push(dest_raw.clone());
                             }
+                            Err(e) => last_error = Some(e),
+                            Ok(false) => {}
                         }
-                        Ok(Some(dest_raw))
                     }
+                    Ok(Some(dest_raw))
                 }
                 ("gdrive", "file") => {
                     let Some(dest_dir) = dest_dir_path.as_ref() else {
@@ -3378,38 +3385,34 @@ pub async fn paste_items_to_location(
                     )?;
 
                     let local_path = PathBuf::from(source_location.to_path_string());
-                    if !local_path.exists() || !local_path.is_file() {
-                        Ok(None)
-                    } else {
-                        let name_clone = name.clone();
-                        let local_path_for_task = local_path.clone();
+                    let name_clone = name.clone();
+                    let local_path_for_task = local_path.clone();
 
-                        let uploaded_name =
-                            tokio::task::spawn_blocking(move || -> Result<String, String> {
-                                crate::locations::smb::upload_file_to_smb(
-                                    &local_path_for_task,
-                                    &hostname,
-                                    &share,
-                                    &dir_path,
-                                    &name_clone,
-                                )
-                            })
-                            .await
-                            .map_err(|e| format!("Task failed: {e}"))??;
+                    let uploaded_name =
+                        tokio::task::spawn_blocking(move || -> Result<String, String> {
+                            crate::locations::smb::upload_file_to_smb(
+                                &local_path_for_task,
+                                &hostname,
+                                &share,
+                                &dir_path,
+                                &name_clone,
+                            )
+                        })
+                        .await
+                        .map_err(|e| format!("Task failed: {e}"))??;
 
-                        let dest_raw = join_dest_raw(&dest_scheme, &dest_dir_raw, &uploaded_name);
-                        if is_cut {
-                            match remove_uploaded_source(&local_path) {
-                                Ok(true) => {
-                                    links_kept += 1;
-                                    kept_paths.push(dest_raw.clone());
-                                }
-                                Err(e) => last_error = Some(e),
-                                Ok(false) => {}
+                    let dest_raw = join_dest_raw(&dest_scheme, &dest_dir_raw, &uploaded_name);
+                    if is_cut {
+                        match remove_uploaded_source(&local_path) {
+                            Ok(true) => {
+                                links_kept += 1;
+                                kept_paths.push(dest_raw.clone());
                             }
+                            Err(e) => last_error = Some(e),
+                            Ok(false) => {}
                         }
-                        Ok(Some(dest_raw))
                     }
+                    Ok(Some(dest_raw))
                 }
                 #[cfg(target_os = "windows")]
                 ("file", "smb") => Err("SMB support is not available on Windows".to_string()),
@@ -3490,31 +3493,27 @@ pub async fn paste_items_to_location(
                         crate::locations::sftp::parse_sftp_url(dest_location.raw())?;
 
                     let local_path = PathBuf::from(source_location.to_path_string());
-                    if !local_path.exists() || !local_path.is_file() {
-                        Ok(None)
-                    } else {
-                        let uploaded_name = crate::locations::sftp::upload_file_to_sftp(
-                            &local_path,
-                            &sftp_host,
-                            sftp_port,
-                            &sftp_dir_path,
-                            &name,
-                        )
-                        .await?;
+                    let uploaded_name = crate::locations::sftp::upload_file_to_sftp(
+                        &local_path,
+                        &sftp_host,
+                        sftp_port,
+                        &sftp_dir_path,
+                        &name,
+                    )
+                    .await?;
 
-                        let dest_raw = join_dest_raw(&dest_scheme, &dest_dir_raw, &uploaded_name);
-                        if is_cut {
-                            match remove_uploaded_source(&local_path) {
-                                Ok(true) => {
-                                    links_kept += 1;
-                                    kept_paths.push(dest_raw.clone());
-                                }
-                                Err(e) => last_error = Some(e),
-                                Ok(false) => {}
+                    let dest_raw = join_dest_raw(&dest_scheme, &dest_dir_raw, &uploaded_name);
+                    if is_cut {
+                        match remove_uploaded_source(&local_path) {
+                            Ok(true) => {
+                                links_kept += 1;
+                                kept_paths.push(dest_raw.clone());
                             }
+                            Err(e) => last_error = Some(e),
+                            Ok(false) => {}
                         }
-                        Ok(Some(dest_raw))
                     }
+                    Ok(Some(dest_raw))
                 }
                 ("gdrive", "sftp") => {
                     let email = source_location
@@ -6991,15 +6990,13 @@ pub fn show_native_context_menu(
         .build(&app)
         .map_err(|e| e.to_string())?;
 
-        let copy_files_item = MenuItemBuilder::with_id("menu:copy_files", "Copy")
-            .enabled(!has_directory_selection)
+        let copy_files_item = MenuItemBuilder::with_id("ctx:copy_files", "Copy")
             .build(&app)
             .map_err(|e| e.to_string())?;
-        let cut_files_item = MenuItemBuilder::with_id("menu:cut_files", "Cut")
-            .enabled(!has_directory_selection)
+        let cut_files_item = MenuItemBuilder::with_id("ctx:cut_files", "Cut")
             .build(&app)
             .map_err(|e| e.to_string())?;
-        let paste_files_item = MenuItemBuilder::with_id("menu:paste_files", "Paste")
+        let paste_files_item = MenuItemBuilder::with_id("ctx:paste_files", "Paste")
             .enabled(paste_enabled)
             .build(&app)
             .map_err(|e| e.to_string())?;
@@ -7112,7 +7109,7 @@ pub fn show_native_context_menu(
         let new_folder_item = MenuItemBuilder::with_id("menu:new_folder", "New Folder")
             .build(&app)
             .map_err(|e| e.to_string())?;
-        let paste_files_item = MenuItemBuilder::with_id("menu:paste_files", "Paste")
+        let paste_files_item = MenuItemBuilder::with_id("ctx:paste_files", "Paste")
             .enabled(paste_enabled)
             .build(&app)
             .map_err(|e| e.to_string())?;

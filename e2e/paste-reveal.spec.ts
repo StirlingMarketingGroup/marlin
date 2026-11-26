@@ -70,7 +70,7 @@ test.describe('Pasting reveals the new files', () => {
       await openBigFolder(page, view);
       await copyFiles(page, [`${MOCK_HOME_DIR}/Documents/notes.txt`]);
 
-      await page.keyboard.press('ControlOrMeta+v');
+      await page.keyboard.press('Control+v');
 
       await expect(item(page, 'notes.txt')).toHaveClass(/bg-accent-selected/);
       await expect(item(page, 'notes.txt')).toBeInViewport();
@@ -89,7 +89,7 @@ test.describe('Pasting reveals the new files', () => {
       `${MOCK_HOME_DIR}/Documents/dir-300a`,
     ]);
 
-    await page.keyboard.press('ControlOrMeta+v');
+    await page.keyboard.press('Control+v');
 
     await expect(item(page, 'dir-300a')).toHaveClass(/bg-accent-selected/);
     await expect(item(page, 'dir-300a')).toBeInViewport();

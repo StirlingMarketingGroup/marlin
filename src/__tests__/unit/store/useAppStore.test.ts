@@ -77,6 +77,10 @@ describe('useAppStore', () => {
       directoryPreferences: {},
       files: [],
       selectedFiles: [],
+      clipboardMode: null,
+      clipboardPaths: [],
+      clipboardPathsSet: new Set(),
+      clipboardTempPaths: [],
       pendingReveal: undefined,
       loading: false,
       pathHistory: ['/test'],
@@ -2410,7 +2414,7 @@ describe('useAppStore', () => {
     });
   });
 
-  describe('copySelectedFiles', () => {
+  describe('putSelectionOnClipboard', () => {
     it('shows why a copy failed', async () => {
       const entry = fileItem({
         name: 'b.iso',
@@ -2423,33 +2427,134 @@ describe('useAppStore', () => {
           : Promise.resolve(undefined)
       );
 
-      await useAppStore.getState().copySelectedFiles();
+      await useAppStore.getState().putSelectionOnClipboard('copy');
 
       expect(useToastStore.getState().toasts.map((item) => item.message)).toContain(
-        'Failed to copy files to clipboard: Archive entry too large'
+        'Failed to copy to the clipboard: Archive entry too large'
       );
     });
-  });
 
-  describe('cutSelectedFiles', () => {
-    it('shows why a cut was refused', async () => {
+    it('refuses a cut inside an archive, folders included', async () => {
       const entry = fileItem({
         name: 'b.txt',
         path: buildArchiveUri('/test/bundle.zip', '/b.txt'),
       });
-      useAppStore.setState({ files: [entry], selectedFiles: [entry.path] });
+      const folder = fileItem({
+        name: 'docs',
+        path: buildArchiveUri('/test/bundle.zip', '/docs'),
+        is_directory: true,
+      });
+      useAppStore.setState({
+        currentPath: buildArchiveUri('/test/bundle.zip', '/'),
+        files: [entry, folder],
+        selectedFiles: [entry.path, folder.path],
+      });
+
+      await useAppStore.getState().putSelectionOnClipboard('cut');
+
+      const commands = mockInvoke.mock.calls.map((call) => call[0]);
+      expect(commands).not.toContain('download_and_copy_to_clipboard');
+      expect(commands).not.toContain('clipboard_copy_files');
+      expect(useToastStore.getState().toasts.map((item) => item.message)).toContain(
+        'Items inside an archive cannot be cut. Copy them instead.'
+      );
+      expect(useAppStore.getState().clipboardPaths).toEqual([]);
+    });
+
+    it('puts local folders on the clipboard with the files', async () => {
+      const folder = fileItem({ name: 'Photos', path: '/test/Photos', is_directory: true });
+      const file = fileItem({ name: 'a.txt', path: '/test/a.txt' });
+      useAppStore.setState({
+        files: [folder, file],
+        selectedFiles: [folder.path, file.path],
+      });
+      mockInvoke.mockImplementation(() => Promise.resolve(undefined));
+
+      await useAppStore.getState().putSelectionOnClipboard('copy');
+
+      expect(mockInvoke).toHaveBeenCalledWith('clipboard_copy_files', {
+        paths: ['/test/Photos', '/test/a.txt'],
+        isCut: false,
+      });
+      expect(useAppStore.getState().clipboardMode).toBe('copy');
+      expect(useAppStore.getState().clipboardPaths).toEqual(['/test/Photos', '/test/a.txt']);
+      expect(useToastStore.getState().toasts.map((item) => item.message)).toContain(
+        '2 items copied.'
+      );
+    });
+
+    it('cuts a local folder', async () => {
+      const folder = fileItem({ name: 'Photos', path: '/test/Photos', is_directory: true });
+      useAppStore.setState({
+        files: [folder],
+        selectedFiles: [folder.path],
+      });
+      mockInvoke.mockImplementation(() => Promise.resolve(undefined));
+
+      await useAppStore.getState().putSelectionOnClipboard('cut');
+
+      expect(mockInvoke).toHaveBeenCalledWith('clipboard_copy_files', {
+        paths: ['/test/Photos'],
+        isCut: true,
+      });
+      expect(useAppStore.getState().clipboardMode).toBe('cut');
+      expect(useAppStore.getState().clipboardPathsSet.has('/test/Photos')).toBe(true);
+      expect(useToastStore.getState().toasts.map((item) => item.message)).toContain('1 item cut.');
+    });
+
+    it('leaves a remote folder off the clipboard and says why', async () => {
+      const folder = fileItem({
+        name: 'Photos',
+        path: 'sftp://host/dir/Photos',
+        is_directory: true,
+      });
+      const file = fileItem({ name: 'a.txt', path: 'sftp://host/dir/a.txt' });
+      useAppStore.setState({
+        currentPath: 'sftp://host/dir',
+        files: [folder, file],
+        selectedFiles: [folder.path, file.path],
+      });
       mockInvoke.mockImplementation((cmd: string) =>
         cmd === 'download_and_copy_to_clipboard'
-          ? Promise.reject('Files inside an archive cannot be cut. Copy them instead.')
+          ? Promise.resolve(['/tmp/marlin-copy/a.txt'])
           : Promise.resolve(undefined)
       );
 
-      await useAppStore.getState().cutSelectedFiles();
+      await useAppStore.getState().putSelectionOnClipboard('copy');
 
-      expect(useToastStore.getState().toasts.map((item) => item.message)).toContain(
-        'Failed to cut files to clipboard: Files inside an archive cannot be cut. Copy them instead.'
+      expect(mockInvoke).toHaveBeenCalledWith('download_and_copy_to_clipboard', {
+        paths: ['sftp://host/dir/a.txt'],
+        isCut: false,
+      });
+      expect(useAppStore.getState().clipboardPaths).toEqual(['sftp://host/dir/a.txt']);
+      const messages = useToastStore.getState().toasts.map((item) => item.message);
+      expect(messages).toContain(
+        'Folders on a remote location or in an archive cannot be copied. Copy the files inside them instead.'
       );
-      expect(useAppStore.getState().clipboardPaths).toEqual([]);
+      expect(messages).toContain('1 item copied.');
+    });
+
+    it('puts nothing on the clipboard when only remote folders are selected', async () => {
+      const folder = fileItem({
+        name: 'Photos',
+        path: 'sftp://host/dir/Photos',
+        is_directory: true,
+      });
+      useAppStore.setState({
+        currentPath: 'sftp://host/dir',
+        files: [folder],
+        selectedFiles: [folder.path],
+      });
+
+      await useAppStore.getState().putSelectionOnClipboard('cut');
+
+      const commands = mockInvoke.mock.calls.map((call) => call[0]);
+      expect(commands).not.toContain('download_and_copy_to_clipboard');
+      expect(commands).not.toContain('clipboard_copy_files');
+      expect(useAppStore.getState().clipboardMode).toBeNull();
+      expect(useToastStore.getState().toasts.map((item) => item.message)).toContain(
+        'Folders on a remote location cannot be cut. Cut the files inside them instead.'
+      );
     });
   });
 
@@ -2667,7 +2772,7 @@ describe('useAppStore', () => {
 
       expect(useToastStore.getState().toasts.map((toast) => toast.message)).toEqual([
         'A Google Doc or other Google file stayed in Google Drive. Marlin copied a link to it.',
-        'Paste canceled. 1 file pasted before canceling.',
+        'Paste canceled. 1 item pasted before canceling.',
       ]);
     });
 
@@ -2695,6 +2800,54 @@ describe('useAppStore', () => {
       await useAppStore.getState().pasteFiles();
 
       expect(mockInvoke).not.toHaveBeenCalledWith('delete_file', expect.anything());
+    });
+
+    it('clears the clipboard after a cut that moved every item', async () => {
+      mockPaste(['/src/a.txt'], true, ['/test/a.txt']);
+
+      await useAppStore.getState().pasteFiles();
+
+      expect(mockInvoke).toHaveBeenCalledWith('clipboard_clear');
+    });
+
+    it('keeps the clipboard after a copy', async () => {
+      mockPaste(['/src/a.txt'], false, ['/test/a.txt']);
+
+      await useAppStore.getState().pasteFiles();
+
+      expect(mockInvoke).not.toHaveBeenCalledWith('clipboard_clear');
+    });
+
+    it('keeps the clipboard after a cut that skipped an item', async () => {
+      mockPaste(['/src/a.txt', '/src/b.txt'], true, ['/test/a.txt']);
+
+      await useAppStore.getState().pasteFiles();
+
+      expect(mockInvoke).not.toHaveBeenCalledWith('clipboard_clear');
+    });
+
+    it('keeps the clipboard when something else was copied during the paste', async () => {
+      mockPaste(['/src/a.txt'], true, ['/test/a.txt']);
+      const fallback = mockInvoke.getMockImplementation()!;
+      let reads = 0;
+      mockInvoke.mockImplementation((cmd, payload) => {
+        if (cmd === 'clipboard_get_contents') {
+          reads += 1;
+          if (reads > 1) {
+            return Promise.resolve({
+              hasFiles: true,
+              hasImage: false,
+              filePaths: ['/elsewhere/b.txt'],
+              isCut: false,
+            });
+          }
+        }
+        return fallback(cmd, payload);
+      });
+
+      await useAppStore.getState().pasteFiles();
+
+      expect(mockInvoke).not.toHaveBeenCalledWith('clipboard_clear');
     });
   });
 

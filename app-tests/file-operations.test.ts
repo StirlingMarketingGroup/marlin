@@ -229,6 +229,74 @@ test('a copied file pastes into a long folder', async () => {
   }
 });
 
+// A cut on Linux pastes as a copy until #653.
+for (const mode of ['copy', 'cut'] as const) {
+  test.skipIf(mode === 'cut' && process.platform === 'linux')(
+    `a ${mode === 'copy' ? 'copied' : 'cut'} folder pastes with everything in it`,
+    async () => {
+      const { browser, files } = app;
+      const from = path.join(files, `${mode}-folder-from`);
+      const to = path.join(files, `${mode}-folder-to`);
+      const album = path.join(from, 'Album');
+      await fs.mkdir(path.join(album, 'Disc 2'), { recursive: true });
+      await fs.writeFile(path.join(album, 'cover.txt'), 'cover\n');
+      await fs.writeFile(path.join(album, 'Disc 2', 'track.txt'), 'track\n');
+      await fs.mkdir(to);
+      await fs.writeFile(path.join(to, 'here.txt'), '');
+
+      await openFolder(browser, from);
+      await fileRow(browser, 'Album').click();
+      await browser.keys([commandOrControl, mode === 'copy' ? 'c' : 'x']);
+      await browser.waitUntil(
+        async () =>
+          isDeepStrictEqual(await runCommand(browser, 'clipboard_get_contents'), {
+            hasFiles: true,
+            hasImage: false,
+            filePaths: [album],
+            isCut: mode === 'cut',
+          }),
+        { timeout: 10_000, timeoutMsg: 'the folder never reached the clipboard' }
+      );
+
+      await openFolder(browser, to);
+      // The rows of the folder it left show for a moment. here.txt exists only here.
+      await fileRow(browser, 'here.txt').waitForExist({
+        timeout: 10_000,
+        timeoutMsg: 'the destination never showed',
+      });
+      await browser.keys([commandOrControl, 'v']);
+      const pasted = path.join(to, 'Album');
+      await browser.waitUntil(
+        async () =>
+          fs.access(path.join(pasted, 'Disc 2', 'track.txt')).then(
+            () => true,
+            () => false
+          ),
+        { timeout: 10_000, timeoutMsg: 'the paste never wrote the folder' }
+      );
+      expect(await fs.readFile(path.join(pasted, 'cover.txt'), 'utf8')).toBe('cover\n');
+      expect(await fs.readFile(path.join(pasted, 'Disc 2', 'track.txt'), 'utf8')).toBe('track\n');
+      if (mode === 'copy') {
+        expect((await fs.readdir(album)).sort()).toEqual(['Disc 2', 'cover.txt']);
+      } else {
+        expect(await fs.readdir(from)).toEqual([]);
+        // The cut folder has moved, so the paste clears the clipboard: a second paste finds
+        // nothing to paste.
+        await browser.waitUntil(
+          async () =>
+            isDeepStrictEqual(await runCommand(browser, 'clipboard_get_contents'), {
+              hasFiles: false,
+              hasImage: false,
+              filePaths: [],
+              isCut: false,
+            }),
+          { timeout: 10_000, timeoutMsg: 'the cut stayed on the clipboard after the paste' }
+        );
+      }
+    }
+  );
+}
+
 // Copies `name` from `from` and pastes it into `to`, which holds an item of the same name, picking Replace in the conflict window.
 async function pasteWithReplace(from: string, to: string, name: string): Promise<void> {
   const { browser } = app;

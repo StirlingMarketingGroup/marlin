@@ -63,7 +63,7 @@ test.describe('Selected file name in the grid', () => {
     await pathInput.fill(MOCK_LONG_NAME_DIR);
     await pathInput.press('Enter');
 
-    await page.keyboard.press('ControlOrMeta+1');
+    await page.keyboard.press('Control+1');
     await expect(page.locator('[data-testid="file-grid"]')).toBeVisible({ timeout: 5000 });
     await expect(longTile(page)).toBeVisible({ timeout: 5000 });
   });
