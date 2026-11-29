@@ -640,7 +640,7 @@ impl Transfer {
 
 /// Copies or moves `from` to `to` (decision 0009, choice 8). It replaces nothing, but a macOS `._name` file inside a folder it made (see `copy_file`).
 ///
-/// A move inside one filesystem is a rename. A copy inside one mount asks the mount's remote to copy (`copy_in_mount`). A move the OS refuses as crossing filesystems, and a copy the remote does not make, copy `from` entry by entry: a copy does that only when the helper says the item may not use the remote's copy. A move then deletes exactly the source entries it copied, unchanged, once the whole copy is in place. A failed filesystem copy removes what it made and leaves `from` as it was. A move out of a Google Drive mount copies each link file and keeps it in the source, with the folders that hold it (see `remove_sources`), and the result counts them.
+/// A move inside one filesystem is a rename. A copy inside one mount the table knows asks the mount's remote to copy (`copy_in_mount`), and copies through the filesystem only when the helper answers that the item may not use the remote's copy. Every other copy, and a move the OS refuses as crossing filesystems, copies `from` entry by entry. A move then deletes exactly the source entries it copied, unchanged, once the whole copy is in place. A failed filesystem copy removes what it made and leaves `from` as it was. A move out of a Google Drive mount copies each link file and keeps it in the source, with the folders that hold it (see `remove_sources`), and the result counts them.
 pub fn transfer(from: &Path, to: &Path, kind: Transfer) -> Result<Transferred, String> {
     #[cfg(target_os = "macos")]
     let _from_scope = macos_security::retain_access(from)?;
@@ -663,7 +663,7 @@ pub fn transfer(from: &Path, to: &Path, kind: Transfer) -> Result<Transferred, S
 
     #[cfg(target_os = "macos")]
     macos_security::persist_bookmark(
-        to,
+        &path,
         if kind == Transfer::Move {
             "moving"
         } else {
@@ -1472,9 +1472,10 @@ pub(crate) fn drive_link_name<'a>(
     // Checked last: finding the mount can resolve the folder on the disk.
     let in_drive = match crate::mount_helper::holding_on_disk(path) {
         Some(mounted) => mounted.mount.provider == "gdrive",
-        // A Marlin mount the table does not hold, as before the app has listed the mounts, or another Marlin's, may be Google Drive's. Its type names are those `get_fs_info` reads for a Marlin mount.
-        None => get_fs_info(path)
-            .is_ok_and(|info| matches!(info.fs_type.as_str(), "macfuse" | "fuse" | "fuse.marlin")),
+        // A Marlin mount the table does not hold, as before the app has listed the mounts, or another Marlin's, may be Google Drive's. Its type names are those `get_fs_info` reads for a Marlin mount, and a type that cannot be read may be one too.
+        None => get_fs_info(path).map_or(true, |info| {
+            matches!(info.fs_type.as_str(), "macfuse" | "fuse" | "fuse.marlin")
+        }),
     };
     in_drive.then_some(parts)
 }
