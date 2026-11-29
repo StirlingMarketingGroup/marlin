@@ -8484,13 +8484,12 @@ pub(crate) fn place_local_item(
 
 /// Removes the local source of a file a cut uploaded to a remote folder. A Google Drive link file stays: removing it would trash the Google Doc it stands for (decision 0009, choice 8). Returns whether it stayed for that reason.
 fn remove_uploaded_source(local_path: &Path) -> Result<bool, String> {
-    if fs::symlink_metadata(local_path)
-        .is_ok_and(|metadata| fs_utils::is_drive_link_file(local_path, &metadata))
-    {
+    let failed = |e: std::io::Error| format!("Uploaded but failed to delete source: {e}");
+    let metadata = fs::symlink_metadata(local_path).map_err(failed)?;
+    if fs_utils::drive_link_name(local_path, &metadata).is_some() {
         return Ok(true);
     }
-    fs::remove_file(local_path)
-        .map_err(|e| format!("Uploaded but failed to delete source: {e}"))?;
+    fs::remove_file(local_path).map_err(failed)?;
     Ok(false)
 }
 

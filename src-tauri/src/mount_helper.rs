@@ -2,7 +2,7 @@
 
 use std::collections::btree_map::Entry;
 use std::collections::BTreeMap;
-use std::path::{Component, Path, PathBuf};
+use std::path::{Component, Path};
 
 use marlin_mount_client::protocol::{
     methods, AccountParams, DeadMount, Identified, IdentifyParams, LocateParams, MountParams,
@@ -465,13 +465,16 @@ pub(crate) fn holding_on_disk(path: &Path) -> Option<MountedPath> {
 }
 
 /// What became of a copy that the paste asked the helper for.
+#[cfg(unix)]
 pub(crate) enum MountCopy {
-    /// The remote made the copy, and the mount shows it at this path.
-    Copied(PathBuf),
+    /// The remote made the copy, and the mount shows it at this path: `to`'s folder, as the caller named it, and the name the mount gave the copy.
+    Copied(std::path::PathBuf),
     /// The two paths are not in one mount that is up, or the copy may not use the remote's copy (decision 0009, choice 7). Nothing changed, so the caller copies through the filesystem.
     NotEligible,
-    /// The copy failed. `partial` says it may have left part of a copy at `to`, which the caller removes.
-    Failed { error: String, partial: bool },
+    /// The copy failed, and what is at `to` is not the caller's to remove: the copy made nothing, or no answer came and the copy may still be running.
+    Failed(String),
+    /// The copy failed after it may have made part of itself at `to`, which the caller removes.
+    FailedPartway(String),
 }
 
 /// Copies `from` to the free path `to` with the remote's own copy when the mount table puts both in one mount that is up, so no bytes pass through this computer and a Google Doc's copy is a Google Doc (#682). Like `remote_thumbnail` it uses the open connection only and never starts a helper. It blocks until the helper answers, so call it on a blocking thread.
@@ -494,12 +497,8 @@ pub(crate) fn copy_in_mount(from: &Path, to: &Path) -> MountCopy {
 
     // Both paths are in one mount, so only the helper may decide that the item copies through the filesystem. A silent filesystem copy would turn a Google Doc into a web page.
     let Ok(runtime) = tokio::runtime::Handle::try_current() else {
-        return MountCopy::Failed {
-            error: "Marlin could not reach the mount helper to copy.".to_string(),
-            partial: false,
-        };
+        return MountCopy::Failed("Marlin could not reach the mount helper to copy.".to_string());
     };
-    let mount_point = from_mounted.mount.mount_point;
     let params = CopyParams {
         provider: from_mounted.mount.provider,
         account: from_mounted.mount.account,
@@ -511,43 +510,32 @@ pub(crate) fn copy_in_mount(from: &Path, to: &Path) -> MountCopy {
             let slot = CLIENT.lock().await;
             match slot.as_ref().filter(|client| !client.is_closed()) {
                 Some(client) => std::sync::Arc::clone(client),
-                None => {
-                    return MountCopy::Failed {
-                        error: ClientError::Closed.to_string(),
-                        partial: false,
-                    };
-                }
+                None => return MountCopy::Failed(ClientError::Closed.to_string()),
             }
         };
         match client.call::<Copied>(methods::COPY, params).await {
-            Ok(Copied::Copied { path }) => MountCopy::Copied(Path::new(&mount_point).join(path)),
+            // The folder stays as the caller named it, which may be through a link, so the window finds the copy where it looks.
+            Ok(Copied::Copied { path }) => {
+                MountCopy::Copied(to.with_file_name(path.rsplit('/').next().unwrap_or(&path)))
+            }
             Ok(Copied::NotEligible) => MountCopy::NotEligible,
-            Err(ClientError::Rpc(error)) => MountCopy::Failed {
-                error: error.message,
-                partial: ![
+            Err(ClientError::Rpc(error))
+                if [
                     error_codes::NAME_TAKEN,
                     error_codes::NOT_MOUNTED,
                     error_codes::INVALID_PARAMS,
                 ]
-                .contains(&error.code),
-            },
+                .contains(&error.code) =>
+            {
+                MountCopy::Failed(error.message)
+            }
+            Err(ClientError::Rpc(error)) => MountCopy::FailedPartway(error.message),
             // The copy goes on without its client, so a partial copy is removed only after an answer.
-            Err(ClientError::Closed) => MountCopy::Failed {
-                error: ClientError::Closed.to_string(),
-                partial: false,
-            },
+            Err(ClientError::Closed) => MountCopy::Failed(ClientError::Closed.to_string()),
             // An answer arrived, so the copy has ended.
-            Err(error) => MountCopy::Failed {
-                error: error.to_string(),
-                partial: true,
-            },
+            Err(error) => MountCopy::FailedPartway(error.to_string()),
         }
     })
-}
-
-#[cfg(not(unix))]
-pub(crate) fn copy_in_mount(_from: &Path, _to: &Path) -> MountCopy {
-    MountCopy::NotEligible
 }
 
 /// Asks the helper to unmount everything and exit. Never starts one.
@@ -1067,6 +1055,8 @@ mod tests {
         memory.add_file(&dir_id, "b.txt", b"bbb");
         let notes = memory.add_file(&memory.root(), "Notes.document.html", b"page");
         memory.set_read_only(&notes, true);
+        let plan = memory.add_file(&memory.root(), "Plan.shortcut.html", b"plan");
+        memory.set_read_only(&plan, true);
         memory.add_folder(&memory.root(), "sub");
 
         let spool = tempfile::tempdir().unwrap();
@@ -1181,8 +1171,23 @@ mod tests {
             listed.iter().any(|name| name == "Notes.document.html"),
             "{listed:?}"
         );
+        // A mount the table does not hold, as before the app has listed the mounts, still keeps a link file.
+        super::MOUNTS.lock().unwrap().clear();
+        let unknown = place(
+            point.join("Plan.shortcut.html"),
+            outside.path().join("Plan.shortcut.html"),
+            crate::fs_utils::Transfer::Move,
+        )
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+        assert_eq!(unknown.links_kept, 1);
+        assert_eq!(std::fs::read(&unknown.path).unwrap(), b"plan");
         let stored = memory.list(&memory.root()).await.unwrap();
-        assert!(stored.iter().any(|item| item.name == "Notes.document.html"));
+        for name in ["Notes.document.html", "Plan.shortcut.html"] {
+            assert!(stored.iter().any(|item| item.name == name), "{name}");
+        }
 
         mount.unmount().await.unwrap();
     }

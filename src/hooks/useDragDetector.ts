@@ -5,7 +5,7 @@ import { useAppStore } from '@/store/useAppStore';
 import type { PasteResult } from '@/types';
 import { useDragStore } from '@/store/useDragStore';
 import { useToastStore } from '@/store/useToastStore';
-import { pushUndoAndShowToast } from '@/store/useUndoStore';
+import { pushUndoAndShowToast, showLinksKeptToast } from '@/store/useUndoStore';
 
 export interface DragModifiers {
   optionAlt: boolean;
@@ -432,6 +432,7 @@ export function useFilePanelDropZone(
               isCut,
             });
 
+            showLinksKeptToast(result.linksKept, toastStore);
             // The backend can report an error beside items that arrived. Those items still get
             // their undo and are shown.
             if (result.pastedPaths.length > 0) {

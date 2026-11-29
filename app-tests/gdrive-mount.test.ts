@@ -1,6 +1,5 @@
 import { spawnSync } from 'node:child_process';
 import fs from 'node:fs';
-import os from 'node:os';
 import path from 'node:path';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import type { Browser } from 'webdriverio';
@@ -97,7 +96,8 @@ describe.skipIf(!canMount && !process.env.CI)('a Google account in a mount', () 
     expect(await browser.$('[data-testid="unsent-mark"]').isExisting()).toBe(false);
 
     // A cut of a Google Doc out of Drive copies its link file and leaves the Doc in Drive.
-    const cutTo = fs.mkdtempSync(path.join(os.tmpdir(), 'marlin-cut-'));
+    const cutTo = path.join(app.files, 'cut');
+    fs.mkdirSync(cutTo);
     const cut = (await runCommand(browser, 'paste_items_to_location', {
       destination: cutTo,
       sourcePaths: [path.join(status.mountPoint, 'My Drive', 'Notes.document.html')],

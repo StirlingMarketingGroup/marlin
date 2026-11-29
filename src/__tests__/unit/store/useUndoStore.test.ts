@@ -1,6 +1,10 @@
 import { describe, it, expect, vi } from 'vitest';
 import { invoke } from '@tauri-apps/api/core';
-import { pushUndoAndShowToast, useUndoStore } from '../../../store/useUndoStore';
+import {
+  pushUndoAndShowToast,
+  showLinksKeptToast,
+  useUndoStore,
+} from '../../../store/useUndoStore';
 import { useToastStore } from '../../../store/useToastStore';
 
 vi.mock('@tauri-apps/api/core');
@@ -98,7 +102,7 @@ describe('useUndoStore', () => {
     ]);
   });
 
-  it('a cut that kept a Google file in Drive gives it no undo and says so', () => {
+  it('a cut gives the items that stayed in Google Drive no undo', () => {
     useToastStore.setState({ toasts: [] });
     useUndoStore.setState({ stack: [] });
 
@@ -106,7 +110,6 @@ describe('useUndoStore', () => {
       {
         pastedPaths: ['/d/a.txt', '/d/Notes.document.html'],
         keptPaths: ['/d/Notes.document.html'],
-        linksKept: 1,
       },
       true,
       ['/m/a.txt', '/m/Notes.document.html'],
@@ -118,29 +121,33 @@ describe('useUndoStore', () => {
       type: 'move',
       files: [{ originalPath: '/m/a.txt', currentPath: '/d/a.txt' }],
     });
-    expect(useToastStore.getState().toasts.map((toast) => toast.message)).toEqual([
-      'A Google Doc or other Google file stayed in Google Drive. Marlin copied a link to it.',
-      'Moved 1 item',
-    ]);
+    expect(useToastStore.getState().toasts.map((toast) => toast.message)).toEqual(['Moved 1 item']);
   });
 
-  it('a cut whose every item stayed in Drive has no undo', () => {
+  it('a cut whose every item stayed in Google Drive has no undo', () => {
     useToastStore.setState({ toasts: [] });
     useUndoStore.setState({ stack: [] });
 
     pushUndoAndShowToast(
-      {
-        pastedPaths: ['/d/Project'],
-        keptPaths: ['/d/Project'],
-        linksKept: 3,
-      },
+      { pastedPaths: ['/d/Project'], keptPaths: ['/d/Project'] },
       true,
       ['/m/Project'],
       useToastStore.getState()
     );
 
     expect(useUndoStore.getState().stack).toEqual([]);
+    expect(useToastStore.getState().toasts).toEqual([]);
+  });
+
+  it('says how many Google files stayed in Google Drive', () => {
+    useToastStore.setState({ toasts: [] });
+
+    showLinksKeptToast(0, useToastStore.getState());
+    showLinksKeptToast(1, useToastStore.getState());
+    showLinksKeptToast(3, useToastStore.getState());
+
     expect(useToastStore.getState().toasts.map((toast) => toast.message)).toEqual([
+      'A Google Doc or other Google file stayed in Google Drive. Marlin copied a link to it.',
       '3 Google Docs or other Google files stayed in Google Drive. Marlin copied a link to each.',
     ]);
   });

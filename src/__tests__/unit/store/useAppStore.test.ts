@@ -2644,6 +2644,33 @@ describe('useAppStore', () => {
       ]);
     });
 
+    it('says a Google Doc stayed in Drive when a later conflict was cancelled', async () => {
+      useToastStore.setState({ toasts: [] });
+      answerCommands({
+        clipboard_get_contents: {
+          hasFiles: true,
+          hasImage: false,
+          filePaths: ['/drive/Notes.document.html', '/drive/report.pdf'],
+          isCut: true,
+        },
+        paste_items_to_location: {
+          pastedPaths: ['/test/Notes.document.html'],
+          keptPaths: ['/test/Notes.document.html'],
+          linksKept: 1,
+          skippedCount: 1,
+          errorMessage: null,
+          cancelled: true,
+        },
+      });
+
+      await useAppStore.getState().pasteFiles();
+
+      expect(useToastStore.getState().toasts.map((toast) => toast.message)).toEqual([
+        'A Google Doc or other Google file stayed in Google Drive. Marlin copied a link to it.',
+        'Paste canceled. 1 file pasted before canceling.',
+      ]);
+    });
+
     it('keeps remote files it only copied', async () => {
       useAppStore.setState({
         clipboardMode: 'copy',

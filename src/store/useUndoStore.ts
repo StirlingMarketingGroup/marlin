@@ -132,27 +132,37 @@ export function undoFromToast(undoId: string, toastId: string): void {
 }
 
 /**
+ * Says how many Google Docs and other Google files a cut kept in Google Drive,
+ * with a link to each at the destination. A paste or drop says it whatever else
+ * happened, a cancel included.
+ */
+export function showLinksKeptToast(
+  linksKept: number,
+  toastStore: ReturnType<typeof useToastStore.getState>
+): void {
+  if (linksKept === 0) return;
+  toastStore.addToast({
+    type: 'info',
+    message:
+      linksKept === 1
+        ? 'A Google Doc or other Google file stayed in Google Drive. Marlin copied a link to it.'
+        : `${linksKept} Google Docs or other Google files stayed in Google Drive. Marlin copied a link to each.`,
+    duration: 8000,
+  });
+}
+
+/**
  * Builds the undo record for a paste or a drop and shows a toast with an Undo
  * button. Each source is matched to one pasted path, so two sources with the
- * same name never share one. A cut whose items stayed in Google Drive says how
- * many Google files stayed, and gives those items no undo.
+ * same name never share one. A cut gives the items that stayed in Google Drive
+ * no undo.
  */
 export function pushUndoAndShowToast(
-  result: Pick<PasteResult, 'pastedPaths' | 'keptPaths' | 'linksKept'>,
+  result: Pick<PasteResult, 'pastedPaths' | 'keptPaths'>,
   isCut: boolean,
   sourcePaths: string[],
   toastStore: ReturnType<typeof useToastStore.getState>
 ): void {
-  if (result.linksKept > 0) {
-    toastStore.addToast({
-      type: 'info',
-      message:
-        result.linksKept === 1
-          ? 'A Google Doc or other Google file stayed in Google Drive. Marlin copied a link to it.'
-          : `${result.linksKept} Google Docs or other Google files stayed in Google Drive. Marlin copied a link to each.`,
-      duration: 8000,
-    });
-  }
   // A kept item's source is still there, so a move back would find its name taken.
   const pastedPaths = isCut
     ? result.pastedPaths.filter((path) => !result.keptPaths.includes(path))

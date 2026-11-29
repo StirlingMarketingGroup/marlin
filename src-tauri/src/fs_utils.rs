@@ -21,6 +21,7 @@ use windows::Win32::Storage::FileSystem::GetDiskFreeSpaceExW;
 
 #[cfg(target_os = "macos")]
 use crate::macos_security;
+#[cfg(unix)]
 use crate::mount_helper::MountCopy;
 
 /// What the filesystem that holds a path is.
@@ -650,11 +651,7 @@ pub fn transfer(from: &Path, to: &Path, kind: Transfer) -> Result<Transferred, S
         .file_name()
         .map(|file_name| file_name.to_string_lossy().into_owned())
         .unwrap_or_else(|| from.display().to_string());
-    let arrival = arrive(from, to, kind, &name)?;
-    let path = match &arrival {
-        Arrival::ProviderCopied(path) => path.clone(),
-        _ => to.to_path_buf(),
-    };
+    let (arrival, path) = arrive(from, to, kind, &name)?;
     let finished = arrival.finish();
     if let Some((stayed, reason)) = finished.stayed {
         return Err(format!(
@@ -725,19 +722,17 @@ pub fn replace(from: &Path, to: &Path, kind: Transfer) -> Result<Transferred, St
     }
 
     // Drive refuses a link file's copy under a name without its ending (#682).
-    let suffix = link_name(to)
+    let suffix = fs::symlink_metadata(to)
+        .ok()
+        .and_then(|metadata| drive_link_name(to, &metadata))
         .map(|(_, google_type)| format!(".{google_type}.html"))
         .unwrap_or_default();
     let landing = to.with_file_name(format!(
         ".marlin-replace-{}{suffix}",
         uuid::Uuid::new_v4().simple()
     ));
-    let mut arrival = arrive(from, &landing, kind, &name)
+    let (mut arrival, landing) = arrive(from, &landing, kind, &name)
         .map_err(|err| format!("Failed to replace {}: {err}", to.display()))?;
-    let landing = match &arrival {
-        Arrival::ProviderCopied(path) => path.clone(),
-        _ => landing,
-    };
     let replaced = match take_place(&landing, to) {
         Ok(replaced) => replaced,
         // Take the new item back: a renamed one goes back to `from`, and a copy is removed.
@@ -758,7 +753,8 @@ pub fn replace(from: &Path, to: &Path, kind: Transfer) -> Result<Transferred, St
                         )
                     })
                 }
-                Arrival::ProviderCopied(_) => crate::delete_entry::delete_entry(&landing)
+                #[cfg(unix)]
+                Arrival::ProviderCopied => crate::delete_entry::delete_entry(&landing)
                     .err()
                     .filter(|err| err.kind() != io::ErrorKind::NotFound)
                     .map(|removal_error| {
@@ -828,16 +824,22 @@ pub fn replace(from: &Path, to: &Path, kind: Transfer) -> Result<Transferred, St
 enum Arrival {
     /// A rename put it there: nothing is left.
     Renamed,
-    /// The remote copied it inside one mount (#682): nothing is left. The path is where the mount shows the copy.
-    ProviderCopied(PathBuf),
+    /// The remote copied it inside one mount (#682): nothing is left.
+    #[cfg(unix)]
+    ProviderCopied,
     /// A copy put it there. The copy still holds back its locks and modes.
     Copied(Copying),
     /// A copy put it there for a move. The copy still holds back its locks and modes, and the source goes once the copy is finished.
     CopiedToMove(Copying),
 }
 
-/// Brings `from` to `to` (see `transfer`). On an error `from` is as it was, and nothing is left at `to` unless the error says the partial copy could not be fully removed.
-fn arrive(from: &Path, to: &Path, kind: Transfer, name: &str) -> Result<Arrival, String> {
+/// Brings `from` to `to` (see `transfer`), and returns how it arrived and where: `to`, or where a mount shows a copy its remote made. On an error `from` is as it was, and nothing is left at `to` unless the error says the partial copy could not be fully removed, or the mount helper's connection closed during a copy, which may still be running.
+fn arrive(
+    from: &Path,
+    to: &Path,
+    kind: Transfer,
+    name: &str,
+) -> Result<(Arrival, PathBuf), String> {
     let metadata = fs::symlink_metadata(from)
         .map_err(|err| format!("Failed to read {}: {err}", from.display()))?;
 
@@ -852,31 +854,34 @@ fn arrive(from: &Path, to: &Path, kind: Transfer, name: &str) -> Result<Arrival,
     }
 
     // A copy inside one mount asks the remote first, so a Google Doc stays a Doc. Only "not eligible" falls through to the filesystem copy, because after an error a filesystem copy of a link file would make a plain web page.
+    #[cfg(unix)]
     if kind == Transfer::Copy {
         match crate::mount_helper::copy_in_mount(from, to) {
-            MountCopy::Copied(path) => return Ok(Arrival::ProviderCopied(path)),
+            MountCopy::Copied(path) => return Ok((Arrival::ProviderCopied, path)),
             MountCopy::NotEligible => {}
-            MountCopy::Failed { error, partial } => {
+            MountCopy::Failed(error) => return Err(format!("Failed to copy {name}: {error}")),
+            MountCopy::FailedPartway(error) => {
                 let err = format!("Failed to copy {name}: {error}");
-                if partial {
-                    // `to` was free when the copy began, so what is there is the copy's.
-                    if let Err(removal_error) = crate::delete_entry::delete_entry(to) {
-                        if removal_error.kind() != io::ErrorKind::NotFound {
-                            return Err(format!(
-                                "{err}; the partial copy at {} could not be fully removed: {removal_error}",
-                                to.display()
-                            ));
-                        }
-                    }
-                }
-                return Err(err);
+                // `to` was free when the copy began, so what is there is the copy's.
+                return Err(
+                    match crate::delete_entry::delete_entry(to)
+                        .err()
+                        .filter(|err| err.kind() != io::ErrorKind::NotFound)
+                    {
+                        Some(removal_error) => format!(
+                            "{err}; the partial copy at {} could not be fully removed: {removal_error}",
+                            to.display()
+                        ),
+                        None => err,
+                    },
+                );
             }
         }
     }
 
     if kind == Transfer::Move {
         match rename_no_replace(from, to) {
-            Ok(()) => return Ok(Arrival::Renamed),
+            Ok(()) => return Ok((Arrival::Renamed, to.to_path_buf())),
             // The rename's own answer is the test for one filesystem. On Linux two bind mounts of one filesystem share a device ID and still refuse a rename with EXDEV.
             Err(err) if err.kind() == io::ErrorKind::CrossesDevices => {}
             // A mount answers "not supported" (ENOTSUP, which std maps to `Unsupported` only where it equals EOPNOTSUPP, as on Linux) when its remote cannot make the move. A copy and delete would replace the remote item with a new one, so the move stops here.
@@ -905,11 +910,12 @@ fn arrive(from: &Path, to: &Path, kind: Transfer, name: &str) -> Result<Arrival,
             None => err,
         });
     }
-    Ok(if kind == Transfer::Move {
+    let arrival = if kind == Transfer::Move {
         Arrival::CopiedToMove(copying)
     } else {
         Arrival::Copied(copying)
-    })
+    };
+    Ok((arrival, to.to_path_buf()))
 }
 
 /// What finishing a transfer left in its source.
@@ -925,7 +931,9 @@ impl Arrival {
     /// Finishes the transfer once the item has its final name: a copy gets back its locks and modes, and a move that copied deletes its source. Returns the source entry that stayed and why, if one did, and the link files a move kept.
     fn finish(self) -> Finished {
         match self {
-            Arrival::Renamed | Arrival::ProviderCopied(_) => Finished::default(),
+            Arrival::Renamed => Finished::default(),
+            #[cfg(unix)]
+            Arrival::ProviderCopied => Finished::default(),
             Arrival::Copied(copying) => {
                 copying.finish();
                 Finished::default()
@@ -1097,7 +1105,7 @@ impl Copying {
                 }
                 continue;
             }
-            if is_drive_link_file(&made.source, &made.metadata) {
+            if drive_link_name(&made.source, &made.metadata).is_some() {
                 links_kept += 1;
                 if let Some(parent) = made.source.parent() {
                     holding_links.insert(parent);
@@ -1434,9 +1442,8 @@ where
     Ok(())
 }
 
-/// A Google Drive link file's name split into the Doc's own name and its Google type: `("Notes", "document")` for `Notes.document.html`, and also for `Notes.document (2).html`, the name the mount shows a second Doc of that name under (decision 0003). `None` for any other name, and outside a Google Drive mount. Drive stores the name without the `.{type}.html` ending, so a name Marlin makes for a link file's copy keeps that ending whole, with any mark before it (#682).
-fn link_name(path: &Path) -> Option<(&str, &str)> {
-    let file_name = path.file_name()?.to_str()?;
+/// A Google Drive link file's name split into the Doc's own name and its Google type: `("Notes", "document")` for `Notes.document.html`, and also for `Notes.document (2).html`, the name the mount shows a second Doc of that name under (decision 0003). `None` for any other name.
+fn link_name(file_name: &str) -> Option<(&str, &str)> {
     let mut stem = file_name.strip_suffix(".html")?;
     if let Some(marked) = stem.strip_suffix(')') {
         if let Some(open) = marked.rfind(" (") {
@@ -1454,15 +1461,27 @@ fn link_name(path: &Path) -> Option<(&str, &str)> {
     {
         return None;
     }
-    // Checked last: finding the mount can resolve the folder on the disk.
-    crate::mount_helper::holding_on_disk(path)
-        .is_some_and(|mounted| mounted.mount.provider == "gdrive")
-        .then_some((name, google_type))
+    Some((name, google_type))
 }
 
-/// A link file is a read-only file in a Google Drive mount with such a name. Removing one trashes the Google Doc, Sheet, or shortcut it stands for, so a move keeps it (decision 0009, choice 8). A view-only `.html` file with such a name counts too, which keeps it in Drive: the safe side.
-pub(crate) fn is_drive_link_file(path: &Path, metadata: &fs::Metadata) -> bool {
-    metadata.is_file() && metadata.permissions().readonly() && link_name(path).is_some()
+/// The Doc's own name and Google type of the Google Drive link file at `path`, as `metadata` read it, or `None` when it is not one. A link file is a read-only file in a Google Drive mount with a name `link_name` reads.
+///
+/// Removing one trashes the Google Doc, Sheet, or shortcut it stands for, so a move keeps it (decision 0009, choice 8). Drive stores its name without the `.{type}.html` ending, so a name Marlin makes for its copy keeps that ending whole, with any mark before it (#682). A view-only `.html` file with such a name counts too, which keeps it in Drive: the safe side.
+pub(crate) fn drive_link_name<'a>(
+    path: &'a Path,
+    metadata: &fs::Metadata,
+) -> Option<(&'a str, &'a str)> {
+    if !metadata.is_file() || !metadata.permissions().readonly() {
+        return None;
+    }
+    let parts = link_name(path.file_name()?.to_str()?)?;
+    // Checked last: finding the mount can resolve the folder on the disk.
+    let in_drive = match crate::mount_helper::holding_on_disk(path) {
+        Some(mounted) => mounted.mount.provider == "gdrive",
+        // A mount the table does not hold, as before the app has listed the mounts, or another Marlin's, may be Google Drive's. Nothing mounts on Windows.
+        None => cfg!(unix) && !is_on_local_fs(path),
+    };
+    in_drive.then_some(parts)
 }
 
 /// Generate a unique path for a file in a directory, avoiding collisions.
@@ -1492,21 +1511,24 @@ pub fn allocate_unique_path(dir: &Path, desired_name: &str) -> Result<PathBuf, S
         return Ok(base);
     }
 
-    // Extract stem and extension for generating variants
-    let mut stem = Path::new(desired_name)
-        .file_stem()
-        .and_then(|s| s.to_str())
-        .unwrap_or(desired_name)
-        .to_string();
-    let mut ext = Path::new(desired_name)
-        .extension()
-        .and_then(|e| e.to_str())
-        .map(str::to_string);
-    // Drive refuses a link file's copy under a name that drops its `.{type}.html` ending, so the mark goes before that ending (#682).
-    if let Some((name, google_type)) = link_name(&base) {
-        stem = name.to_string();
-        ext = Some(format!("{google_type}.html"));
-    }
+    // Extract stem and extension for generating variants. A Google Drive link file's mark goes before its whole `.{type}.html` ending: Drive refuses a copy under a name that moves it (#682).
+    let link = fs::symlink_metadata(&base)
+        .ok()
+        .and_then(|metadata| drive_link_name(&base, &metadata));
+    let (stem, ext) = match link {
+        Some((name, google_type)) => (name.to_string(), Some(format!("{google_type}.html"))),
+        None => (
+            Path::new(desired_name)
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .unwrap_or(desired_name)
+                .to_string(),
+            Path::new(desired_name)
+                .extension()
+                .and_then(|e| e.to_str())
+                .map(str::to_string),
+        ),
+    };
 
     // Try numbered variants: "name (2).ext", "name (3).ext", etc.
     for i in 2..1000usize {
@@ -2933,9 +2955,20 @@ mod tests {
         // The good copy took `Notes (2).document.html`. This check is the shown name on its own.
         std::fs::remove_file(&notes_copy).unwrap();
         std::fs::write(drive.join("Notes.document (2).html"), b"shown").unwrap();
+        std::fs::set_permissions(
+            drive.join("Notes.document (2).html"),
+            std::fs::Permissions::from_mode(0o400),
+        )
+        .unwrap();
         assert_eq!(
             super::allocate_unique_path(&drive, "Notes.document (2).html").unwrap(),
             drive.join("Notes (2).document.html")
+        );
+        // A file anyone may change is no link file, so its mark goes before its last extension.
+        std::fs::write(drive.join("report.final.html"), b"page").unwrap();
+        assert_eq!(
+            super::allocate_unique_path(&drive, "report.final.html").unwrap(),
+            drive.join("report.final (2).html")
         );
     }
 

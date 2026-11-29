@@ -29,7 +29,12 @@ import { getPlatform } from '@/hooks/usePlatform';
 import { getExtractableArchiveFormat, isArchiveFile, isMacOSBundle } from '@/utils/fileTypes';
 import { basename, isInFolder, parentPath, resolveTypedPath } from '@/utils/pathUtils';
 import { useToastStore } from './useToastStore';
-import { useUndoStore, pushUndoAndShowToast, undoFromToast } from './useUndoStore';
+import {
+  useUndoStore,
+  pushUndoAndShowToast,
+  showLinksKeptToast,
+  undoFromToast,
+} from './useUndoStore';
 import { parseGoogleDriveUrl } from '@/utils/googleDriveUrl';
 import { buildArchiveUri, parseArchiveUri } from '@/utils/archiveUri';
 import { withGoogleSignInCheck } from '@/utils/googleSignIn';
@@ -2575,6 +2580,7 @@ export const useAppStore = create<AppState>((set, get) => ({
       const pastedCount = result.pastedPaths.length;
       const skippedCount = result.skippedCount;
 
+      showLinksKeptToast(result.linksKept, toastStore);
       if (result.cancelled) {
         if (pastedCount > 0) {
           toastStore.addToast({
