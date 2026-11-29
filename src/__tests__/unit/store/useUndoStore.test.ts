@@ -121,7 +121,9 @@ describe('useUndoStore', () => {
       type: 'move',
       files: [{ originalPath: '/m/a.txt', currentPath: '/d/a.txt' }],
     });
-    expect(useToastStore.getState().toasts.map((toast) => toast.message)).toEqual(['Moved 1 item']);
+    expect(useToastStore.getState().toasts.map((toast) => toast.message)).toEqual([
+      'Moved 2 items',
+    ]);
   });
 
   it('a cut whose every item stayed in Google Drive has no undo', () => {
@@ -136,7 +138,9 @@ describe('useUndoStore', () => {
     );
 
     expect(useUndoStore.getState().stack).toEqual([]);
-    expect(useToastStore.getState().toasts).toEqual([]);
+    const toasts = useToastStore.getState().toasts;
+    expect(toasts.map((toast) => toast.message)).toEqual(['Moved 1 item']);
+    expect(toasts[0].action).toBeUndefined();
   });
 
   it('says how many Google files stayed in Google Drive', () => {

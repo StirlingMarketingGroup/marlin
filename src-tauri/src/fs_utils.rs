@@ -640,7 +640,7 @@ impl Transfer {
 
 /// Copies or moves `from` to `to` (decision 0009, choice 8). It replaces nothing, but a macOS `._name` file inside a folder it made (see `copy_file`).
 ///
-/// A move inside one filesystem is a rename. A move the OS refuses as crossing filesystems, and every copy, copies `from` entry by entry. A move then deletes exactly the source entries it copied, unchanged, once the whole copy is in place. A failed copy removes what it made and leaves `from` as it was. A copy inside one mount asks the mount's remote to copy (`copy_in_mount`), and copies through the filesystem only when the helper says the item may not use the remote's copy. A move out of a Google Drive mount copies each link file and keeps it in the source, with the folders that hold it (see `remove_sources`), and the result counts them.
+/// A move inside one filesystem is a rename. A copy inside one mount asks the mount's remote to copy (`copy_in_mount`). A move the OS refuses as crossing filesystems, and a copy the remote does not make, copy `from` entry by entry: a copy does that only when the helper says the item may not use the remote's copy. A move then deletes exactly the source entries it copied, unchanged, once the whole copy is in place. A failed filesystem copy removes what it made and leaves `from` as it was. A move out of a Google Drive mount copies each link file and keeps it in the source, with the folders that hold it (see `remove_sources`), and the result counts them.
 pub fn transfer(from: &Path, to: &Path, kind: Transfer) -> Result<Transferred, String> {
     #[cfg(target_os = "macos")]
     let _from_scope = macos_security::retain_access(from)?;
@@ -722,9 +722,9 @@ pub fn replace(from: &Path, to: &Path, kind: Transfer) -> Result<Transferred, St
     }
 
     // Drive refuses a link file's copy under a name without its ending (#682).
-    let suffix = fs::symlink_metadata(to)
+    let suffix = fs::symlink_metadata(from)
         .ok()
-        .and_then(|metadata| drive_link_name(to, &metadata))
+        .and_then(|metadata| drive_link_name(from, &metadata))
         .map(|(_, google_type)| format!(".{google_type}.html"))
         .unwrap_or_default();
     let landing = to.with_file_name(format!(
@@ -1453,20 +1453,14 @@ fn link_name(file_name: &str) -> Option<(&str, &str)> {
             }
         }
     }
+    // Any word: the provider takes the type from the item's MIME type, so a new Google type needs no code.
     let (name, google_type) = stem.rsplit_once('.')?;
-    if google_type.is_empty()
-        || !google_type
-            .bytes()
-            .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'-')
-    {
-        return None;
-    }
-    Some((name, google_type))
+    (!google_type.is_empty()).then_some((name, google_type))
 }
 
 /// The Doc's own name and Google type of the Google Drive link file at `path`, as `metadata` read it, or `None` when it is not one. A link file is a read-only file in a Google Drive mount with a name `link_name` reads.
 ///
-/// Removing one trashes the Google Doc, Sheet, or shortcut it stands for, so a move keeps it (decision 0009, choice 8). Drive stores its name without the `.{type}.html` ending, so a name Marlin makes for its copy keeps that ending whole, with any mark before it (#682). A view-only `.html` file with such a name counts too, which keeps it in Drive: the safe side.
+/// Removing one trashes the Google Doc, Sheet, or shortcut it stands for, so a move keeps it (decision 0009, choice 8). Drive stores its name without the `.{type}.html` ending, so a name Marlin makes for its copy keeps that ending whole, with any mark before it (#682). A view-only `.html` file with such a name counts too, which keeps it in Drive: the safe side, and so does such a file in a FUSE mount the table does not hold.
 pub(crate) fn drive_link_name<'a>(
     path: &'a Path,
     metadata: &fs::Metadata,
@@ -1478,8 +1472,9 @@ pub(crate) fn drive_link_name<'a>(
     // Checked last: finding the mount can resolve the folder on the disk.
     let in_drive = match crate::mount_helper::holding_on_disk(path) {
         Some(mounted) => mounted.mount.provider == "gdrive",
-        // A mount the table does not hold, as before the app has listed the mounts, or another Marlin's, may be Google Drive's. Nothing mounts on Windows.
-        None => cfg!(unix) && !is_on_local_fs(path),
+        // A Marlin mount the table does not hold, as before the app has listed the mounts, or another Marlin's, may be Google Drive's. Its type names are those `get_fs_info` reads for a Marlin mount.
+        None => get_fs_info(path)
+            .is_ok_and(|info| matches!(info.fs_type.as_str(), "macfuse" | "fuse" | "fuse.marlin")),
     };
     in_drive.then_some(parts)
 }
@@ -1493,11 +1488,16 @@ pub(crate) fn drive_link_name<'a>(
 /// # Arguments
 /// * `dir` - The directory where the file will be placed
 /// * `desired_name` - The desired filename (just the name, not the full path)
+/// * `copy_of` - The item that will be copied or moved there, when there is one. A Google Drive link file's mark goes before its whole `.{type}.html` ending: Drive refuses a copy under a name that moves it (#682).
 ///
 /// # Returns
 /// * `Ok(PathBuf)` - A unique path that doesn't exist
 /// * `Err(String)` - If unable to allocate a unique name after all attempts
-pub fn allocate_unique_path(dir: &Path, desired_name: &str) -> Result<PathBuf, String> {
+pub fn allocate_unique_path(
+    dir: &Path,
+    desired_name: &str,
+    copy_of: Option<&Path>,
+) -> Result<PathBuf, String> {
     static FALLBACK_COUNTER: AtomicU64 = AtomicU64::new(0);
 
     // Sanitize the desired name to just the filename component
@@ -1511,10 +1511,12 @@ pub fn allocate_unique_path(dir: &Path, desired_name: &str) -> Result<PathBuf, S
         return Ok(base);
     }
 
-    // Extract stem and extension for generating variants. A Google Drive link file's mark goes before its whole `.{type}.html` ending: Drive refuses a copy under a name that moves it (#682).
-    let link = fs::symlink_metadata(&base)
-        .ok()
-        .and_then(|metadata| drive_link_name(&base, &metadata));
+    // Extract stem and extension for generating variants
+    let link = copy_of.and_then(|item| {
+        fs::symlink_metadata(item)
+            .ok()
+            .and_then(|metadata| drive_link_name(item, &metadata))
+    });
     let (stem, ext) = match link {
         Some((name, google_type)) => (name.to_string(), Some(format!("{google_type}.html"))),
         None => (
@@ -2826,7 +2828,9 @@ mod tests {
             b"local"
         );
 
-        let notes_copy = super::allocate_unique_path(&drive, "Notes.document.html").unwrap();
+        let doc = drive.join("Notes.document.html");
+        let notes_copy =
+            super::allocate_unique_path(&drive, "Notes.document.html", Some(&doc)).unwrap();
         assert_eq!(notes_copy, drive.join("Notes (2).document.html"));
         run(
             drive.join("Notes.document.html"),
@@ -2887,6 +2891,24 @@ mod tests {
             .collect();
         assert!(left.is_empty(), "{left:?}");
 
+        // The Doc coming in names its copy, whatever holds the name: here a page anyone may change.
+        let folder_b = drive.join("B");
+        std::fs::create_dir(&folder_b).unwrap();
+        std::fs::write(folder_b.join("Notes.document.html"), b"page").unwrap();
+        assert_eq!(
+            super::allocate_unique_path(&folder_b, "Notes.document.html", Some(&doc)).unwrap(),
+            folder_b.join("Notes (2).document.html")
+        );
+        let replaced_doc = tokio::task::spawn_blocking({
+            let from = doc.clone();
+            let to = folder_b.join("Notes.document.html");
+            move || replace(&from, &to, Transfer::Copy)
+        })
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(std::fs::read(&replaced_doc.path).unwrap(), b"doc copy");
+
         let across = run(
             drive.join("local.txt"),
             other_drive.join("local.txt"),
@@ -2917,6 +2939,7 @@ mod tests {
                 "My Drive/broken.txt",
                 "My Drive/taken.txt",
                 "My Drive/old.txt",
+                "My Drive/Notes.document.html",
             ]
         );
         let tos: Vec<&str> = requests
@@ -2939,6 +2962,11 @@ mod tests {
             "{}",
             tos[6]
         );
+        assert!(
+            tos[7].starts_with("My Drive/B/.marlin-replace-") && tos[7].ends_with(".document.html"),
+            "{}",
+            tos[7]
+        );
         for request in requests.iter() {
             assert_eq!(request["method"], "copy");
             assert_eq!(request["params"]["provider"], "gdrive");
@@ -2949,25 +2977,23 @@ mod tests {
         std::fs::create_dir(&plain_dir).unwrap();
         std::fs::write(plain_dir.join("Notes.document.html"), b"page").unwrap();
         assert_eq!(
-            super::allocate_unique_path(&plain_dir, "Notes.document.html").unwrap(),
+            super::allocate_unique_path(&plain_dir, "Notes.document.html", None).unwrap(),
             plain_dir.join("Notes.document (2).html")
         );
         // The good copy took `Notes (2).document.html`. This check is the shown name on its own.
         std::fs::remove_file(&notes_copy).unwrap();
-        std::fs::write(drive.join("Notes.document (2).html"), b"shown").unwrap();
-        std::fs::set_permissions(
-            drive.join("Notes.document (2).html"),
-            std::fs::Permissions::from_mode(0o400),
-        )
-        .unwrap();
+        let second = drive.join("Notes.document (2).html");
+        std::fs::write(&second, b"shown").unwrap();
+        std::fs::set_permissions(&second, std::fs::Permissions::from_mode(0o400)).unwrap();
         assert_eq!(
-            super::allocate_unique_path(&drive, "Notes.document (2).html").unwrap(),
+            super::allocate_unique_path(&drive, "Notes.document (2).html", Some(&second)).unwrap(),
             drive.join("Notes (2).document.html")
         );
         // A file anyone may change is no link file, so its mark goes before its last extension.
-        std::fs::write(drive.join("report.final.html"), b"page").unwrap();
+        let page = drive.join("report.final.html");
+        std::fs::write(&page, b"page").unwrap();
         assert_eq!(
-            super::allocate_unique_path(&drive, "report.final.html").unwrap(),
+            super::allocate_unique_path(&drive, "report.final.html", Some(&page)).unwrap(),
             drive.join("report.final (2).html")
         );
     }

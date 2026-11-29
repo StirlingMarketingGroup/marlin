@@ -155,7 +155,7 @@ export function showLinksKeptToast(
  * Builds the undo record for a paste or a drop and shows a toast with an Undo
  * button. Each source is matched to one pasted path, so two sources with the
  * same name never share one. A cut gives the items that stayed in Google Drive
- * no undo.
+ * no undo, and with nothing else to undo the toast has no Undo button.
  */
 export function pushUndoAndShowToast(
   result: Pick<PasteResult, 'pastedPaths' | 'keptPaths'>,
@@ -163,21 +163,25 @@ export function pushUndoAndShowToast(
   sourcePaths: string[],
   toastStore: ReturnType<typeof useToastStore.getState>
 ): void {
-  // A kept item's source is still there, so a move back would find its name taken.
-  const pastedPaths = isCut
-    ? result.pastedPaths.filter((path) => !result.keptPaths.includes(path))
-    : result.pastedPaths;
-  const count = pastedPaths.length;
-  if (count === 0) return;
+  const count = result.pastedPaths.length;
   const verb = isCut ? 'Moved' : 'Copied';
   const messageText = `${verb} ${count} item${count !== 1 ? 's' : ''}`;
+
+  // A kept item's source is still there, so a move back would find its name taken.
+  const undoable = isCut
+    ? result.pastedPaths.filter((path) => !result.keptPaths.includes(path))
+    : result.pastedPaths;
+  if (undoable.length === 0) {
+    toastStore.addToast({ type: 'success', message: messageText, duration: 8000 });
+    return;
+  }
 
   const undoStore = useUndoStore.getState();
   let undoId: string;
 
   if (isCut) {
     const files: Array<{ originalPath: string; currentPath: string }> = [];
-    const available = [...pastedPaths];
+    const available = [...undoable];
     for (const originalPath of sourcePaths) {
       const fileName = originalPath.split('/').pop() ?? originalPath;
       const idx = available.findIndex((p) => p.endsWith('/' + fileName));
@@ -188,7 +192,7 @@ export function pushUndoAndShowToast(
     }
     undoId = undoStore.pushUndo({ type: 'move', files }, messageText);
   } else {
-    undoId = undoStore.pushUndo({ type: 'copy', copiedPaths: pastedPaths }, messageText);
+    undoId = undoStore.pushUndo({ type: 'copy', copiedPaths: result.pastedPaths }, messageText);
   }
 
   let toastId = '';

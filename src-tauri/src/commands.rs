@@ -3178,7 +3178,7 @@ pub async fn paste_items_to_location(
                                 .map(|_| Some(candidate.to_string_lossy().to_string())),
                             // Merge not supported for cross-provider — use KeepBoth
                             ConflictAction::KeepBoth | ConflictAction::Merge => {
-                                allocate_unique_path(dest_dir.as_path(), &name).and_then(
+                                allocate_unique_path(dest_dir.as_path(), &name, None).and_then(
                                     |dest_path| {
                                         crate::fs_utils::transfer(
                                             Path::new(&temp_path),
@@ -3320,7 +3320,7 @@ pub async fn paste_items_to_location(
                             }
                             // Merge not supported for cross-provider — use KeepBoth
                             ConflictAction::KeepBoth | ConflictAction::Merge => {
-                                Ok(allocate_unique_path(dest_dir.as_path(), &name)?)
+                                Ok(allocate_unique_path(dest_dir.as_path(), &name, None)?)
                             }
                             ConflictAction::Rename => {
                                 let raw_name = custom_name
@@ -3469,7 +3469,7 @@ pub async fn paste_items_to_location(
                     let (_, sftp_host, sftp_port, sftp_remote_path) =
                         crate::locations::sftp::parse_sftp_url(source_location.raw())?;
 
-                    let dest_path = allocate_unique_path(dest_dir.as_path(), &name)?;
+                    let dest_path = allocate_unique_path(dest_dir.as_path(), &name, None)?;
                     let dest_path_string = dest_path.to_string_lossy().to_string();
 
                     crate::locations::sftp::download_file_from_sftp(
@@ -5135,7 +5135,7 @@ pub async fn compress_to_zip(
             let strip_root =
                 sources.len() == 1 && sources.first().map(|p| p.is_dir()).unwrap_or(false);
 
-            let final_path = allocate_unique_path(&dest_path, &sanitized_name)?;
+            let final_path = allocate_unique_path(&dest_path, &sanitized_name, None)?;
             let archive_name = final_path
                 .file_name()
                 .and_then(|s| s.to_str())
@@ -8452,9 +8452,9 @@ pub(crate) fn local_conflict_placement(
             Ok(Placement::MergeInto(dest_path))
         }
         // Merge on files (or non-matching dirs) falls back to KeepBoth
-        ConflictAction::Merge | ConflictAction::KeepBoth => {
-            Ok(Placement::TransferTo(allocate_unique_path(dest_dir, name)?))
-        }
+        ConflictAction::Merge | ConflictAction::KeepBoth => Ok(Placement::TransferTo(
+            allocate_unique_path(dest_dir, name, Some(source_path))?,
+        )),
     }
 }
 
@@ -8541,7 +8541,7 @@ pub(crate) fn merge_local_directory(
         }
         // A taken name gets a free numbered name, as Keep Both does.
         let target = if dest_metadata.is_ok() {
-            allocate_unique_path(dest, &entry_name)?
+            allocate_unique_path(dest, &entry_name, Some(&entry_path))?
         } else {
             dest_path
         };

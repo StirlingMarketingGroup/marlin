@@ -835,7 +835,7 @@ pub fn paste_image(destination: &str, filename: Option<&str>) -> Result<PasteIma
         format!("Screenshot {}.png", now.format("%Y-%m-%d at %H-%M-%S"))
     };
 
-    let final_target = allocate_unique_path(dest_path, &file_name)
+    let final_target = allocate_unique_path(dest_path, &file_name, None)
         .map_err(|e| format!("Failed to allocate unique path: {}", e))?;
 
     std::fs::write(&final_target, &image_data)
