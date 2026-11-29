@@ -2536,6 +2536,8 @@ describe('useAppStore', () => {
         clipboard_get_contents: { hasFiles: true, hasImage: false, filePaths, isCut },
         paste_items_to_location: {
           pastedPaths,
+          keptPaths: [],
+          linksKept: 0,
           skippedCount: filePaths.length - pastedPaths.length,
           errorMessage,
           cancelled: false,
@@ -2639,6 +2641,33 @@ describe('useAppStore', () => {
       expect(useToastStore.getState().toasts.map((toast) => toast.message)).toEqual([
         'Copied 1 item',
         'Failed to copy /src/b.txt: No space left on device',
+      ]);
+    });
+
+    it('says a Google Doc stayed in Drive when a later conflict was cancelled', async () => {
+      useToastStore.setState({ toasts: [] });
+      answerCommands({
+        clipboard_get_contents: {
+          hasFiles: true,
+          hasImage: false,
+          filePaths: ['/drive/Notes.document.html', '/drive/report.pdf'],
+          isCut: true,
+        },
+        paste_items_to_location: {
+          pastedPaths: ['/test/Notes.document.html'],
+          keptPaths: ['/test/Notes.document.html'],
+          linksKept: 1,
+          skippedCount: 1,
+          errorMessage: null,
+          cancelled: true,
+        },
+      });
+
+      await useAppStore.getState().pasteFiles();
+
+      expect(useToastStore.getState().toasts.map((toast) => toast.message)).toEqual([
+        'A Google Doc or other Google file stayed in Google Drive. Marlin copied a link to it.',
+        'Paste canceled. 1 file pasted before canceling.',
       ]);
     });
 

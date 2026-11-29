@@ -2652,6 +2652,8 @@ pub async fn paste_items_to_location(
     if total_items == 0 {
         return Ok(PasteResult {
             pasted_paths: vec![],
+            kept_paths: vec![],
+            links_kept: 0,
             skipped_count: 0,
             error_message: Some("No source paths provided".to_string()),
             cancelled: false,
@@ -2698,6 +2700,8 @@ pub async fn paste_items_to_location(
     );
 
     let mut pasted_paths: Vec<String> = Vec::new();
+    let mut kept_paths: Vec<String> = Vec::new();
+    let mut links_kept = 0usize;
     let mut skipped_count = 0usize;
     let mut completed = 0usize;
     let mut last_error: Option<String> = None;
@@ -2850,7 +2854,17 @@ pub async fn paste_items_to_location(
                             place_local_item(&source_path, placement, kind)
                         })
                         .await
-                        .unwrap_or_else(|err| Err(format!("Task join error: {err}"))),
+                        .unwrap_or_else(|err| Err(format!("Task join error: {err}")))
+                        .map(|placed| {
+                            placed.map(|placed| {
+                                let path = placed.path.to_string_lossy().into_owned();
+                                if placed.links_kept > 0 {
+                                    links_kept += placed.links_kept;
+                                    kept_paths.push(path.clone());
+                                }
+                                path
+                            })
+                        }),
                         Err(err) => Err(err),
                     }
                 }
@@ -3066,9 +3080,13 @@ pub async fn paste_items_to_location(
                         upload_file_to_gdrive(email, &local_path, &folder_id, &name).await?;
                         let dest_raw = join_dest_raw(&dest_scheme, &dest_dir_raw, &name);
                         if is_cut {
-                            if let Err(e) = fs::remove_file(&local_path) {
-                                last_error =
-                                    Some(format!("Uploaded but failed to delete source: {e}"));
+                            match remove_uploaded_source(&local_path) {
+                                Ok(true) => {
+                                    links_kept += 1;
+                                    kept_paths.push(dest_raw.clone());
+                                }
+                                Err(e) => last_error = Some(e),
+                                Ok(false) => {}
                             }
                         }
                         Ok(Some(dest_raw))
@@ -3160,7 +3178,7 @@ pub async fn paste_items_to_location(
                                 .map(|_| Some(candidate.to_string_lossy().to_string())),
                             // Merge not supported for cross-provider — use KeepBoth
                             ConflictAction::KeepBoth | ConflictAction::Merge => {
-                                allocate_unique_path(dest_dir.as_path(), &name).and_then(
+                                allocate_unique_path(dest_dir.as_path(), &name, None).and_then(
                                     |dest_path| {
                                         crate::fs_utils::transfer(
                                             Path::new(&temp_path),
@@ -3302,7 +3320,7 @@ pub async fn paste_items_to_location(
                             }
                             // Merge not supported for cross-provider — use KeepBoth
                             ConflictAction::KeepBoth | ConflictAction::Merge => {
-                                Ok(allocate_unique_path(dest_dir.as_path(), &name)?)
+                                Ok(allocate_unique_path(dest_dir.as_path(), &name, None)?)
                             }
                             ConflictAction::Rename => {
                                 let raw_name = custom_name
@@ -3381,9 +3399,13 @@ pub async fn paste_items_to_location(
 
                         let dest_raw = join_dest_raw(&dest_scheme, &dest_dir_raw, &uploaded_name);
                         if is_cut {
-                            if let Err(e) = fs::remove_file(&local_path) {
-                                last_error =
-                                    Some(format!("Uploaded but failed to delete source: {e}"));
+                            match remove_uploaded_source(&local_path) {
+                                Ok(true) => {
+                                    links_kept += 1;
+                                    kept_paths.push(dest_raw.clone());
+                                }
+                                Err(e) => last_error = Some(e),
+                                Ok(false) => {}
                             }
                         }
                         Ok(Some(dest_raw))
@@ -3447,7 +3469,7 @@ pub async fn paste_items_to_location(
                     let (_, sftp_host, sftp_port, sftp_remote_path) =
                         crate::locations::sftp::parse_sftp_url(source_location.raw())?;
 
-                    let dest_path = allocate_unique_path(dest_dir.as_path(), &name)?;
+                    let dest_path = allocate_unique_path(dest_dir.as_path(), &name, None)?;
                     let dest_path_string = dest_path.to_string_lossy().to_string();
 
                     crate::locations::sftp::download_file_from_sftp(
@@ -3482,9 +3504,13 @@ pub async fn paste_items_to_location(
 
                         let dest_raw = join_dest_raw(&dest_scheme, &dest_dir_raw, &uploaded_name);
                         if is_cut {
-                            if let Err(e) = fs::remove_file(&local_path) {
-                                last_error =
-                                    Some(format!("Uploaded but failed to delete source: {e}"));
+                            match remove_uploaded_source(&local_path) {
+                                Ok(true) => {
+                                    links_kept += 1;
+                                    kept_paths.push(dest_raw.clone());
+                                }
+                                Err(e) => last_error = Some(e),
+                                Ok(false) => {}
                             }
                         }
                         Ok(Some(dest_raw))
@@ -3688,6 +3714,8 @@ pub async fn paste_items_to_location(
 
     Ok(PasteResult {
         pasted_paths,
+        kept_paths,
+        links_kept,
         skipped_count,
         error_message: last_error,
         cancelled,
@@ -5107,7 +5135,7 @@ pub async fn compress_to_zip(
             let strip_root =
                 sources.len() == 1 && sources.first().map(|p| p.is_dir()).unwrap_or(false);
 
-            let final_path = allocate_unique_path(&dest_path, &sanitized_name)?;
+            let final_path = allocate_unique_path(&dest_path, &sanitized_name, None)?;
             let archive_name = final_path
                 .file_name()
                 .and_then(|s| s.to_str())
@@ -8424,50 +8452,58 @@ pub(crate) fn local_conflict_placement(
             Ok(Placement::MergeInto(dest_path))
         }
         // Merge on files (or non-matching dirs) falls back to KeepBoth
-        ConflictAction::Merge | ConflictAction::KeepBoth => {
-            Ok(Placement::TransferTo(allocate_unique_path(dest_dir, name)?))
-        }
+        ConflictAction::Merge | ConflictAction::KeepBoth => Ok(Placement::TransferTo(
+            allocate_unique_path(dest_dir, name, Some(source_path))?,
+        )),
     }
 }
 
-/// Copies or moves `source` where `placement` puts it, and returns that path, or `None` for `Skip`. It blocks, so the paste runs it on a blocking thread.
-fn place_local_item(
+/// Copies or moves `source` where `placement` puts it, and returns where it landed and how many Google Drive link files a move kept, or `None` for `Skip`. It blocks, so the paste runs it on a blocking thread.
+pub(crate) fn place_local_item(
     source: &Path,
     placement: Placement,
     kind: fs_utils::Transfer,
-) -> Result<Option<String>, String> {
-    let to = match placement {
-        Placement::Skip => return Ok(None),
-        Placement::TransferTo(to) => {
-            fs_utils::transfer(source, &to, kind)?;
-            to
-        }
-        Placement::ReplaceAt(to) => {
-            fs_utils::replace(source, &to, kind)?;
-            to
-        }
+) -> Result<Option<fs_utils::Transferred>, String> {
+    match placement {
+        Placement::Skip => Ok(None),
+        Placement::TransferTo(to) => Ok(Some(fs_utils::transfer(source, &to, kind)?)),
+        Placement::ReplaceAt(to) => Ok(Some(fs_utils::replace(source, &to, kind)?)),
         Placement::MergeInto(to) => {
-            merge_local_directory(source, &to, kind)?;
+            let links_kept = merge_local_directory(source, &to, kind)?;
             if kind == fs_utils::Transfer::Move {
                 // Only an empty folder goes: an entry the merge left keeps it.
                 let _ = fs::remove_dir(source);
             }
-            to
+            Ok(Some(fs_utils::Transferred {
+                path: to,
+                links_kept,
+            }))
         }
-    };
-    Ok(Some(to.to_string_lossy().to_string()))
+    }
 }
 
-/// Merges `source` into the folder `dest`: a subfolder whose name is a folder in `dest` merges into it, and every other entry is copied or moved there with `transfer`.
+/// Removes the local source of a file a cut uploaded to a remote folder. A Google Drive link file stays: removing it would trash the Google Doc it stands for (decision 0009, choice 8). Returns whether it stayed for that reason.
+fn remove_uploaded_source(local_path: &Path) -> Result<bool, String> {
+    let failed = |e: std::io::Error| format!("Uploaded but failed to delete source: {e}");
+    let metadata = fs::symlink_metadata(local_path).map_err(failed)?;
+    if fs_utils::drive_link_name(local_path, &metadata).is_some() {
+        return Ok(true);
+    }
+    fs::remove_file(local_path).map_err(failed)?;
+    Ok(false)
+}
+
+/// Merges `source` into the folder `dest`: a subfolder whose name is a folder in `dest` merges into it, and every other entry is copied or moved there with `transfer`, and returns how many Google Drive link files the moves kept.
 pub(crate) fn merge_local_directory(
     source: &Path,
     dest: &Path,
     kind: fs_utils::Transfer,
-) -> Result<(), String> {
+) -> Result<usize, String> {
     let entries = fs::read_dir(source)
         .map_err(|e| format!("Failed to read directory {}: {e}", source.display()))?;
     let source_metadata = fs::symlink_metadata(source)
         .map_err(|e| format!("Failed to read directory {}: {e}", source.display()))?;
+    let mut links_kept = 0usize;
 
     for entry in entries {
         let entry = entry.map_err(|e| format!("Failed to read entry: {e}"))?;
@@ -8497,7 +8533,7 @@ pub(crate) fn merge_local_directory(
                 .as_ref()
                 .is_ok_and(|metadata| metadata.is_dir())
         {
-            merge_local_directory(&entry_path, &dest_path, kind)?;
+            links_kept += merge_local_directory(&entry_path, &dest_path, kind)?;
             if kind == fs_utils::Transfer::Move {
                 let _ = fs::remove_dir(&entry_path);
             }
@@ -8505,14 +8541,14 @@ pub(crate) fn merge_local_directory(
         }
         // A taken name gets a free numbered name, as Keep Both does.
         let target = if dest_metadata.is_ok() {
-            allocate_unique_path(dest, &entry_name)?
+            allocate_unique_path(dest, &entry_name, Some(&entry_path))?
         } else {
             dest_path
         };
-        fs_utils::transfer(&entry_path, &target, kind)?;
+        links_kept += fs_utils::transfer(&entry_path, &target, kind)?.links_kept;
     }
 
-    Ok(())
+    Ok(links_kept)
 }
 
 /// Returns the platform-specific label for the file properties menu item.

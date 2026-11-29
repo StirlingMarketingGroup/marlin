@@ -164,6 +164,7 @@ impl LocationProvider for FileSystemProvider {
         spawn_blocking(move || transfer(&from_path, &to_path, Transfer::Copy))
             .await
             .map_err(|e| format!("Task join error: {}", e))?
+            .map(|_| ())
     }
 
     async fn move_item(&self, from: &Location, to: &Location) -> Result<(), String> {
@@ -173,6 +174,7 @@ impl LocationProvider for FileSystemProvider {
         spawn_blocking(move || transfer(&from_path, &to_path, Transfer::Move))
             .await
             .map_err(|e| format!("Task join error: {}", e))?
+            .map(|_| ())
     }
 }
 

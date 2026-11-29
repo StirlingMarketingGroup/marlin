@@ -1,7 +1,7 @@
 import { create } from 'zustand';
 import { invoke } from '@tauri-apps/api/core';
 import { useToastStore } from './useToastStore';
-import type { TrashPathsResponse, UndoTrashResponse } from '../types';
+import type { PasteResult, TrashPathsResponse, UndoTrashResponse } from '../types';
 
 export interface UndoMoveRecord {
   type: 'move';
@@ -132,12 +132,33 @@ export function undoFromToast(undoId: string, toastId: string): void {
 }
 
 /**
+ * Says how many Google Docs and other Google files a cut kept in Google Drive,
+ * with a link to each at the destination. A paste or drop says it whatever else
+ * happened, a cancel included.
+ */
+export function showLinksKeptToast(
+  linksKept: number,
+  toastStore: ReturnType<typeof useToastStore.getState>
+): void {
+  if (linksKept === 0) return;
+  toastStore.addToast({
+    type: 'info',
+    message:
+      linksKept === 1
+        ? 'A Google Doc or other Google file stayed in Google Drive. Marlin copied a link to it.'
+        : `${linksKept} Google Docs or other Google files stayed in Google Drive. Marlin copied a link to each.`,
+    duration: 8000,
+  });
+}
+
+/**
  * Builds the undo record for a paste or a drop and shows a toast with an Undo
  * button. Each source is matched to one pasted path, so two sources with the
- * same name never share one.
+ * same name never share one. A cut gives the items that stayed in Google Drive
+ * no undo, and with nothing else to undo the toast has no Undo button.
  */
 export function pushUndoAndShowToast(
-  result: { pastedPaths: string[] },
+  result: Pick<PasteResult, 'pastedPaths' | 'keptPaths'>,
   isCut: boolean,
   sourcePaths: string[],
   toastStore: ReturnType<typeof useToastStore.getState>
@@ -146,12 +167,21 @@ export function pushUndoAndShowToast(
   const verb = isCut ? 'Moved' : 'Copied';
   const messageText = `${verb} ${count} item${count !== 1 ? 's' : ''}`;
 
+  // A kept item's source is still there, so a move back would find its name taken.
+  const undoable = isCut
+    ? result.pastedPaths.filter((path) => !result.keptPaths.includes(path))
+    : result.pastedPaths;
+  if (undoable.length === 0) {
+    toastStore.addToast({ type: 'success', message: messageText, duration: 8000 });
+    return;
+  }
+
   const undoStore = useUndoStore.getState();
   let undoId: string;
 
   if (isCut) {
     const files: Array<{ originalPath: string; currentPath: string }> = [];
-    const available = [...result.pastedPaths];
+    const available = [...undoable];
     for (const originalPath of sourcePaths) {
       const fileName = originalPath.split('/').pop() ?? originalPath;
       const idx = available.findIndex((p) => p.endsWith('/' + fileName));

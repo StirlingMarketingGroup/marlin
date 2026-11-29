@@ -330,6 +330,8 @@ test(
     });
     expect(paste).toEqual({
       pastedPaths: [path.join(pasted, '.env'), path.join(pasted, 'notes: draft.txt')],
+      keptPaths: [],
+      linksKept: 0,
       skippedCount: 0,
       errorMessage: null,
       cancelled: false,
@@ -348,6 +350,8 @@ test(
       });
       expect(uploaded).toEqual({
         pastedPaths: [`${remote}/${name}`],
+        keptPaths: [],
+        linksKept: 0,
         skippedCount: 0,
         errorMessage: null,
         cancelled: false,
@@ -366,6 +370,8 @@ test(
     });
     expect(besideLink).toEqual({
       pastedPaths: [`${remote}/report (2).txt`],
+      keptPaths: [],
+      linksKept: 0,
       skippedCount: 0,
       errorMessage: null,
       cancelled: false,
@@ -382,6 +388,8 @@ test(
     });
     expect(copied).toEqual({
       pastedPaths: [`${remote}/copies/hello.txt`],
+      keptPaths: [],
+      linksKept: 0,
       skippedCount: 0,
       errorMessage: null,
       cancelled: false,

@@ -180,7 +180,7 @@ A link file as the parent of `create_folder`, `create_file`, or `check_new_item`
 
 **Retries.** `create_folder` gets one id from `generateIds` per call and sends it on every try of the POST, so a retry after a 5xx cannot make a second folder: if the first try made it, Google answers 409, and the provider reads the folder by that id. A dropped connection is `Offline`, and a new call gets a new id. The core lists the parent before a new `mkdir`, so it finds a folder an earlier call made. A move whose answer was lost is read back. Google may refuse a resent move, because the item already has that parent ("duplicate parent", a 400). So a failed move counts as done when the item is already in the destination under the name that was sent. A plain rename is read back the same way. Only `Other` and `Offline` are read back: a server error, a rate limit that outlasted the retries, a status the table does not name, a dropped connection, or an answer that cannot be read.
 
-**A duplicate link file cannot be moved under its shown name.** The core shows the second `Notes` Doc as `Notes.document (2).html`, with ` (2)` before `.html`. That name does not keep the `.document.html` ending, so the rename is `NotSupported`, and no change is sent.
+**A duplicate link file cannot be moved under its shown name.** The core shows the second `Notes` Doc as `Notes.document (2).html`, with ` (2)` before `.html`. That name does not keep the `.document.html` ending, so the rename is `NotSupported`, and no change is sent. A copy under that name fails the same way (#794).
 
 ## Copies
 
