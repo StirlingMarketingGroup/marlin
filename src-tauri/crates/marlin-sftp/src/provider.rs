@@ -1,3 +1,4 @@
+use std::collections::HashSet;
 use std::future::Future;
 use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
@@ -205,6 +206,8 @@ struct Inner {
     slot: Mutex<Slot>,
     /// Temporary files of uploads whose connection was lost before they could be removed. The next upload removes them.
     strays: Mutex<Vec<String>>,
+    /// Folders that kept the empty file of an `ask_may_add`, because the server took it and refused to remove it, as an upload-only inbox does. They are not asked again: each question would leave one more file.
+    kept_probes: Mutex<HashSet<String>>,
 }
 
 /// The provider's one connection.
@@ -579,7 +582,7 @@ async fn folder_failure(conn: &Arc<Connection>, path: &str) -> Failure {
     }
 }
 
-/// The temporary file an upload made. Unless [`Temporary::keep`] ran, dropping it removes the file, so a dropped future or a call that fails leaves nothing behind. When the connection is lost first, the provider keeps the path, and its next upload removes the file.
+/// The temporary file an upload, or [`SftpProvider::ask_may_add`], made. Unless [`Temporary::keep`] ran, dropping it removes the file, so a dropped future or a call that fails leaves nothing behind. When the connection is lost first, the provider keeps the path, and its next upload removes the file.
 struct Temporary {
     conn: Arc<Connection>,
     path: String,
@@ -590,6 +593,13 @@ impl Temporary {
     /// The upload published the file, so dropping the guard must not remove it.
     fn keep(mut self) {
         self.kept = true;
+    }
+
+    /// Removes the file now and says whether the server refused, so the file stays. The guard stays armed until the answer, so a call dropped during the remove still removes the file.
+    async fn remove(mut self) -> bool {
+        let refused = remove_temporary(Arc::clone(&self.conn), self.path.clone()).await;
+        self.kept = true;
+        refused
     }
 }
 
@@ -609,12 +619,19 @@ impl Drop for Temporary {
     }
 }
 
-/// Removes an upload's temporary file. When the connection is lost first, the provider keeps the path, and its next upload tries again.
-async fn remove_temporary(conn: Arc<Connection>, path: String) {
-    if let Err(Failure::Lost) = ask(&conn.ended, conn.sftp.remove(path.as_str())).await {
-        if let Some(provider) = conn.provider.upgrade() {
-            provider.strays.lock().unwrap().push(path);
+/// Removes a temporary file. When the connection is lost first, the provider keeps the path, and its next upload tries again. Returns true when the server refused the remove, so the file stays.
+async fn remove_temporary(conn: Arc<Connection>, path: String) -> bool {
+    match ask(&conn.ended, conn.sftp.remove(path.as_str())).await {
+        // A file already gone was taken by someone else, as a job that picks up new files in an inbox does.
+        Ok(Ok(_) | Err(StatusCode::NoSuchFile)) => false,
+        Ok(Err(_)) => true,
+        Err(Failure::Lost) => {
+            if let Some(provider) = conn.provider.upgrade() {
+                provider.strays.lock().unwrap().push(path);
+            }
+            false
         }
+        Err(Failure::Error(_)) => false,
     }
 }
 
@@ -655,21 +672,12 @@ async fn swap(conn: &Connection, from: &str, to: &str) -> Result<Answer<()>, Fai
     }
 }
 
-/// Writes the local file `from` to a new file under a temporary name in `folder`, sets its modified time, puts it on the server's disk when the server can (`fsync@openssh.com`), and reads its attributes back. It returns the file still open: the caller closes it, and a replace first sets the owner and the mode through the handle, which stays on the file whatever happens to its name. A `private` file has mode `0600` until its caller sets another. Pieces of `write_len` go out `IN_FLIGHT` at a time, and `progress` hears the bytes the server has taken, in order. Once its open answered, the temporary file is removed when this or the caller fails or is dropped (see [`Temporary`]).
-async fn upload(
+/// Makes an empty file under a new temporary name in `folder`, open for writing: an upload's first step, and the whole of [`SftpProvider::ask_may_add`]. A `private` file has mode `0600` until its caller sets another. Once the open answered, the guard removes the file when it is dropped.
+async fn open_temporary(
     conn: &Arc<Connection>,
     folder: &str,
-    from: &Path,
-    modified: SystemTime,
     private: bool,
-    progress: &Progress,
-) -> Result<(Temporary, OpenHandle, FileAttributes), Failure> {
-    if let Some(provider) = conn.provider.upgrade() {
-        let strays = std::mem::take(&mut *provider.strays.lock().unwrap());
-        for path in strays {
-            tokio::spawn(remove_temporary(Arc::clone(conn), path));
-        }
-    }
+) -> Result<(Temporary, OpenHandle), Failure> {
     // The process id, the time, and a counter keep names apart, and the open's `EXCLUDE` refuses a name that exists. It is short, so it fits next to any name a folder already holds.
     static NEXT: AtomicU64 = AtomicU64::new(0);
     let nanos = SystemTime::now()
@@ -687,11 +695,32 @@ async fn upload(
         open_attrs,
     );
     let handle = open_handle(conn, opened).await??;
-    let temporary = Temporary {
-        conn: Arc::clone(conn),
-        path,
-        kept: false,
-    };
+    Ok((
+        Temporary {
+            conn: Arc::clone(conn),
+            path,
+            kept: false,
+        },
+        handle,
+    ))
+}
+
+/// Writes the local file `from` to a new file under a temporary name in `folder`, sets its modified time, puts it on the server's disk when the server can (`fsync@openssh.com`), and reads its attributes back. It returns the file still open: the caller closes it, and a replace first sets the owner and the mode through the handle, which stays on the file whatever happens to its name. A `private` file has mode `0600` until its caller sets another. Pieces of `write_len` go out `IN_FLIGHT` at a time, and `progress` hears the bytes the server has taken, in order. Once its open answered, the temporary file is removed when this or the caller fails or is dropped (see [`Temporary`]).
+async fn upload(
+    conn: &Arc<Connection>,
+    folder: &str,
+    from: &Path,
+    modified: SystemTime,
+    private: bool,
+    progress: &Progress,
+) -> Result<(Temporary, OpenHandle, FileAttributes), Failure> {
+    if let Some(provider) = conn.provider.upgrade() {
+        let strays = std::mem::take(&mut *provider.strays.lock().unwrap());
+        for path in strays {
+            tokio::spawn(remove_temporary(Arc::clone(conn), path));
+        }
+    }
+    let (temporary, handle) = open_temporary(conn, folder, private).await?;
 
     let from = from.to_path_buf();
     let length = tokio::task::spawn_blocking({
@@ -776,6 +805,7 @@ impl SftpProvider {
                 account,
                 slot: Mutex::new(Slot::Empty),
                 strays: Mutex::new(Vec::new()),
+                kept_probes: Mutex::new(HashSet::new()),
             }),
         }
     }
@@ -1020,6 +1050,31 @@ impl Provider for SftpProvider {
 
     fn check_new_item(&self, _folder: &ItemId, name: &str) -> Result<(), VfsError> {
         check_name(name)
+    }
+
+    fn asks_may_add(&self) -> bool {
+        true
+    }
+
+    async fn ask_may_add(&self, folder: &ItemId) -> Result<(), VfsError> {
+        let folder = folder.0.as_str();
+        // The server took a file there already.
+        if self.inner.kept_probes.lock().unwrap().contains(folder) {
+            return Ok(());
+        }
+        let kept_probes = &self.inner.kept_probes;
+        // SFTP has no request that asks this, and the folder's mode does not answer it: an access list or a FUSE mount on the server can let the account add where the mode says no. So the provider makes the empty file an upload of a new file starts with, and removes it (decision 0014).
+        self.run_once(|conn| async move {
+            let (temporary, handle) = open_temporary(&conn, folder, false).await?;
+            // A close the server refuses does not change the answer: the file was made.
+            let _ = handle.close().await?;
+            let refused = temporary.remove().await;
+            if refused {
+                kept_probes.lock().unwrap().insert(folder.to_string());
+            }
+            Ok(())
+        })
+        .await
     }
 
     async fn create_folder(&self, parent: &ItemId, name: &str) -> Result<Item, VfsError> {

@@ -268,6 +268,7 @@ pub(super) fn recover(
                 handles: 0,
                 writers: 0,
                 attributes: None,
+                may_add: None,
                 bytes: Bytes::Spooled(id),
             },
         );

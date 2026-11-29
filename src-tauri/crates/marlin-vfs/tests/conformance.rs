@@ -2230,6 +2230,140 @@ async fn a_new_file_in_a_folder_that_loses_the_right_after_its_answer_is_refused
     assert!(provider.list(&theirs_id).await.unwrap().is_empty());
 }
 
+#[tokio::test(start_paused = true)]
+async fn a_folder_the_remote_refuses_is_asked_once_and_refuses_new_files_at_once() {
+    let (provider, vfs, dir) = spooled_mount(Options::default(), 1024 * 1024, never_local);
+    provider.answer_may_add(true);
+    provider.hide_folder_marks(true);
+    let theirs_id = provider.add_folder(&provider.root(), "theirs");
+    provider.set_read_only(&theirs_id, true);
+    let theirs = vfs.lookup(Vfs::ROOT, "theirs").await.unwrap();
+    assert!(!theirs.attributes.read_only);
+    assert_eq!(
+        vfs.create(theirs.node, "a.txt", Access::Write).await,
+        Err(VfsError::AccessDenied)
+    );
+    assert_eq!(spool_files(&dir), 0);
+    assert!(vfs.unsent().is_empty());
+    assert_eq!(provider.may_add_asks(), 1);
+    assert_eq!(
+        vfs.create(theirs.node, "again.txt", Access::Write).await,
+        Err(VfsError::AccessDenied)
+    );
+    let (_made, handle) = vfs.create(Vfs::ROOT, "b.txt", Access::Write).await.unwrap();
+    vfs.release(handle);
+    assert_eq!(
+        vfs.rename(Vfs::ROOT, "b.txt", theirs.node, "b.txt", IfExists::Refuse)
+            .await,
+        Err(VfsError::AccessDenied)
+    );
+    assert_eq!(provider.may_add_asks(), 2);
+    vfs.lookup(Vfs::ROOT, "b.txt").await.unwrap();
+    advance(Options::default().may_add_ttl).await;
+    assert_eq!(
+        vfs.create(theirs.node, "later.txt", Access::Write).await,
+        Err(VfsError::AccessDenied)
+    );
+    assert_eq!(provider.may_add_asks(), 3);
+    assert_eq!(
+        vfs.create_folder(theirs.node, "c").await.unwrap_err(),
+        VfsError::AccessDenied
+    );
+    // The remote grants the right. A refresh drops the no, so the next new file asks again.
+    provider.set_read_only(&theirs_id, false);
+    vfs.refresh();
+    vfs.create(theirs.node, "granted.txt", Access::Write)
+        .await
+        .unwrap();
+    assert_eq!(provider.may_add_asks(), 4);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_folder_the_remote_takes_new_files_in_is_asked_once_per_answer() {
+    let (provider, vfs, _dir) = spooled_mount(Options::default(), 1024 * 1024, finder_files);
+    provider.answer_may_add(true);
+    provider.hide_folder_marks(true);
+    provider.add_folder(&provider.root(), "ours");
+    provider.add_folder(&provider.root(), "fresh");
+    let ours = vfs.lookup(Vfs::ROOT, "ours").await.unwrap();
+    let fresh = vfs.lookup(Vfs::ROOT, "fresh").await.unwrap();
+    vfs.create(ours.node, "a.txt", Access::Write).await.unwrap();
+    vfs.create(ours.node, "b.txt", Access::Write).await.unwrap();
+    assert_eq!(provider.may_add_asks(), 1);
+    advance(Options::default().may_add_ttl).await;
+    vfs.create(ours.node, "c.txt", Access::Write).await.unwrap();
+    assert_eq!(provider.may_add_asks(), 2);
+    vfs.create(fresh.node, ".DS_Store", Access::Write)
+        .await
+        .unwrap();
+    assert_eq!(provider.may_add_asks(), 2);
+    // A folder this mount just made takes new files without a question.
+    let made = vfs.create_folder(ours.node, "made").await.unwrap();
+    vfs.create(made.node, "d.txt", Access::Write).await.unwrap();
+    assert_eq!(provider.may_add_asks(), 2);
+}
+
+#[tokio::test]
+async fn a_question_the_remote_cannot_answer_lets_the_new_file_be_made() {
+    let (provider, vfs, _dir) = spooled_mount(Options::default(), 1024 * 1024, never_local);
+    provider.answer_may_add(true);
+    provider.hide_folder_marks(true);
+    let theirs_id = provider.add_folder(&provider.root(), "theirs");
+    provider.add_file(&theirs_id, "in.txt", b"in");
+    provider.set_read_only(&theirs_id, true);
+    let theirs = vfs.lookup(Vfs::ROOT, "theirs").await.unwrap();
+    vfs.lookup(theirs.node, "in.txt").await.unwrap();
+    provider.fail_with(Some(VfsError::Offline));
+    vfs.create(theirs.node, "a.txt", Access::Write)
+        .await
+        .unwrap();
+    provider.fail_with(None);
+    assert_eq!(
+        vfs.create(theirs.node, "b.txt", Access::Write).await,
+        Err(VfsError::AccessDenied)
+    );
+    assert_eq!(provider.may_add_asks(), 2);
+}
+
+#[tokio::test]
+async fn a_folder_the_remote_cannot_add_to_for_good_is_a_no_too() {
+    let (provider, vfs, dir) = spooled_mount(Options::default(), 1024 * 1024, never_local);
+    provider.answer_may_add(true);
+    let ours_id = provider.add_folder(&provider.root(), "ours");
+    provider.add_file(&ours_id, "in.txt", b"in");
+    let ours = vfs.lookup(Vfs::ROOT, "ours").await.unwrap();
+    vfs.lookup(ours.node, "in.txt").await.unwrap();
+    // A read-only disk answers this, and an upload would stop on it for good.
+    provider.fail_with(Some(VfsError::NotSupported));
+    assert_eq!(
+        vfs.create(ours.node, "a.txt", Access::Write).await,
+        Err(VfsError::AccessDenied)
+    );
+    provider.fail_with(None);
+    assert_eq!(
+        vfs.create(ours.node, "b.txt", Access::Write).await,
+        Err(VfsError::AccessDenied)
+    );
+    assert_eq!(provider.may_add_asks(), 1);
+    assert_eq!(spool_files(&dir), 0);
+}
+
+#[tokio::test]
+async fn a_folder_marked_read_only_refuses_without_a_question() {
+    let (provider, vfs, dir) = spooled_mount(Options::default(), 1024 * 1024, never_local);
+    provider.answer_may_add(true);
+    let theirs_id = provider.add_folder(&provider.root(), "theirs");
+    provider.set_read_only(&theirs_id, true);
+    let theirs = vfs.lookup(Vfs::ROOT, "theirs").await.unwrap();
+    assert!(theirs.attributes.read_only);
+    assert_eq!(
+        vfs.create(theirs.node, "a.txt", Access::Write).await,
+        Err(VfsError::AccessDenied)
+    );
+    assert_eq!(spool_files(&dir), 0);
+    assert_eq!(provider.may_add_asks(), 0);
+}
+
 #[tokio::test]
 async fn a_remote_item_that_takes_a_new_files_name_gets_a_suffix() {
     let (provider, vfs, _dir) = spooled_mount(Options::default(), 1024 * 1024, never_local);

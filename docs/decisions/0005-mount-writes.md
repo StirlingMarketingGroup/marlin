@@ -1,6 +1,6 @@
 # 0005: A mount takes writes into a local spool and uploads after the last close
 
-**Status:** accepted
+**Status:** accepted; choice 3 gets one exception by [0014](0014-the-core-asks-once-whether-a-folder-takes-new-files.md): the first new file in a folder asks whether the folder takes new files
 **Date:** 2026-11-18
 **Issue:** #376 (epic #368)
 

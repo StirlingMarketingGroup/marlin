@@ -14,7 +14,9 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use marlin_sftp::{add_server, Config, SftpAccount, SftpProvider};
 use marlin_test_sshd::{Proxy, Sshd};
-use marlin_vfs::{ItemId, Kind, Provider, Revision, Space, VfsError};
+use marlin_vfs::{
+    Access, ItemId, Kind, Options, Provider, Revision, Space, Spool, Vfs, VfsError, POSIX,
+};
 use russh::keys::{Algorithm, PrivateKey};
 use russh::server::{Auth, Handler, Msg, Server, Session};
 use russh::{Channel, ChannelId};
@@ -1685,6 +1687,135 @@ async fn a_link_the_server_does_not_resolve_is_not_replaced() {
             Err(VfsError::NotSupported)
         );
         assert_eq!(fake.server.writes.load(Ordering::SeqCst), 0);
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn sshd_answers_whether_a_folder_takes_new_files() {
+    marlin_test_keychain::install();
+    within(async {
+        let harness = Harness::start().await;
+        harness.save("ed25519");
+        let provider = harness.provider(Duration::from_secs(60));
+        // Root may add to any folder, so a run as root sees no refusal.
+        let refuses = fs::metadata(&harness.root).unwrap().uid() != 0;
+
+        let asked = harness.root.join("asked");
+        let locked = asked.join("locked");
+        let open = asked.join("open");
+        fs::create_dir_all(&locked).unwrap();
+        fs::set_permissions(&locked, fs::Permissions::from_mode(0o555)).unwrap();
+        fs::create_dir(&open).unwrap();
+        fs::set_permissions(&open, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let locked_answer = provider.ask_may_add(&id_of(&locked)).await;
+        if refuses {
+            assert_eq!(locked_answer, Err(VfsError::AccessDenied));
+        } else {
+            assert_eq!(locked_answer, Ok(()));
+        }
+        assert_eq!(provider.ask_may_add(&id_of(&open)).await, Ok(()));
+        assert!(temporary_names(&open).is_empty());
+        assert!(temporary_names(&locked).is_empty());
+        if refuses {
+            // Root owns /, with mode 0755 on macOS and Linux. Linux answers permission denied. macOS's signed system volume is read-only, so the open fails with EROFS and OpenSSH answers a generic failure.
+            let root_answer = provider.ask_may_add(&ItemId("/".into())).await;
+            assert!(
+                matches!(
+                    root_answer,
+                    Err(VfsError::AccessDenied | VfsError::NotSupported)
+                ),
+                "{root_answer:?}"
+            );
+        }
+        fs::set_permissions(&locked, fs::Permissions::from_mode(0o755)).unwrap();
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn an_inbox_that_refuses_removes_keeps_one_question_file() {
+    marlin_test_keychain::install();
+    within(async {
+        let harness = Harness::start_with(Sshd::start_denying("remove").await).await;
+        harness.save("ed25519");
+        let provider = harness.provider(Duration::from_secs(60));
+        let inbox = harness.root.join("inbox");
+        fs::create_dir(&inbox).unwrap();
+        assert_eq!(provider.ask_may_add(&id_of(&inbox)).await, Ok(()));
+        assert_eq!(provider.ask_may_add(&id_of(&inbox)).await, Ok(()));
+        // The server refused to remove the first question's file, so the second makes none.
+        assert_eq!(temporary_names(&inbox).len(), 1);
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_new_file_in_a_folder_the_server_refuses_fails_at_once() {
+    marlin_test_keychain::install();
+    within(async {
+        let harness = Harness::start().await;
+        harness.save("ed25519");
+        let provider = harness.provider(Duration::from_secs(60));
+        // Root may add to any folder, so a run as root sees no refusal.
+        let refuses = fs::metadata(&harness.root).unwrap().uid() != 0;
+
+        let made = harness.root.join("made");
+        let locked = made.join("locked");
+        let open = made.join("open");
+        fs::create_dir_all(&locked).unwrap();
+        fs::set_permissions(&locked, fs::Permissions::from_mode(0o555)).unwrap();
+        fs::create_dir(&open).unwrap();
+        fs::set_permissions(&open, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let dir = tempfile::tempdir().unwrap();
+        let before = names_of(dir.path());
+        let vfs = Vfs::new(Arc::new(provider), POSIX, Options::default())
+            .take_writes(Spool {
+                folder: dir.path().to_path_buf(),
+                limit: 1 << 20,
+                stays_local: |_| false,
+            })
+            .unwrap();
+
+        let mut node = Vfs::ROOT;
+        for component in made.components() {
+            let std::path::Component::Normal(name) = component else {
+                continue;
+            };
+            node = vfs
+                .lookup(node, &name.to_string_lossy())
+                .await
+                .unwrap()
+                .node;
+        }
+        let locked_node = vfs.lookup(node, "locked").await.unwrap().node;
+        let open_node = vfs.lookup(node, "open").await.unwrap().node;
+
+        let made_in_locked = vfs
+            .create(locked_node, "new.txt", Access::Write)
+            .await
+            .map(|_| ());
+        if refuses {
+            assert_eq!(made_in_locked, Err(VfsError::AccessDenied));
+            // The top of the mount is /: permission denied on Linux, and a generic failure from macOS's read-only system volume, which is a no too.
+            assert_eq!(
+                vfs.create(Vfs::ROOT, "new.txt", Access::Write)
+                    .await
+                    .map(|_| ()),
+                Err(VfsError::AccessDenied)
+            );
+            assert_eq!(names_of(dir.path()), before);
+        } else {
+            assert_eq!(made_in_locked, Ok(()));
+        }
+        vfs.create(open_node, "new.txt", Access::Write)
+            .await
+            .unwrap();
+        assert!(temporary_names(&locked).is_empty());
+        assert!(temporary_names(&open).is_empty());
+        fs::set_permissions(&locked, fs::Permissions::from_mode(0o755)).unwrap();
     })
     .await;
 }
