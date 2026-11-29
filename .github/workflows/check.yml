@@ -7,7 +7,9 @@ on:
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: true
+  # Only PR runs are cancelled by a newer push. A master run saves the Rust cache that
+  # every PR restores.
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 # dorny/paths-filter reads a pull request's changed files through the API.
 permissions:
@@ -27,7 +29,8 @@ jobs:
   # Rust cache.
   lint-typecheck-rust:
     runs-on: ubuntu-24.04
-    timeout-minutes: 90
+    # About three times a run with no Rust cache (14 minutes on 2026-11-29).
+    timeout-minutes: 45
     env:
       # app-tests/build-app.ts builds the test app in this folder, so the other Rust steps
       # build here too.
@@ -83,8 +86,7 @@ jobs:
           # A pull request can restore its base branch's caches, never another pull
           # request's. So only master saves one: a pull request's own cache would only
           # fill the repository's 10 GB.
-          # TEMPORARY (#796): this branch also saves, so a rerun measures a warm run.
-          save-if: ${{ github.ref == 'refs/heads/master' || github.head_ref == 'ci/github-hosted-runners' }}
+          save-if: ${{ github.ref == 'refs/heads/master' }}
 
       - name: Install system dependencies (Ubuntu)
         if: steps.changes.outputs.check == 'true'
@@ -166,17 +168,9 @@ jobs:
           npm run install:cargo-about
           npm run check:licenses
 
-      # TEMPORARY (#796): sizes for the cache and disk budget. Removed before merge.
-      - name: Disk and build folder sizes
-        if: always() && steps.changes.outputs.check == 'true'
-        run: |
-          df -h / /mnt || true
-          du -sh "$CARGO_TARGET_DIR" ~/.cargo ~/.rustup node_modules || true
-          nproc
-          free -g
-
   e2e-tests:
     runs-on: ubuntu-24.04
+    # About four times a run (5 minutes on 2026-11-29).
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@v7

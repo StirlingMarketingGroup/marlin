@@ -5,7 +5,7 @@
 The helper mounts a Google account, a saved SFTP server, or a saved SMB server through it: see [Providers](mount-helper.md#providers). No part of the UI asks for a mount yet (#377).
 
 **Covers:** `src-tauri/crates/marlin-fuse/` except its macOS half (`src/macos.rs`, `src/macos/`, `test-on-mac.sh`), and the adapter wiring in `src-tauri/crates/marlin-mount/src/adapter.rs`
-**Checked against the code:** 2026-11-26
+**Checked against the code:** 2026-11-29
 
 The design is in [decision 0001](decisions/0001-mount-architecture.md), choices 2 and 6.
 
@@ -133,12 +133,12 @@ These runs use `MemoryProvider`, which uploads at once. They say nothing about t
 
 ## Tested, and not
 
-| What                                                                           | State                                                     |
-| ------------------------------------------------------------------------------ | --------------------------------------------------------- |
-| Debian 12 container (`fuse3` 3.14), a user who is not root                     | Tested by `test-in-docker.sh`, 2026-11-24                 |
-| A CI runner                                                                    | Not tested. Risk 9 in decision 0001 is still open (#485). |
-| A bare Linux desktop: file managers, drag and drop, file dialogs, thumbnailers | Not tested (#486).                                        |
-| Flatpak, Snap, AppImage                                                        | Not tested (#486).                                        |
+| What                                                                           | State                                                                                                                                          |
+| ------------------------------------------------------------------------------ | ---------------------------------------------------------------------------------------------------------------------------------------------- |
+| Debian 12 container (`fuse3` 3.14), a user who is not root                     | Tested by `test-in-docker.sh`, 2026-11-24                                                                                                      |
+| GitHub's `ubuntu-24.04` runner, as the runner user with `fuse3`                | Mounts: the real-app test `gdrive-mount.test.ts` runs there in `check.yml`, 2026-11-29. The adapter's own mount tests do not run in CI (#485). |
+| A bare Linux desktop: file managers, drag and drop, file dialogs, thumbnailers | Not tested (#486).                                                                                                                             |
+| Flatpak, Snap, AppImage                                                        | Not tested (#486).                                                                                                                             |
 
 Known limits:
 

@@ -31,7 +31,7 @@ CI also runs `npm run check:licenses`, which is not part of `npm run check`: see
 
 CI skips a job's steps when the files they cover did not change (`check.yml` uses path filters). The Rust tests have a narrower filter than the static checks: see [Rust tests](#rust-tests).
 
-**CI runs on GitHub's own runners** (`ubuntu-24.04`), and each job starts on a fresh machine. The `lint-typecheck-rust` job builds all its Rust in one folder, `src-tauri/target/app-test`, where `app-tests/build-app.ts` builds the test app. `Swatinem/rust-cache` keeps the compiled dependencies and `~/.cargo` (cargo-about's binary too) from one run to the next. Only a push to `master` saves that cache: a PR can restore its base branch's caches, never another PR's, and the repository has 10 GB of cache in all. The workspace's own crates, the app among them, compile on every run. TIMES-796 Every Rust build in `check.yml` runs with `RUSTFLAGS=-D warnings`, so the real-app test build reuses most of the crates the Rust tests compiled. It also runs with `CARGO_PROFILE_DEV_DEBUG=line-tables-only`: the builds take a fraction of the disk of full debug info, and a backtrace (`RUST_BACKTRACE=1`) still names file and line.
+**CI runs on GitHub's own runners** (`ubuntu-24.04`), and each job starts on a fresh machine. The `lint-typecheck-rust` job builds all its Rust in one folder, `src-tauri/target/app-test`, where `app-tests/build-app.ts` builds the test app. `Swatinem/rust-cache` keeps the compiled dependencies and `~/.cargo` (cargo-about's binary too) from one run to the next. Only a push to `master` saves that cache: a PR can restore its base branch's caches, never another PR's, and the repository has 10 GB of cache in all. The workspace's own crates, the app among them, compile on every run. With no cache, as after a new Rust release, the job takes about 15 minutes. Every Rust build in `check.yml` runs with `RUSTFLAGS=-D warnings`, so the real-app test build reuses most of the crates the Rust tests compiled. It also runs with `CARGO_PROFILE_DEV_DEBUG=line-tables-only`: the builds take a fraction of the disk of full debug info, and a backtrace (`RUST_BACKTRACE=1`) still names file and line.
 
 ## Unit tests
 
@@ -42,9 +42,10 @@ CI skips a job's steps when the files they cover did not change (`check.yml` use
 ## End-to-end tests
 
 - They live in `e2e/`, one `*.spec.ts` per area.
-- **They do not run the desktop app.** Playwright starts `npm run dev` on port 1420 and opens the frontend in Chromium. `e2e/tauri-mocks.ts` is injected before page load and fakes every Tauri command with an in-memory file tree.
+- **They do not run the desktop app.** Playwright starts `npm run dev` and opens the frontend in Chromium. `e2e/tauri-mocks.ts` is injected before page load and fakes every Tauri command with an in-memory file tree.
 - So these tests cover the React UI and the store. They cannot catch a bug in Rust or in a real OS integration. The [real-app tests](#real-app-tests) can.
-- Locally, Playwright reuses a server already on port 1420. In CI it starts a fresh one, uses one worker, and retries a failed test twice.
+- **The port is 1420 unless `E2E_PORT` is set.** `playwright.config.ts` reads it for both the server and the base URL. Set it to a free port when another checkout's dev server holds 1420, as `npm run tauri dev` does: a local run reuses that server, so it would test that checkout's code.
+- Locally, Playwright reuses a server already on that port. In CI it starts a fresh one, uses one worker, and retries a failed test twice.
 - A new backend command that the UI calls on load needs a fake in `tauri-mocks.ts`, or the page fails in every spec.
 
 ## Real-app tests

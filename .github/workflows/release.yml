@@ -301,7 +301,7 @@ jobs:
         with:
           workspaces: |
             src-tauri -> target
-          # v2 invalidates caches created before workspace crates were retained.
+          # The release and the dry run share this cache. A new version in the key starts it over.
           shared-key: release-v2-${{ matrix.target }}
           cache-all-crates: true
           cache-workspace-crates: true
@@ -427,8 +427,9 @@ jobs:
           TAURI_LOG: trace
           RUST_LOG: tauri_bundler=debug
           TAURI_BUNDLE_LINUX_APPIMAGE_ARGS: ${{ runner.os == 'Linux' && '--verbosity=2' || '' }}
-          # linuxdeploy needs to find libzpl.so when bundling the AppImage
-          LD_LIBRARY_PATH: ${{ runner.os == 'Linux' && format('{0}/{1}/release', env.CARGO_TARGET_DIR || 'src-tauri/target', matrix.target) || '' }}
+          # linuxdeploy needs to find libzpl.so when bundling the AppImage. It runs from
+          # another folder, so the path must be absolute.
+          LD_LIBRARY_PATH: ${{ runner.os == 'Linux' && format('{0}/{1}/release', env.CARGO_TARGET_DIR || format('{0}/src-tauri/target', github.workspace), matrix.target) || '' }}
           # Apple code signing (use ad-hoc signing with '-' if secrets not configured)
           # Only pass APPLE_SIGNING_IDENTITY here — omit APPLE_ID/PASSWORD/TEAM_ID
           # so Tauri signs without trying to notarize (our DMG step handles notarization)
@@ -715,7 +716,7 @@ jobs:
         with:
           workspaces: |
             src-tauri -> target
-          # v2 invalidates caches created before workspace crates were retained.
+          # The release and the dry run share this cache. A new version in the key starts it over.
           shared-key: release-v2-${{ matrix.target }}
           cache-all-crates: true
           cache-workspace-crates: true
@@ -794,8 +795,9 @@ jobs:
           TAURI_LOG: trace
           RUST_LOG: tauri_bundler=debug
           TAURI_BUNDLE_LINUX_APPIMAGE_ARGS: ${{ runner.os == 'Linux' && '--verbosity=2' || '' }}
-          # linuxdeploy needs to find libzpl.so when bundling the AppImage
-          LD_LIBRARY_PATH: ${{ runner.os == 'Linux' && format('{0}/{1}/release', env.CARGO_TARGET_DIR || 'src-tauri/target', matrix.target) || '' }}
+          # linuxdeploy needs to find libzpl.so when bundling the AppImage. It runs from
+          # another folder, so the path must be absolute.
+          LD_LIBRARY_PATH: ${{ runner.os == 'Linux' && format('{0}/{1}/release', env.CARGO_TARGET_DIR || format('{0}/src-tauri/target', github.workspace), matrix.target) || '' }}
           # Sign ad hoc, as a release without secrets does, so the check below can verify the signatures.
           APPLE_SIGNING_IDENTITY: ${{ runner.os == 'macOS' && '-' || '' }}
 
