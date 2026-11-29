@@ -255,7 +255,7 @@ fn sent_header<'a>(request: &'a Request, name: &str) -> &'a str {
 }
 
 #[tokio::test]
-async fn the_top_lists_my_drive_and_shared_drives() {
+async fn the_top_lists_my_drive_shared_drives_and_shared_with_me() {
     let server = MockServer::start().await;
     mount_path(
         &server,
@@ -265,7 +265,7 @@ async fn the_top_lists_my_drive_and_shared_drives() {
     .await;
     let drive = drive(&server);
     let items = drive.list(&drive.root()).await.unwrap();
-    assert_eq!(items.len(), 2);
+    assert_eq!(items.len(), 3);
     assert_eq!(items[0].name, "My Drive");
     assert_eq!(items[0].id, ItemId("root".to_string()));
     assert_eq!(items[0].attributes.kind, Kind::Folder);
@@ -274,6 +274,206 @@ async fn the_top_lists_my_drive_and_shared_drives() {
     assert_eq!(items[1].attributes.kind, Kind::Folder);
     assert_eq!(items[1].attributes.size, 0);
     assert_eq!(items[1].attributes.modified, UNIX_EPOCH);
+    assert_eq!(items[2].name, "Shared with me");
+    assert_eq!(items[2].id, ItemId("/shared-with-me".to_string()));
+    assert_eq!(items[2].attributes.kind, Kind::Folder);
+    assert_eq!(items[2].attributes.size, 0);
+    assert_eq!(items[2].attributes.modified, UNIX_EPOCH);
+    assert!(items[2].attributes.read_only);
+    let requests = server.received_requests().await.unwrap();
+    assert_eq!(requests.len(), 1);
+    assert_eq!(requests[0].url.path(), "/files/root");
+}
+
+#[tokio::test]
+async fn shared_with_me_lists_each_shared_item_with_no_parent_the_account_can_see() {
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/files"))
+        .and(query_param("q", "sharedWithMe = true and trashed = false"))
+        .respond_with(Script {
+            hits: AtomicUsize::new(0),
+            responses: vec![
+                ok_json(file_page(
+                    vec![
+                        held_json("s1", "notes.txt", PLAIN, &[], None),
+                        held_json("sf", "Plans", FOLDER, &[], None),
+                        held_json("doc", "Notes", DOC, &[], None),
+                        held_json("inside", "Inside.txt", PLAIN, &["sf"], None),
+                        held_json("member", "Team doc.txt", PLAIN, &["p"], Some("d")),
+                        held_json("mine", "Mine.txt", PLAIN, &["real-root"], None),
+                    ],
+                    Some("page-2"),
+                )),
+                ok_json(file_page(
+                    vec![held_json("other", "Other", FOLDER, &[], Some("x"))],
+                    None,
+                )),
+            ],
+        })
+        .mount(&server)
+        .await;
+    let items = drive(&server).list(&id("/shared-with-me")).await.unwrap();
+    let shown: Vec<_> = items
+        .iter()
+        .map(|item| (item.id.0.as_str(), item.name.as_str(), item.attributes.kind))
+        .collect();
+    assert_eq!(
+        shown,
+        [
+            ("s1", "notes.txt", Kind::File),
+            ("sf", "Plans", Kind::Folder),
+            ("doc#doc", "Notes.document.html", Kind::File),
+            ("x/other", "Other", Kind::Folder),
+        ]
+    );
+    let requests = server.received_requests().await.unwrap();
+    assert_eq!(requests.len(), 2);
+    let fields = format!("nextPageToken,files({ITEM_FIELDS},parents)");
+    for request in &requests {
+        let query = query_of(request);
+        assert_eq!(
+            query.get("q").unwrap(),
+            "sharedWithMe = true and trashed = false"
+        );
+        assert_eq!(query.get("fields").unwrap(), &fields);
+        assert_eq!(query.get("pageSize").unwrap(), "1000");
+        assert_eq!(query.get("supportsAllDrives").unwrap(), "true");
+        assert_eq!(query.get("includeItemsFromAllDrives").unwrap(), "true");
+        assert_eq!(query.get("corpora"), None);
+        assert_eq!(query.get("driveId"), None);
+    }
+    assert_eq!(query_of(&requests[0]).get("pageToken"), None);
+    assert_eq!(query_of(&requests[1]).get("pageToken").unwrap(), "page-2");
+}
+
+#[tokio::test]
+async fn a_shared_folder_in_another_shared_drive_lists_by_naming_the_drive() {
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/files"))
+        .and(query_param("q", "'other' in parents and trashed = false"))
+        .respond_with(ok_json(file_page(vec![plain("nested", "n.txt")], None)))
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/files"))
+        .and(query_param("q", "'sf' in parents and trashed = false"))
+        .respond_with(ok_json(file_page(vec![plain("n2", "n2.txt")], None)))
+        .mount(&server)
+        .await;
+    let drive = drive(&server);
+    let other = drive.list(&id("x/other")).await.unwrap();
+    assert_eq!(other.len(), 1);
+    assert_eq!(other[0].id, id("x/nested"));
+    let inside = drive.list(&id("sf")).await.unwrap();
+    assert_eq!(inside.len(), 1);
+    assert_eq!(inside[0].id, id("n2"));
+    let requests = server.received_requests().await.unwrap();
+    assert_eq!(requests.len(), 2);
+    let query = |q: &str| {
+        query_of(
+            requests
+                .iter()
+                .find(|request| query_of(request).get("q").map(String::as_str) == Some(q))
+                .unwrap(),
+        )
+    };
+    let other_query = query("'other' in parents and trashed = false");
+    assert_eq!(other_query.get("corpora").unwrap(), "drive");
+    assert_eq!(other_query.get("driveId").unwrap(), "x");
+    let sf_query = query("'sf' in parents and trashed = false");
+    assert_eq!(sf_query.get("corpora"), None);
+    assert_eq!(sf_query.get("driveId"), None);
+}
+
+#[tokio::test]
+async fn a_vfs_shows_a_shared_folder_once_and_reads_inside_it() {
+    let server = MockServer::start().await;
+    mount_path(
+        &server,
+        "/files/root",
+        ok_json(folder_json("real-root", "My Drive")),
+    )
+    .await;
+    mount_path(&server, "/drives", ok_json(json!({"drives": []}))).await;
+    Mock::given(method("GET"))
+        .and(path("/files"))
+        .and(query_param("q", "sharedWithMe = true and trashed = false"))
+        .respond_with(ok_json(file_page(
+            vec![
+                held_json("sf", "Plans", FOLDER, &[], None),
+                held_json("member", "Team doc.txt", PLAIN, &["p"], Some("d")),
+            ],
+            None,
+        )))
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/files"))
+        .and(query_param("q", "'sf' in parents and trashed = false"))
+        .respond_with(ok_json(file_page(vec![plain("nested", "a.txt")], None)))
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/files/nested"))
+        .and(query_param("alt", "media"))
+        .respond_with(ResponseTemplate::new(206).set_body_bytes(b"abcd".to_vec()))
+        .mount(&server)
+        .await;
+    let vfs = Vfs::new(Arc::new(drive(&server)), POSIX, Options::default());
+    let shared = vfs.lookup(Vfs::ROOT, "Shared with me").await.unwrap();
+    let plans = vfs.lookup(shared.node, "Plans").await.unwrap();
+    let file = vfs.lookup(plans.node, "a.txt").await.unwrap();
+    let opened = vfs.open(file.node, Access::Read).await.unwrap();
+    let bytes = vfs.read(opened, 0, 4).await.unwrap();
+    vfs.release(opened);
+    assert_eq!(bytes, b"abcd");
+    assert_eq!(
+        vfs.lookup(shared.node, "Team doc.txt").await,
+        Err(VfsError::NotFound)
+    );
+}
+
+#[tokio::test]
+async fn a_new_file_in_shared_with_me_fails_before_anything_is_spooled() {
+    let server = MockServer::start().await;
+    mount_path(
+        &server,
+        "/files/root",
+        ok_json(folder_json("real-root", "My Drive")),
+    )
+    .await;
+    Mock::given(method("GET"))
+        .and(path("/files"))
+        .and(query_param("q", "sharedWithMe = true and trashed = false"))
+        .respond_with(ok_json(file_page(vec![], None)))
+        .mount(&server)
+        .await;
+    let dir = tempfile::tempdir().unwrap();
+    let vfs = Vfs::new(Arc::new(drive(&server)), POSIX, Options::default())
+        .take_writes(Spool {
+            folder: dir.path().to_path_buf(),
+            limit: 1024 * 1024,
+            stays_local: |_| false,
+        })
+        .unwrap();
+    let shared = vfs.lookup(Vfs::ROOT, "Shared with me").await.unwrap();
+    assert_eq!(
+        vfs.create(shared.node, "a.txt", Access::Write).await,
+        Err(VfsError::AccessDenied)
+    );
+    assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0);
+    assert_eq!(
+        vfs.create_folder(shared.node, "new").await,
+        Err(VfsError::AccessDenied)
+    );
+    assert!(sent(&server, "POST").await.is_empty());
+    let requests = server.received_requests().await.unwrap();
+    assert!(requests.iter().all(|request| {
+        let path = request.url.path();
+        !path.contains("/upload") && !path.contains("generateIds")
+    }));
 }
 
 #[tokio::test]
@@ -511,7 +711,7 @@ async fn read_at_the_end_of_a_file_returns_no_bytes() {
 async fn read_of_a_folder_that_exists_only_in_the_mount_is_a_folder() {
     let server = MockServer::start().await;
     let drive = drive(&server);
-    for id in ["/", "/shared-drives"] {
+    for id in ["/", "/shared-drives", "/shared-with-me"] {
         assert_eq!(
             drive.read(&ItemId(id.to_string()), 0, 10).await,
             Err(VfsError::IsAFolder)
@@ -2081,6 +2281,7 @@ async fn the_folders_a_mount_makes_up_cannot_be_changed() {
     let provider = drive(&server);
     let top = id("/");
     let shared = id("/shared-drives");
+    let with_me = id("/shared-with-me");
     let root = id("root");
     let drive_top = id("d/d");
     let file = id("file-1");
@@ -2088,6 +2289,7 @@ async fn the_folders_a_mount_makes_up_cannot_be_changed() {
     let folder = id("folder");
     assert!(provider.item(&top).await.unwrap().attributes.read_only);
     assert!(provider.item(&shared).await.unwrap().attributes.read_only);
+    assert!(provider.item(&with_me).await.unwrap().attributes.read_only);
     let denied = Err::<Item, _>(VfsError::AccessDenied);
     let removed = Err::<(), _>(VfsError::AccessDenied);
     let not_folder = Err::<Item, _>(VfsError::NotAFolder);
@@ -2095,6 +2297,7 @@ async fn the_folders_a_mount_makes_up_cannot_be_changed() {
     let not_found = Err::<Item, _>(VfsError::NotFound);
     assert_eq!(provider.create_folder(&top, "a").await, denied);
     assert_eq!(provider.create_folder(&shared, "a").await, denied);
+    assert_eq!(provider.create_folder(&with_me, "a").await, denied);
     assert_eq!(
         provider.check_new_item(&top, "a"),
         Err(VfsError::AccessDenied)
@@ -2103,11 +2306,17 @@ async fn the_folders_a_mount_makes_up_cannot_be_changed() {
         provider.check_new_item(&shared, "a"),
         Err(VfsError::AccessDenied)
     );
+    assert_eq!(
+        provider.check_new_item(&with_me, "a"),
+        Err(VfsError::AccessDenied)
+    );
     assert_eq!(provider.check_new_item(&root, "a"), Ok(()));
     assert_eq!(provider.check_new_item(&drive_top, "a"), Ok(()));
     assert_eq!(provider.create_folder(&link, "a").await, not_folder);
     assert_eq!(provider.remove(&top, &folder).await, removed);
     assert_eq!(provider.remove(&shared, &folder).await, removed);
+    assert_eq!(provider.remove(&with_me, &folder).await, removed);
+    assert_eq!(provider.remove(&id("shared-top"), &with_me).await, removed);
     assert_eq!(provider.remove(&root, &folder).await, removed);
     assert_eq!(provider.remove(&drive_top, &folder).await, removed);
     assert_eq!(provider.remove(&file, &link).await, missing);
@@ -2117,6 +2326,10 @@ async fn the_folders_a_mount_makes_up_cannot_be_changed() {
     );
     assert_eq!(
         provider.rename(&shared, &folder, &folder, "a", None).await,
+        denied
+    );
+    assert_eq!(
+        provider.rename(&with_me, &folder, &folder, "a", None).await,
         denied
     );
     assert_eq!(
@@ -2138,6 +2351,22 @@ async fn the_folders_a_mount_makes_up_cannot_be_changed() {
         denied
     );
     assert_eq!(
+        provider.rename(&file, &folder, &with_me, "a", None).await,
+        denied
+    );
+    assert_eq!(
+        provider
+            .rename(&id("shared-top"), &with_me, &with_me, "b", None)
+            .await,
+        denied
+    );
+    assert_eq!(
+        provider
+            .rename(&id("shared-top"), &with_me, &root, "b", None)
+            .await,
+        denied
+    );
+    assert_eq!(
         provider.rename(&file, &folder, &link, "a", None).await,
         not_folder
     );
@@ -2145,6 +2374,11 @@ async fn the_folders_a_mount_makes_up_cannot_be_changed() {
         provider.rename(&file, &link, &folder, "a", None).await,
         not_found
     );
+    assert_eq!(
+        provider.copy_file(&with_me, &root, "a").await,
+        Err::<Item, _>(VfsError::IsAFolder)
+    );
+    assert_eq!(provider.copy_file(&file, &with_me, "a").await, denied);
     assert!(server.received_requests().await.unwrap().is_empty());
 }
 
@@ -2481,6 +2715,12 @@ async fn create_file_refuses_a_parent_that_cannot_hold_a_file() {
     assert_eq!(
         drive
             .create_file(&id("/shared-drives"), "a", from, stamp(), &|_| {})
+            .await,
+        Err(VfsError::AccessDenied)
+    );
+    assert_eq!(
+        drive
+            .create_file(&id("/shared-with-me"), "a", from, stamp(), &|_| {})
             .await,
         Err(VfsError::AccessDenied)
     );
@@ -2854,6 +3094,19 @@ async fn replace_bytes_refuses_a_link_file_a_folder_and_a_file_with_no_revision(
     mount_path(&server, "/files/docs", ok_json(folder_json("docs", "Docs"))).await;
     let drive = drive(&server);
     let base = Revision("rev-1".to_string());
+    assert_eq!(
+        drive
+            .replace_bytes(
+                &id("/shared-with-me"),
+                Path::new("/no/such/file"),
+                &base,
+                stamp(),
+                &|_| {}
+            )
+            .await,
+        Err(VfsError::IsAFolder)
+    );
+    assert!(server.received_requests().await.unwrap().is_empty());
     assert_eq!(
         drive
             .replace_bytes(
@@ -3786,15 +4039,103 @@ async fn locate_of_an_item_the_mount_shows_nowhere_is_none() {
     let server = MockServer::start().await;
     mount_held(&server, "f", "a.txt", PLAIN, &["p"], None).await;
     mount_path(&server, "/files/p", ResponseTemplate::new(404)).await;
-    mount_held(&server, "n", "loose.txt", PLAIN, &[], None).await;
     let mut trashed = held_json("t", "old.txt", PLAIN, &["p"], None);
     trashed["trashed"] = json!(true);
     mount_path(&server, "/files/t", ok_json(trashed)).await;
     mount_path(&server, "/files/root", ok_json(json!({"id": "real-root"}))).await;
     let drive = drive(&server);
     assert_eq!(drive.locate("f").await.unwrap(), None);
-    assert_eq!(drive.locate("n").await.unwrap(), None);
     assert_eq!(drive.locate("t").await.unwrap(), None);
+}
+
+#[tokio::test]
+async fn locate_walks_an_item_in_a_shared_folder_up_to_shared_with_me() {
+    let server = MockServer::start().await;
+    mount_held(&server, "f", "a.txt", PLAIN, &["sf"], None).await;
+    mount_held(&server, "sf", "Plans", FOLDER, &[], None).await;
+    mount_held(&server, "doc", "Notes", DOC, &[], None).await;
+    mount_held(&server, "n", "loose.txt", PLAIN, &[], None).await;
+    mount_held(&server, "g", "a.txt", PLAIN, &["sg"], Some("x")).await;
+    mount_held(&server, "sg", "Shared", FOLDER, &[], Some("x")).await;
+    mount_path(&server, "/files/root", ok_json(json!({"id": "real-root"}))).await;
+    let drive = drive(&server);
+    assert_eq!(
+        drive.locate("f").await.unwrap(),
+        Some(vec![id("/shared-with-me"), id("sf"), id("f")])
+    );
+    assert_eq!(
+        drive.locate("doc").await.unwrap(),
+        Some(vec![id("/shared-with-me"), id("doc#doc")])
+    );
+    assert_eq!(
+        drive.locate("n").await.unwrap(),
+        Some(vec![id("/shared-with-me"), id("n")])
+    );
+    assert_eq!(
+        drive.locate("g").await.unwrap(),
+        Some(vec![id("/shared-with-me"), id("x/sg"), id("x/g")])
+    );
+    // Google answers only the fields a request names, so the walk must ask for each item's parents and drive.
+    let requests = server.received_requests().await.unwrap();
+    let query = |at: &str| {
+        query_of(
+            requests
+                .iter()
+                .find(|request| request.url.path() == at)
+                .unwrap(),
+        )
+    };
+    assert_eq!(
+        query("/files/f")["fields"],
+        format!("{ITEM_FIELDS},parents")
+    );
+    assert_eq!(query("/files/sf")["fields"], "id,parents");
+    assert_eq!(query("/files/root")["fields"], "id");
+    assert!(requests.iter().all(|request| request.method == "GET"));
+}
+
+#[tokio::test]
+async fn a_vfs_locates_a_shared_item_under_shared_with_me_and_an_orphan_nowhere() {
+    let server = MockServer::start().await;
+    mount_path(
+        &server,
+        "/files/root",
+        ok_json(folder_json("real-root", "My Drive")),
+    )
+    .await;
+    mount_path(&server, "/drives", ok_json(json!({"drives": []}))).await;
+    Mock::given(method("GET"))
+        .and(path("/files"))
+        .and(query_param("q", "sharedWithMe = true and trashed = false"))
+        .respond_with(ok_json(file_page(
+            vec![held_json("sf", "Plans", FOLDER, &[], None)],
+            None,
+        )))
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/files"))
+        .and(query_param("q", "'sf' in parents and trashed = false"))
+        .respond_with(ok_json(file_page(vec![plain("f", "a.txt")], None)))
+        .mount(&server)
+        .await;
+    mount_held(&server, "f", "a.txt", PLAIN, &["sf"], None).await;
+    mount_held(&server, "sf", "Plans", FOLDER, &[], None).await;
+    mount_held(&server, "n", "loose.txt", PLAIN, &[], None).await;
+    let vfs = Vfs::new(Arc::new(drive(&server)), POSIX, Options::default());
+    assert_eq!(
+        vfs.locate("f").await.unwrap(),
+        Some("Shared with me/Plans/a.txt".to_string())
+    );
+    assert_eq!(vfs.locate("n").await.unwrap(), None);
+    assert_eq!(
+        vfs.identify("Shared with me/Plans/a.txt").await.unwrap(),
+        Identified::Remote(Some("f".to_string()))
+    );
+    assert_eq!(
+        vfs.identify("Shared with me").await.unwrap(),
+        Identified::Remote(None)
+    );
 }
 
 #[tokio::test]
@@ -3816,6 +4157,7 @@ async fn reference_gives_the_drive_file_id_of_each_id_form() {
     let drive = drive(&server);
     assert_eq!(drive.reference(&id("/")), None);
     assert_eq!(drive.reference(&id("/shared-drives")), None);
+    assert_eq!(drive.reference(&id("/shared-with-me")), None);
     assert_eq!(drive.reference(&id("root")), None);
     assert_eq!(drive.reference(&id("f")), Some("f".to_string()));
     assert_eq!(drive.reference(&id("d/f")), Some("f".to_string()));
