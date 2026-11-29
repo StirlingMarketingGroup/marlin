@@ -4264,7 +4264,7 @@ dependencies = [
  "windows 0.62.2",
  "xz2",
  "yup-oauth2",
- "zip 9.0.0",
+ "zip 9.0.5",
  "zpl-rs",
  "zstd 0.14.4",
 ]
@@ -10333,18 +10333,19 @@ dependencies = [
 
 [[package]]
 name = "zip"
-version = "9.0.0"
+version = "9.0.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "711e8c9646791c49b7eb799a19c4ae70a9b8372ddc6a1fa4778defd1e2aa5d5e"
+checksum = "6e04976da629d3b04204ba8105b396a193af8ad2583b2c79bfb3ab8af580a11e"
 dependencies = [
  "bzip2 0.6.1",
  "crc32fast",
  "flate2",
  "indexmap 2.13.0",
  "memchr",
+ "nix 0.31.3",
  "typed-path",
  "zopfli",
- "zstd 0.13.3",
+ "zstd 0.14.4",
 ]
 
 [[package]]
