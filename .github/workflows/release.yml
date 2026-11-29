@@ -448,7 +448,7 @@ jobs:
           releaseAssetNamePattern: 'marlin_[version]_${{ matrix.friendly_os }}_${{ matrix.friendly_arch }}[_setup][ext]'
           # macOS: skip DMG (create-dmg uses AppleScript/Finder which requires TCC approval)
           # We create a notarized DMG manually in the next step using hdiutil instead
-          # arm64 Linux (GitHub-hosted): deb only (no AppImage on arm64)
+          # arm64 Linux: deb only (no AppImage on arm64)
           args: >-
             --target ${{ matrix.target }}
             --verbose
