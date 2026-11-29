@@ -101,7 +101,7 @@ These are the reasons for epic #368. Each one is a place where code outside `loc
 | `smb`         | yes    | **no**   | yes   | yes    |
 | `sftp`        | yes    | yes      | yes   | yes    |
 
-Same-scheme pairs go through the provider's own `copy`. Anything from an `archive` to another backend is not in the table. A pair that is missing returns "Pasting across providers is not supported for these locations yet". A new provider means a new row and a new column of hand-written code.
+Same-scheme pairs go through the provider's own `copy`. From `file` to `gdrive`, `smb`, or `sftp` the source must be a file: a folder is skipped, and the toast says why. Anything from an `archive` to another backend is not in the table. A pair that is missing returns "Pasting across providers is not supported for these locations yet". A new provider means a new row and a new column of hand-written code.
 
 **3. Reading a remote file means downloading all of it to a temp file first.** To open a file or drag it out, the frontend picks a command by scheme: `download_gdrive_file`, `download_smb_file`, `download_sftp_file`, or `extract_archive_entry_to_temp`. A copy to the OS clipboard calls `download_and_copy_to_clipboard`, which picks by scheme in `download_single_to_temp` (`commands.rs`). Nothing streams.
 

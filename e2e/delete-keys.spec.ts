@@ -1,5 +1,5 @@
 import { test, expect, type Page } from '@playwright/test';
-import { getTauriMockScript, MOCK_DOWNLOADS_DIR } from './tauri-mocks';
+import { emitMenu, getTauriMockScript, MOCK_DOWNLOADS_DIR } from './tauri-mocks';
 
 const MAC_UA =
   'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.0 Safari/605.1.15';
@@ -34,16 +34,6 @@ const dialogMessages = (page: Page) =>
       entry.cmd === 'plugin:dialog|message' && entry.args?.message ? [entry.args.message] : []
     );
   });
-
-const emitMenu = (page: Page, event: string) =>
-  page.evaluate((eventName) => {
-    const internals = (
-      window as unknown as {
-        __TAURI_INTERNALS__: { invoke: (cmd: string, args: unknown) => Promise<unknown> };
-      }
-    ).__TAURI_INTERNALS__;
-    return internals.invoke('plugin:event|emit', { event: eventName, payload: null });
-  }, event);
 
 const renameInput = (page: Page) =>
   page.locator('[data-testid="file-item"][data-name="sample.pdf"] input');

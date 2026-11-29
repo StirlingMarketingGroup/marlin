@@ -282,6 +282,7 @@ pub fn run() {
             commands::resolve_conflict,
             // Clipboard operations
             clipboard::clipboard_copy_files,
+            clipboard::clipboard_clear,
             clipboard::clipboard_get_contents,
             clipboard::clipboard_paste_image,
             commands::download_and_copy_to_clipboard,

@@ -27,29 +27,31 @@ The workspace has ten library-only crates under `src-tauri/crates/`, and `marlin
 
 ## Backend modules (`src-tauri/src/`)
 
-| Module                   | Job                                                                                                       |
-| ------------------------ | --------------------------------------------------------------------------------------------------------- |
-| `lib.rs`                 | Entry point. Raises the open-file limit. Registers plugins, commands, and shared state.                   |
-| `commands.rs`            | Nearly every command: listing, file operations, paste, archives, windows, preferences, remote setup.      |
-| `locations/`             | Storage backends behind one trait. See [Location providers](location-providers.md).                       |
-| `thumbnails/`            | Thumbnail service, cache, and per-format generators. See [Thumbnails](thumbnails.md).                     |
-| `clipboard.rs`           | Puts file paths on the OS clipboard, reads them back, and pastes images. One implementation per OS.       |
-| `fs_utils.rs`            | Local path expansion, a path's filesystem facts, `FileItem` building, and the copy and move (`transfer`). |
-| `delete_entry.rs`        | Deletes a local file, link, or folder. See [decision 0007](decisions/0007-permanent-delete.md).           |
-| `fs_watcher.rs`          | Watches local folders and emits `directory-changed`.                                                      |
-| `mount_helper.rs`        | Mount commands, the app's mount table, and the stop request at quit. See [Mount helper](mount-helper.md). |
-| `state.rs`               | Shared state types: directory streams, folder-size jobs, menu state, trash undo.                          |
-| `menu.rs`                | The native menu bar.                                                                                      |
-| `native_drag.rs`         | macOS only. Starts a native drag of files out of the app.                                                 |
-| `plugins/drag_detector/` | Detects files dragged into the window, with one file per OS.                                              |
-| `macos_security.rs`      | macOS security-scoped bookmarks, so folder access survives a restart.                                     |
-| `macos_icons.rs`         | macOS only. Extracts app icons.                                                                           |
+| Module                   | Job                                                                                                            |
+| ------------------------ | -------------------------------------------------------------------------------------------------------------- |
+| `lib.rs`                 | Entry point. Raises the open-file limit. Registers plugins, commands, and shared state.                        |
+| `commands.rs`            | Nearly every command: listing, file operations, paste, archives, windows, preferences, remote setup.           |
+| `locations/`             | Storage backends behind one trait. See [Location providers](location-providers.md).                            |
+| `thumbnails/`            | Thumbnail service, cache, and per-format generators. See [Thumbnails](thumbnails.md).                          |
+| `clipboard.rs`           | Puts file paths on the OS clipboard, reads them back, clears it, and pastes images. One implementation per OS. |
+| `fs_utils.rs`            | Local path expansion, a path's filesystem facts, `FileItem` building, and the copy and move (`transfer`).      |
+| `delete_entry.rs`        | Deletes a local file, link, or folder. See [decision 0007](decisions/0007-permanent-delete.md).                |
+| `fs_watcher.rs`          | Watches local folders and emits `directory-changed`.                                                           |
+| `mount_helper.rs`        | Mount commands, the app's mount table, and the stop request at quit. See [Mount helper](mount-helper.md).      |
+| `state.rs`               | Shared state types: directory streams, folder-size jobs, menu state, trash undo.                               |
+| `menu.rs`                | The native menu bar.                                                                                           |
+| `native_drag.rs`         | macOS only. Starts a native drag of files out of the app.                                                      |
+| `plugins/drag_detector/` | Detects files dragged into the window, with one file per OS.                                                   |
+| `macos_security.rs`      | macOS security-scoped bookmarks, so folder access survives a restart.                                          |
+| `macos_icons.rs`         | macOS only. Extracts app icons.                                                                                |
 
 ## Frontend (`src/`)
 
 **Windows.** `src/main.tsx` reads the `view` query parameter and renders one root component. No parameter means the main browser window (`App.tsx`). Each other value is a small separate OS window from `src/windows/`: `folder-size`, `archive-progress`, `compress-progress`, `delete-progress`, `clipboard-progress`, `smb-connect`, `sftp-connect`, `permissions`, `preferences`, `conflict`. The backend opens these windows from commands in `commands.rs`.
 
 **Main window.** `App.tsx` lays out `Sidebar`, `PathBar`, `MainPanel`, and `StatusBar`. `MainPanel` shows either `FileGrid` or `FileList`. Both virtualize rows with `@tanstack/react-virtual`.
+
+**Shortcuts.** `onKey` in `App.tsx` handles the window's keys. A Cmd/Ctrl shortcut takes the command key alone: Cmd on macOS, Ctrl on Windows and Linux. Each shortcut also says whether it takes Shift and Option/Alt. So another app's shortcut that adds a key, such as a screenshot tool's Cmd+Shift+X, does nothing in Marlin.
 
 **Opening items.** Two store actions in `useAppStore` decide what "open" means. `openItem` is the double-click: a folder or an archive is browsed in this window, and any other item, a macOS bundle included, opens in its app through `openFile`. `openSelected` opens the whole selection. The file context menu, File > Open, Cmd/Ctrl+O, Cmd+Down on macOS, and Enter on Windows and Linux all call it. (Return on macOS renames.)
 
@@ -59,6 +61,8 @@ The workspace has ten library-only crates under `src-tauri/crates/`, and `marlin
 - More than 10 items asks first.
 - Enter belongs to a focused button or link, not to the selection. The arrow keys blur a clicked button, so Enter reaches the files again.
 - A new window gets its folder as `index.html?path=`, encoded once by `new_window`. `App.tsx` reads it with `URLSearchParams`, which decodes it. Do not decode it again: an archive URI holds an encoded part of its own.
+
+**Copying and cutting items.** One store action in `useAppStore`, `putSelectionOnClipboard`, puts the selection on the OS clipboard for Copy (`'copy'`) or Cut (`'cut'`), folders included. Cmd/Ctrl+C, Cmd/Ctrl+X, and the file context menu call it. A selection in a remote location or an archive goes on as temp copies that `download_and_copy_to_clipboard` downloads or extracts, and only files can: a folder there stays off the clipboard, and a toast says why. A remote folder keeps that limit until its provider moves onto its mount ([decision 0009](decisions/0009-window-on-mount-paths.md), choice 11). Nothing inside an archive can be cut. `pasteFiles` (Cmd/Ctrl+V and the context menu's Paste) reads the clipboard and runs `paste_items_to_location`, which copies or moves whole folders on the filesystem through `transfer` in `src-tauri/src/fs_utils.rs`. A paste that moved every item of a cut clears the clipboard, unless something else was copied while it ran, so a second paste finds nothing to paste. A Google Drive, SMB, or SFTP location that is not a mount takes only files: a folder pasted or dropped there is skipped, and the toast says why ([Location providers](location-providers.md)).
 
 **Deleting items.** Two store actions in `useAppStore` delete the selection. `trashSelected` moves a selection on a local filesystem to the trash, with undo. On a network or FUSE filesystem it asks, then deletes in place, with no undo. `deleteSelectedPermanently` asks first, then deletes it for good. Both delete in place through a third action, `deletePaths`, which asks the question for its reason and runs the delete ([decision 0007](decisions/0007-permanent-delete.md)). The File menu, the file context menu, and these keys call them:
 

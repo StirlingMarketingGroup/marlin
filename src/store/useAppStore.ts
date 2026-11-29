@@ -457,8 +457,7 @@ interface AppState {
   ) => Promise<SftpServerInfo>;
   removeSftpServer: (hostname: string, port: number) => Promise<void>;
   // Clipboard actions
-  copySelectedFiles: () => Promise<void>;
-  cutSelectedFiles: () => Promise<void>;
+  putSelectionOnClipboard: (mode: 'copy' | 'cut') => Promise<void>;
   pasteFiles: () => Promise<void>;
   syncClipboardState: () => Promise<void>;
   clearClipboardState: () => void;
@@ -2388,149 +2387,80 @@ export const useAppStore = create<AppState>((set, get) => ({
   },
 
   // Clipboard actions
-  copySelectedFiles: async () => {
+  putSelectionOnClipboard: async (mode) => {
     const { selectedFiles, files, currentPath } = get();
     if (!selectedFiles || selectedFiles.length === 0) return;
+    const isCut = mode === 'cut';
 
-    // Only files can be copied to the clipboard.
-    const fileMap = new Map(files.map((f) => [f.path, f]));
-    const filePaths = selectedFiles.filter((path) => {
-      const file = fileMap.get(path);
-      return file && !file.is_directory;
-    });
-    const skippedFolders = selectedFiles.length - filePaths.length;
-
-    if (filePaths.length === 0) {
+    // An archive cannot change, so nothing in it can be cut: not a file, not a folder.
+    if (isCut && selectedFiles.some((p) => p.startsWith('archive://'))) {
       useToastStore.getState().addToast({
         type: 'info',
-        message: 'Copy is only supported for files, not folders.',
-        duration: 4000,
+        message: 'Items inside an archive cannot be cut. Copy them instead.',
+        duration: 5000,
       });
       return;
     }
 
     const isRemote =
-      currentPath.includes('://') || filePaths.some((p) => /^[a-zA-Z][a-zA-Z0-9+.-]*:\/\//.test(p));
-
-    let downloadToastId: string | undefined;
-    try {
-      let tempPaths: string[] = [];
-      if (isRemote) {
-        // Download remote files to temp, then write temp paths to OS clipboard
-        downloadToastId = useToastStore.getState().addToast({
-          type: 'info',
-          message: 'Downloading files to clipboard\u2026',
-          duration: 30000,
-        });
-        tempPaths = await invoke<string[]>('download_and_copy_to_clipboard', {
-          paths: filePaths,
-          isCut: false,
-        });
-        useToastStore.getState().removeToast(downloadToastId);
-      } else {
-        await invoke('clipboard_copy_files', { paths: filePaths, isCut: false });
-      }
-
-      // Store original remote paths for cut tracking / visual indicator
-      // and temp paths for clipboard ownership validation
-      set({
-        clipboardMode: 'copy',
-        clipboardPaths: filePaths,
-        clipboardPathsSet: new Set(filePaths),
-        clipboardTempPaths: tempPaths,
-      });
-
-      const count = filePaths.length;
-      let message = count === 1 ? 'File copied.' : `${count} files copied.`;
-      if (skippedFolders > 0) {
-        message += ` (${skippedFolders} folder${skippedFolders > 1 ? 's' : ''} skipped)`;
-      }
+      currentPath.includes('://') ||
+      selectedFiles.some((p) => /^[a-zA-Z][a-zA-Z0-9+.-]*:\/\//.test(p));
+    const fileMap = new Map(files.map((f) => [f.path, f]));
+    const listed = selectedFiles.flatMap((path) => fileMap.get(path) ?? []);
+    // A remote item or an archive entry goes on the clipboard as a temp copy that is downloaded
+    // or extracted first, and only a file can be. A remote folder keeps this limit until its
+    // provider moves onto its mount (decision 0009, choice 11).
+    const items = isRemote ? listed.filter((file) => !file.is_directory) : listed;
+    if (items.length < listed.length) {
       useToastStore.getState().addToast({
-        type: 'success',
-        message,
-        duration: 3000,
-      });
-    } catch (error) {
-      if (downloadToastId) useToastStore.getState().removeToast(downloadToastId);
-      console.error('Failed to copy files:', error);
-      const errorMessage = error instanceof Error ? error.message : String(error);
-      useToastStore.getState().addToast({
-        type: 'error',
-        message: `Failed to copy files to clipboard: ${errorMessage}`,
+        type: 'info',
+        message: isCut
+          ? 'Folders on a remote location cannot be cut. Cut the files inside them instead.'
+          : 'Folders on a remote location or in an archive cannot be copied. Copy the files inside them instead.',
         duration: 5000,
       });
     }
-  },
-
-  cutSelectedFiles: async () => {
-    const { selectedFiles, files, currentPath } = get();
-    if (!selectedFiles || selectedFiles.length === 0) return;
-
-    // Only files can be cut to the clipboard.
-    const fileMap = new Map(files.map((f) => [f.path, f]));
-    const filePaths = selectedFiles.filter((path) => {
-      const file = fileMap.get(path);
-      return file && !file.is_directory;
-    });
-    const skippedFolders = selectedFiles.length - filePaths.length;
-
-    if (filePaths.length === 0) {
-      useToastStore.getState().addToast({
-        type: 'info',
-        message: 'Cut is only supported for files, not folders.',
-        duration: 4000,
-      });
-      return;
-    }
-
-    const isRemote =
-      currentPath.includes('://') || filePaths.some((p) => /^[a-zA-Z][a-zA-Z0-9+.-]*:\/\//.test(p));
+    if (items.length === 0) return;
+    const paths = items.map((file) => file.path);
 
     let downloadToastId: string | undefined;
     try {
       let tempPaths: string[] = [];
       if (isRemote) {
-        // Download remote files to temp, then write temp paths to OS clipboard with cut intent
+        // Download remote files to temp, then write the temp paths to the OS clipboard
         downloadToastId = useToastStore.getState().addToast({
           type: 'info',
           message: 'Downloading files to clipboard\u2026',
           duration: 30000,
         });
-        tempPaths = await invoke<string[]>('download_and_copy_to_clipboard', {
-          paths: filePaths,
-          isCut: true,
-        });
+        tempPaths = await invoke<string[]>('download_and_copy_to_clipboard', { paths, isCut });
         useToastStore.getState().removeToast(downloadToastId);
       } else {
-        await invoke('clipboard_copy_files', { paths: filePaths, isCut: true });
+        await invoke('clipboard_copy_files', { paths, isCut });
       }
 
-      // Store original remote paths for cut deletion after paste
-      // and temp paths for clipboard ownership validation
+      // The original paths mark a cut in the view and name the remote originals a cut paste
+      // deletes. The temp paths tell whether the OS clipboard still holds this copy or cut.
       set({
-        clipboardMode: 'cut',
-        clipboardPaths: filePaths,
-        clipboardPathsSet: new Set(filePaths),
+        clipboardMode: mode,
+        clipboardPaths: paths,
+        clipboardPathsSet: new Set(paths),
         clipboardTempPaths: tempPaths,
       });
 
-      const count = filePaths.length;
-      let message = count === 1 ? 'File cut.' : `${count} files cut.`;
-      if (skippedFolders > 0) {
-        message += ` (${skippedFolders} folder${skippedFolders > 1 ? 's' : ''} skipped)`;
-      }
+      const count = items.length;
       useToastStore.getState().addToast({
         type: 'success',
-        message,
+        message: `${count} item${count === 1 ? '' : 's'} ${isCut ? 'cut' : 'copied'}.`,
         duration: 3000,
       });
     } catch (error) {
       if (downloadToastId) useToastStore.getState().removeToast(downloadToastId);
-      console.error('Failed to cut files:', error);
+      console.error(`Failed to ${mode} to the clipboard:`, error);
       const errorMessage = error instanceof Error ? error.message : String(error);
       useToastStore.getState().addToast({
         type: 'error',
-        message: `Failed to cut files to clipboard: ${errorMessage}`,
+        message: `Failed to ${mode} to the clipboard: ${errorMessage}`,
         duration: 5000,
       });
     }
@@ -2585,7 +2515,7 @@ export const useAppStore = create<AppState>((set, get) => ({
         if (pastedCount > 0) {
           toastStore.addToast({
             type: 'info',
-            message: `Paste canceled. ${pastedCount} ${pastedCount === 1 ? 'file' : 'files'} pasted before canceling.`,
+            message: `Paste canceled. ${pastedCount} ${pastedCount === 1 ? 'item' : 'items'} pasted before canceling.`,
             duration: 4000,
           });
         } else {
@@ -2620,7 +2550,7 @@ export const useAppStore = create<AppState>((set, get) => ({
       }
 
       if (skippedCount > 0) {
-        let message = `${skippedCount} file${skippedCount > 1 ? 's' : ''} could not be pasted.`;
+        let message = `${skippedCount} item${skippedCount > 1 ? 's' : ''} could not be pasted.`;
         if (result.errorMessage) {
           message += ` ${result.errorMessage}`;
         }
@@ -2738,6 +2668,20 @@ export const useAppStore = create<AppState>((set, get) => ({
         }
         get().clearClipboardState();
         emitCutComplete(clipboardState.clipboardPaths);
+        // The moved items are no longer where the clipboard says, so a second paste would fail.
+        // Clear it, unless something else was copied while the paste ran.
+        try {
+          const after = await invoke<ClipboardInfo>('clipboard_get_contents');
+          if (
+            after.isCut &&
+            after.filePaths.length === sourcePaths.length &&
+            after.filePaths.every((path, i) => path === sourcePaths[i])
+          ) {
+            await invoke('clipboard_clear');
+          }
+        } catch (error) {
+          console.warn('Failed to clear the clipboard after a cut:', error);
+        }
       }
 
       // A remote cut has no undo: its sources are temp copies, and its originals may be deleted.

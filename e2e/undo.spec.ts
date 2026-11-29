@@ -32,6 +32,34 @@ test.describe('Undo Store Tests', () => {
     await expect(toast).toBeVisible({ timeout: 5000 });
   });
 
+  test('Ctrl+Z undoes, and Ctrl+Shift+Z or Ctrl+Meta+Z does not', async ({ page }) => {
+    // The undo of a rename calls rename_file before the key press returns.
+    const undoCalls = () =>
+      page.evaluate(
+        () =>
+          ((window as any).__TAURI_INVOKE_LOG__ as { cmd: string }[]).filter(
+            (entry) => entry.cmd === 'rename_file'
+          ).length
+      );
+    await page.evaluate(() => {
+      (window as any).__UNDO_STORE__
+        .getState()
+        .pushUndo(
+          { type: 'rename', originalPath: '/test/old.txt', newPath: '/test/new.txt' },
+          'Rename old.txt to new.txt'
+        );
+      // The keys go to the files, not to the path bar.
+      (document.activeElement as HTMLElement | null)?.blur();
+    });
+
+    await page.keyboard.press('Control+Shift+z');
+    await page.keyboard.press('Control+Meta+z');
+    expect(await undoCalls()).toBe(0);
+
+    await page.keyboard.press('Control+z');
+    await expect.poll(undoCalls).toBe(1);
+  });
+
   test('should push and pop undo entries', async ({ page }) => {
     // Push an entry and verify it's in the stack
     const result = await page.evaluate(() => {

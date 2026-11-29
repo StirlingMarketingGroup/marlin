@@ -50,7 +50,7 @@ test.describe('Open selected', () => {
       modifiers: ['ControlOrMeta'],
     });
 
-    await page.keyboard.press('ControlOrMeta+o');
+    await page.keyboard.press('Control+o');
 
     await expect
       .poll(() => openedPaths(page))

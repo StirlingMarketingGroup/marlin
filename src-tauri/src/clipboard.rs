@@ -162,6 +162,14 @@ mod macos {
         })
     }
 
+    /// Clear the clipboard (macOS)
+    pub fn clear_clipboard() -> Result<(), String> {
+        autoreleasepool(|_| {
+            file_pasteboard().clearContents();
+        });
+        Ok(())
+    }
+
     /// Get image data from clipboard as PNG bytes (macOS)
     pub fn get_clipboard_image() -> Result<Vec<u8>, String> {
         autoreleasepool(|_| unsafe {
@@ -450,6 +458,13 @@ mod windows {
         })
     }
 
+    /// Clear the clipboard (Windows)
+    pub fn clear_clipboard() -> Result<(), String> {
+        let _clip =
+            Clipboard::new_attempts(10).map_err(|e| format!("Failed to open clipboard: {}", e))?;
+        clipboard_win::empty().map_err(|e| format!("Failed to clear clipboard: {}", e))
+    }
+
     /// Get image data from clipboard as PNG bytes (Windows)
     pub fn get_clipboard_image() -> Result<Vec<u8>, String> {
         let _clip =
@@ -698,6 +713,26 @@ mod linux {
         })
     }
 
+    /// Clear the clipboard (Linux). xclip serves an empty selection with no file targets, so
+    /// `get_clipboard_contents` finds no files.
+    pub fn clear_clipboard() -> Result<(), String> {
+        let quiet = |command: &mut Command| {
+            command
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .status()
+                .is_ok_and(|status| status.success())
+        };
+        if quiet(Command::new("xclip").args(["-selection", "clipboard", "-i", "/dev/null"])) {
+            return Ok(());
+        }
+        if quiet(Command::new("xsel").args(["--clipboard", "--clear"])) {
+            return Ok(());
+        }
+        Err("No clipboard tool available (install xclip or xsel)".into())
+    }
+
     /// Get image data from clipboard as PNG bytes (Linux)
     pub fn get_clipboard_image() -> Result<Vec<u8>, String> {
         // Try PNG first
@@ -789,6 +824,27 @@ pub fn get_clipboard_contents() -> Result<ClipboardInfo, String> {
     })
 }
 
+/// Clear the system clipboard
+#[cfg(target_os = "macos")]
+pub fn clear_clipboard() -> Result<(), String> {
+    macos::clear_clipboard()
+}
+
+#[cfg(target_os = "windows")]
+pub fn clear_clipboard() -> Result<(), String> {
+    windows::clear_clipboard()
+}
+
+#[cfg(target_os = "linux")]
+pub fn clear_clipboard() -> Result<(), String> {
+    linux::clear_clipboard()
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "linux")))]
+pub fn clear_clipboard() -> Result<(), String> {
+    Err("Clipboard not supported on this platform".into())
+}
+
 /// Get image data from clipboard as PNG bytes
 #[cfg(target_os = "macos")]
 pub fn get_clipboard_image() -> Result<Vec<u8>, String> {
@@ -862,6 +918,14 @@ pub async fn clipboard_copy_files(paths: Vec<String>, is_cut: bool) -> Result<()
 #[tauri::command]
 pub async fn clipboard_get_contents() -> Result<ClipboardInfo, String> {
     tokio::task::spawn_blocking(get_clipboard_contents)
+        .await
+        .map_err(|e| format!("Task failed: {}", e))?
+}
+
+/// Clear the system clipboard
+#[tauri::command]
+pub async fn clipboard_clear() -> Result<(), String> {
+    tokio::task::spawn_blocking(clear_clipboard)
         .await
         .map_err(|e| format!("Task failed: {}", e))?
 }

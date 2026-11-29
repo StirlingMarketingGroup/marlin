@@ -40,8 +40,7 @@ export default function ContextMenu({ x, y, isFileContext, onRequestClose }: Con
     extractArchive,
     trashSelected,
     deleteSelectedPermanently,
-    copySelectedFiles,
-    cutSelectedFiles,
+    putSelectionOnClipboard,
     pasteFiles,
     createNewFolder,
     createNewFile,
@@ -136,8 +135,6 @@ export default function ContextMenu({ x, y, isFileContext, onRequestClose }: Con
   const showInLabel = getShowInLabel();
   // Only show "Show in Finder/Explorer" for local filesystem paths (not archive://, smb://, etc.)
   const canRevealInFileBrowser = selectedFiles.length > 0 && isLocalPath(selectedFiles[0]);
-  // Copy/Cut only available when selection has at least one file (not directory)
-  const hasFileSelection = selectedFileItems.some((file) => !file.is_directory);
   const archiveSelection = selectedFileItems.filter(
     (file) => !file.is_directory && isArchiveFile(file) && !file.path.startsWith('archive://')
   );
@@ -277,21 +274,21 @@ export default function ContextMenu({ x, y, isFileContext, onRequestClose }: Con
             )}
             <div className="my-1 h-px bg-app-border" />
             <button
-              className={`w-full text-left px-3 py-2 hover:bg-app-light ${!hasFileSelection ? 'text-app-muted' : ''}`}
-              disabled={!hasFileSelection}
+              className={`w-full text-left px-3 py-2 hover:bg-app-light ${selectedFileItems.length === 0 ? 'text-app-muted' : ''}`}
+              disabled={selectedFileItems.length === 0}
               onClick={() => {
                 onRequestClose();
-                void copySelectedFiles();
+                void putSelectionOnClipboard('copy');
               }}
             >
               Copy
             </button>
             <button
-              className={`w-full text-left px-3 py-2 hover:bg-app-light ${!hasFileSelection ? 'text-app-muted' : ''}`}
-              disabled={!hasFileSelection}
+              className={`w-full text-left px-3 py-2 hover:bg-app-light ${selectedFileItems.length === 0 ? 'text-app-muted' : ''}`}
+              disabled={selectedFileItems.length === 0}
               onClick={() => {
                 onRequestClose();
-                void cutSelectedFiles();
+                void putSelectionOnClipboard('cut');
               }}
             >
               Cut
@@ -343,7 +340,6 @@ export default function ContextMenu({ x, y, isFileContext, onRequestClose }: Con
             </button>
           </>
         )}
-        {/* Paste is always available */}
         <button
           className={`w-full text-left px-3 py-2 hover:bg-app-light ${!canPasteFiles && !canPasteImage ? 'text-app-muted' : ''}`}
           disabled={!canPasteFiles && !canPasteImage}

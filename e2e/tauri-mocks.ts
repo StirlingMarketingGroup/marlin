@@ -2,6 +2,19 @@
 // This script is injected before page load via Playwright's addInitScript
 // Based on @tauri-apps/api/mocks patterns
 
+import type { Page } from '@playwright/test';
+
+// Sends a menu event to the page, as the native menu does when an item is clicked.
+export const emitMenu = (page: Page, event: string) =>
+  page.evaluate((eventName) => {
+    const internals = (
+      window as unknown as {
+        __TAURI_INTERNALS__: { invoke: (cmd: string, args: unknown) => Promise<unknown> };
+      }
+    ).__TAURI_INTERNALS__;
+    return internals.invoke('plugin:event|emit', { event: eventName, payload: null });
+  }, event);
+
 // Export constants for use in test files
 export const MOCK_HOME_DIR = '/Users/testuser';
 export const MOCK_DOWNLOADS_DIR = `${MOCK_HOME_DIR}/Downloads`;
@@ -518,6 +531,9 @@ export function getTauriMockScript(viewMode: 'list' | 'grid' = 'list'): string {
             : { trashed: args.paths, undoToken: 'mock-undo-token', noTrash: null },
         clipboard_get_contents: () =>
           window.__MOCK_CLIPBOARD__ || { hasFiles: false, hasImage: false, filePaths: [], isCut: false },
+        clipboard_clear: () => {
+          window.__MOCK_CLIPBOARD__ = undefined;
+        },
         paste_items_to_location: (args) => {
           const destination = args.destination;
           const names = args.sourcePaths.map((sourcePath) => sourcePath.split('/').pop());

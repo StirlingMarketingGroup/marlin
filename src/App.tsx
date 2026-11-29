@@ -977,6 +977,15 @@ function App() {
       await registerFocused('menu:copy_full_name', () => {
         void copyNames(true);
       });
+      await registerFocused('menu:copy_files', () => {
+        void useAppStore.getState().putSelectionOnClipboard('copy');
+      });
+      await registerFocused('menu:cut_files', () => {
+        void useAppStore.getState().putSelectionOnClipboard('cut');
+      });
+      await registerFocused('menu:paste_files', () => {
+        void useAppStore.getState().pasteFiles();
+      });
       await registerFocused('menu:rename', () => {
         useAppStore.getState().beginRenameSelected();
       });
@@ -1169,13 +1178,12 @@ function App() {
       const isLinux = uaUpper.includes('LINUX');
       const active = document.activeElement as HTMLElement | null;
       const inEditable = textFieldHasFocus();
+      // The command key: Cmd on macOS and Ctrl elsewhere, without the other one. Each shortcut
+      // also says whether it takes Shift and Option/Alt, so another app's shortcut that adds a
+      // key, such as a screenshot tool's Cmd+Shift+X, reaching this window does nothing here.
+      const command = isMac ? e.metaKey && !e.ctrlKey : e.ctrlKey && !e.metaKey;
 
-      if (
-        ((isMac && e.metaKey) || (!isMac && e.ctrlKey)) &&
-        !e.altKey &&
-        !e.shiftKey &&
-        e.key === ','
-      ) {
+      if (command && !e.altKey && !e.shiftKey && e.key === ',') {
         e.preventDefault();
         openPreferences();
         return;
@@ -1183,7 +1191,7 @@ function App() {
 
       // Zoom shortcuts: Cmd/Ctrl + Plus/Minus/0 (only in grid view)
       // Note: + requires Shift on most keyboards, so we allow shiftKey for zoom-in
-      if ((isMac && e.metaKey) || (!isMac && e.ctrlKey)) {
+      if (command) {
         if (!e.altKey) {
           const state = useAppStore.getState();
           const merged = {
@@ -1222,13 +1230,7 @@ function App() {
       }
 
       // Cmd+I / Ctrl+I: Show file properties / Get Info
-      if (
-        !inEditable &&
-        ((isMac && e.metaKey) || (!isMac && e.ctrlKey)) &&
-        !e.altKey &&
-        !e.shiftKey &&
-        e.key === 'i'
-      ) {
+      if (!inEditable && command && !e.altKey && !e.shiftKey && e.key === 'i') {
         if (showFileProperties()) {
           e.preventDefault();
         }
@@ -1547,14 +1549,14 @@ function App() {
       }
 
       // Back: macOS Cmd+[ , Windows/Linux Alt+Left
-      if ((isMac && e.metaKey && e.key === '[') || (!isMac && e.altKey && e.key === 'ArrowLeft')) {
+      if ((isMac && command && e.key === '[') || (!isMac && e.altKey && e.key === 'ArrowLeft')) {
         e.preventDefault();
         useAppStore.getState().goBack();
         return;
       }
 
       // Forward: macOS Cmd+] , Windows/Linux Alt+Right
-      if ((isMac && e.metaKey && e.key === ']') || (!isMac && e.altKey && e.key === 'ArrowRight')) {
+      if ((isMac && command && e.key === ']') || (!isMac && e.altKey && e.key === 'ArrowRight')) {
         e.preventDefault();
         useAppStore.getState().goForward();
         return;
@@ -1562,7 +1564,7 @@ function App() {
 
       // Go Up: macOS Cmd+Up, Windows/Linux Alt+Up
       if (
-        (isMac && e.metaKey && e.key === 'ArrowUp') ||
+        (isMac && command && !e.shiftKey && !e.altKey && e.key === 'ArrowUp') ||
         (!isMac && e.altKey && e.key === 'ArrowUp')
       ) {
         e.preventDefault();
@@ -1572,11 +1574,7 @@ function App() {
 
       // Refresh: F5 (all), macOS Cmd+R, Windows/Linux Ctrl+R
       const keyLower = e.key.toLowerCase();
-      if (
-        e.key === 'F5' ||
-        (isMac && e.metaKey && keyLower === 'r') ||
-        (!isMac && e.ctrlKey && keyLower === 'r')
-      ) {
+      if (e.key === 'F5' || (command && !e.shiftKey && !e.altKey && keyLower === 'r')) {
         e.preventDefault();
         (async () => {
           const { currentPath, setLoading, setError } = useAppStore.getState();
@@ -1646,12 +1644,11 @@ function App() {
         }
       }
 
-      const meta = e.metaKey || e.ctrlKey;
-      if (!meta) return;
+      if (!command) return;
       const isRenaming = !!useAppStore.getState().renameTargetPath;
 
       // Undo: Cmd/Ctrl+Z
-      if (meta && !inEditable && !e.altKey && !e.shiftKey && e.key.toLowerCase() === 'z') {
+      if (!inEditable && !e.altKey && !e.shiftKey && e.key.toLowerCase() === 'z') {
         e.preventDefault();
         void useUndoStore.getState().executeUndo();
         return;
@@ -1699,28 +1696,28 @@ function App() {
       // The Edit menu uses native PredefinedMenuItem, so when focused in a text
       // input the OS handles copy/cut/paste natively. Here we only intercept
       // when NOT in an editable field to do file operations instead.
-      {
+      if (!inEditable && !e.shiftKey && !e.altKey) {
         const keyLc = e.key.toLowerCase();
 
-        if (keyLc === 'c' && !inEditable) {
+        if (keyLc === 'c') {
           const state = useAppStore.getState();
           if (state.selectedFiles.length > 0) {
             e.preventDefault();
-            void state.copySelectedFiles();
+            void state.putSelectionOnClipboard('copy');
             return;
           }
         }
 
-        if (keyLc === 'x' && !inEditable) {
+        if (keyLc === 'x') {
           const state = useAppStore.getState();
           if (state.selectedFiles.length > 0) {
             e.preventDefault();
-            void state.cutSelectedFiles();
+            void state.putSelectionOnClipboard('cut');
             return;
           }
         }
 
-        if (keyLc === 'v' && !inEditable) {
+        if (keyLc === 'v') {
           e.preventDefault();
           void useAppStore.getState().pasteFiles();
           return;
@@ -1728,13 +1725,7 @@ function App() {
       }
 
       // Select all: Cmd+A on macOS, Ctrl+A on Windows/Linux
-      if (
-        !inEditable &&
-        ((isMac && e.metaKey) || (!isMac && e.ctrlKey)) &&
-        !e.altKey &&
-        !e.shiftKey &&
-        e.key.toLowerCase() === 'a'
-      ) {
+      if (!inEditable && !e.altKey && !e.shiftKey && e.key.toLowerCase() === 'a') {
         e.preventDefault();
         const state = useAppStore.getState();
         const currentDirPrefs = state.directoryPreferences[state.currentPath] || {};
