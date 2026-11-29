@@ -5,7 +5,7 @@
 This is not the code behind `gdrive://` paths. The app handles those through its own location provider: see [Location providers](location-providers.md).
 
 **Covers:** `src-tauri/crates/marlin-gdrive/`
-**Checked against the code:** 2026-11-26
+**Checked against the code:** 2026-11-29
 
 ## The parts
 
@@ -29,18 +29,31 @@ The provider does not sign in, read a keychain, or know about the helper. A call
 
 ## What a mount shows
 
-| Folder          | Holds                                            |
-| --------------- | ------------------------------------------------ |
-| `My Drive`      | The account's own files.                         |
-| `Shared drives` | One folder per shared drive the account can see. |
+| Folder           | Holds                                                                                                       |
+| ---------------- | ----------------------------------------------------------------------------------------------------------- |
+| `My Drive`       | The account's own files.                                                                                    |
+| `Shared drives`  | One folder per shared drive the account can see.                                                            |
+| `Shared with me` | The items shared with the account that the mount shows nowhere else: see [Shared with me](#shared-with-me). |
 
-- "Shared with me", "Starred", and "Recent" are not shown. They are searches, not folders.
-- Both folders have these names for every account, whatever name Google gives My Drive.
-- `Shared drives` is there even when the account has none.
+- "Starred" and "Recent" are not shown: an item there also sits in its own parent, and a folder cannot have two places ([decision 0009](decisions/0009-window-on-mount-paths.md), choice 6).
+- The three folders have these names for every account, whatever name Google gives My Drive.
+- `Shared drives` and `Shared with me` are there even when they hold nothing.
 - **A Google Doc, Sheet, Slides file, or other Google editor file is a link file, and so is a shortcut.** See [Link files](#link-files).
 - A name is the name Google gives. A link file's name has two more parts. Drive allows two files with one name in a folder, and any character in a name. The core makes the names unique and safe: see [Mount core](mount-core.md).
 - A file in the trash is not listed.
-- **What the account may not change shows as read-only.** Every request that builds an item asks Google for `capabilities.canModifyContent` and `capabilities.canAddChildren`, and every request about a shared drive asks the drive for `capabilities.canAddChildren`. A file is read-only when `canModifyContent` is false, so a file shared with the account to view or comment shows without write permission. A folder is read-only when `canAddChildren` is false, and a shared drive's top folder when the drive's `canAddChildren` is false, so a new file there fails at once. A link file, the top of the mount, and `Shared drives` are always read-only. See [decision 0008](decisions/0008-read-only-files.md) for files and [decision 0011](decisions/0011-read-only-folders.md) for folders.
+- **What the account may not change shows as read-only.** Every request that builds an item asks Google for `capabilities.canModifyContent` and `capabilities.canAddChildren`, and every request about a shared drive asks the drive for `capabilities.canAddChildren`. A file is read-only when `canModifyContent` is false, so a file shared with the account to view or comment shows without write permission. A folder is read-only when `canAddChildren` is false, and a shared drive's top folder when the drive's `canAddChildren` is false, so a new file there fails at once. A link file, the top of the mount, `Shared drives`, and `Shared with me` are always read-only. See [decision 0008](decisions/0008-read-only-files.md) for files and [decision 0011](decisions/0011-read-only-folders.md) for folders.
+
+## Shared with me
+
+`Shared with me` lists the items Google reports as shared with the account, and keeps only those the mount shows nowhere else. [Decision 0013](decisions/0013-gdrive-shared-with-me.md) says why, what a real account showed, and what was rejected.
+
+- **The listing** is `files.list` with `q` set to `sharedWithMe = true and trashed = false`, items in shared drives included (`supportsAllDrives` and `includeItemsFromAllDrives`), with `parents` added to the fields of a folder's listing: one request for each page of 1,000 items. An empty `Shared with me` costs no more request.
+- **An item is kept when Google names no parent.** Google names only the parents the account can see. An item with one is shown through it: in My Drive, in a shared drive the account is a member of, or inside another shared folder. So no folder is reachable through two parents.
+- **A shared folder opens and reads like any other.** Its listing, its reads, and its changes are the same calls as in My Drive, and Google's answer decides what the account may change in it.
+- **An item keeps its drive.** A shared item in a shared drive has the ID `{drive id}/{file id}`, also when the account is not a member of that drive, so a listing of a shared folder there names the drive. Any other shared item has its plain file ID. See [Item IDs](#item-ids).
+- **The folder itself is read-only.** A new file or folder in it fails at once, and nothing at its top can be removed, renamed, or moved in or out: see [The three change calls](#the-three-change-calls). So a file at its top that the account may edit can be saved only in place. An app that saves by writing a new file beside it and renaming that file over it is refused, as in a view-only folder ([decision 0011](decisions/0011-read-only-folders.md)).
+- **`locate`** follows the parents the account can see. A walk that ends below the top of My Drive or of a shared drive ends under `Shared with me`: see [The five calls](#the-five-calls).
+- **Not shown:** an item whose parent the account can see, but that the mount shows nowhere, if Google names such a parent. One example would be a file inside a folder the account can open only through a link. A real account had none.
 
 ## Link files
 
@@ -82,32 +95,33 @@ Not handled:
 
 ## Item IDs
 
-| ID                     | What it is                                                              |
-| ---------------------- | ----------------------------------------------------------------------- |
-| `/`                    | The top of the mount.                                                   |
-| `root`                 | My Drive. `root` is Google's own name for that folder.                  |
-| `/shared-drives`       | The `Shared drives` folder.                                             |
-| `{file id}`            | An item in My Drive.                                                    |
-| `{drive id}/{file id}` | An item in a shared drive. The drive itself is `{drive id}/{drive id}`. |
-| `{either form}#{id}`   | A link file. `{id}` is the Drive ID its page opens.                     |
+| ID                     | What it is                                                                                                       |
+| ---------------------- | ---------------------------------------------------------------------------------------------------------------- |
+| `/`                    | The top of the mount.                                                                                            |
+| `root`                 | My Drive. `root` is Google's own name for that folder.                                                           |
+| `/shared-drives`       | The `Shared drives` folder.                                                                                      |
+| `/shared-with-me`      | The `Shared with me` folder.                                                                                     |
+| `{file id}`            | An item in My Drive, or one shared with the account that is in no shared drive.                                  |
+| `{drive id}/{file id}` | An item in a shared drive, also one the account is not a member of. The drive itself is `{drive id}/{drive id}`. |
+| `{either form}#{id}`   | A link file. `{id}` is the Drive ID its page opens.                                                              |
 
-A Drive ID never holds `/` or `#`, so the two made-up IDs cannot be real ones, and a link file's ID cannot be a plain item's.
+A Drive ID never holds `/` or `#`, so the three made-up IDs cannot be real ones, and a link file's ID cannot be a plain item's.
 
 **Public IDs.** `reference` maps each ID to the Drive file ID that `locate` takes back.
 
-| Item ID                       | Public ID                                     |
-| ----------------------------- | --------------------------------------------- |
-| `/`, `/shared-drives`, `root` | none                                          |
-| `{file id}`                   | that file ID                                  |
-| `{drive id}/{file id}`        | the file ID                                   |
-| `{drive id}/{drive id}`       | the drive ID                                  |
-| a link file                   | its own file's ID, not the one its page opens |
+| Item ID                                          | Public ID                                     |
+| ------------------------------------------------ | --------------------------------------------- |
+| `/`, `/shared-drives`, `/shared-with-me`, `root` | none                                          |
+| `{file id}`                                      | that file ID                                  |
+| `{drive id}/{file id}`                           | the file ID                                   |
+| `{drive id}/{drive id}`                          | the drive ID                                  |
+| a link file                                      | its own file's ID, not the one its page opens |
 
 **Why a link file's ID holds the ID it opens.** `read` gets an item ID and nothing else, and the provider keeps nothing between calls. With the ID to open in the item ID, a read builds the page and asks Google nothing. A Google Doc `abc` in My Drive is `abc#abc`. A shortcut `abc` to `xyz` is `abc#xyz`. A shortcut's target is set when the shortcut is made, and a Google editor file stays one, so the ID stays with the item.
 
 **For a file or a link file, `item` returns the ID it was asked for, or `NotFound`.** The provider builds an item's ID from Google's answer. If that is not the ID asked for, the answer is not the item the core holds: a plain ID whose item is a Google Doc, or a link whose shortcut has another target. The size in such an answer would not be the size of the bytes a read returns.
 
-**Why a shared drive's ID is in the item's ID.** Google lists a folder of a shared drive in full only when the request names that drive (`corpora=drive` and `driveId`). Without them, Google promises only the files the user has opened, and a listing can come back short with no error. The provider keeps nothing between calls, so the ID has to carry the drive.
+**Why a shared drive's ID is in the item's ID.** Google lists a folder of a shared drive in full only when the request names that drive (`corpora=drive` and `driveId`). Without them, Google's guide promises only "files that the user has accessed", and a listing can come back short with no error. The provider keeps nothing between calls, so the ID has to carry the drive. A real account listed a shared folder from a shared drive it is not a member of by naming the drive, so a shared item keeps its drive too ([decision 0013](decisions/0013-gdrive-shared-with-me.md)).
 
 What follows from that:
 
@@ -117,21 +131,22 @@ What follows from that:
 
 ## The five calls
 
-| Call    | Requests                                                                                                              |
-| ------- | --------------------------------------------------------------------------------------------------------------------- |
-| `root`  | None.                                                                                                                 |
-| `item`  | One `files.get`, or one `drives.get` instead for the top folder of a shared drive. None for `/` and `/shared-drives`. |
-| `list`  | `files.list`, 1,000 items a page, until Google sends no next page. `drives.list` for the shared drives, 100 a page.   |
-| `read`  | One `files.get` with `alt=media` and a `Range` header for exactly the bytes asked for. None for a link file.          |
-| `space` | One `about.get`.                                                                                                      |
+| Call    | Requests                                                                                                                                                                                                  |
+| ------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `root`  | None.                                                                                                                                                                                                     |
+| `item`  | One `files.get`, or one `drives.get` instead for the top folder of a shared drive. None for `/`, `/shared-drives`, and `/shared-with-me`.                                                                 |
+| `list`  | `files.list`, 1,000 items a page, until Google sends no next page: of a folder's children, or of the items shared with the account for `Shared with me`. `drives.list` for the shared drives, 100 a page. |
+| `read`  | One `files.get` with `alt=media` and a `Range` header for exactly the bytes asked for. None for a link file.                                                                                              |
+| `space` | One `about.get`.                                                                                                                                                                                          |
 
 - **Listing the top asks Google for My Drive.** So a sign-in that is gone shows at the top of the mount, not as an empty folder.
-- **An empty listing costs one more request.** Google answers a listing of a file, and of a folder that is gone, with an empty list and no error. When a listing comes back empty, the provider asks for the folder itself and returns `NotFound` or `NotAFolder` when that is the truth.
+- **An empty listing of a Drive folder costs one more request.** Google answers a listing of a file, and of a folder that is gone, with an empty list and no error. When a listing comes back empty, the provider asks for the folder itself and returns `NotFound` or `NotAFolder` when that is the truth.
 - **A read never downloads a whole file to serve a part.** If the server ignores the range and sends the whole file, the provider skips to the offset, keeps the bytes asked for, and drops the connection. A read at or past the end returns no bytes.
 - **Free space with no limit.** Google gives some Workspace accounts no storage limit. The provider then reports 1 PiB free, because a mount that reports 0 free makes file managers refuse to copy.
 - **A shared drive's top folder is asked from the drive, not from `files.get`.** On a real account `files.get` gives that folder another name than the drive's. So `item` asks `drives.get`, and its answer equals the drive's line in the `Shared drives` listing.
 - **A shared drive's modified time** is the time the drive was made. Google gives a shared drive no other time.
-- **`locate` walks parents.** One `files.get` of the item, with its parents, and at the same time one of `root`, whose real ID ends a walk in My Drive. Then one `files.get` for each folder above the item, up to the top. An empty ID, or one with any character but a letter, a digit, `-`, or `_`, sends nothing and is `NotFound`. A trashed item, an item with no parent the account can see, and a parent Google refuses or does not know, answer no place.
+- **`locate` walks parents.** One `files.get` of the item, with its parents, and at the same time one of `root`, whose real ID ends a walk in My Drive. Then one `files.get` for each folder above the item, up to the top. An empty ID, or one with any character but a letter, a digit, `-`, or `_`, sends nothing and is `NotFound`. A trashed item, and a parent Google refuses or does not know, answer no place.
+- **A walk that runs out of parents the account can see ends under `Shared with me`.** It stops at an item Google names no parent for, before the top of My Drive or of a shared drive, and that item is the top one under `Shared with me`. The IDs keep the item's drive, as the listing builds them. The provider does not ask whether Google lists that top item as shared: the core finds it in its own listing of `Shared with me`, or answers no place ([Mount core](mount-core.md)). So an orphan file the account owns, with no parent and shared with nobody, has no place.
 - The five read calls send only GET, and so do `locate` and `thumbnail`. The change calls also send POST and PATCH, `copy_file` sends POST, and the byte calls PUT. A token refresh sends a POST to Google's token endpoint.
 
 ## Thumbnails
@@ -141,7 +156,7 @@ What follows from that:
 - **The size.** Drive's link ends with `=s220`, the longer side in pixels. The provider puts the size asked for in its place. A link that does not end with `=s` and a number is fetched as it is.
 - **The token.** The GET of the link goes through `request_url`, the path under `request`, with the account's token, its retries, and its error table. The link comes from Google's own answer. The `gdrive://` location sends the token with it too (`fetch_gdrive_url`).
 - **No picture.** A file with no `thumbnailLink` answers none. So does a GET of the link that ends in `NotFound` or `AccessDenied`: Drive will not hand over its picture, but the file is still there. A rate limit or a full drive is handled as for any request.
-- **A link file answers none and sends nothing.** Its bytes are its small web page, so Drive's picture of the item it opens is not a picture of them. `/` and `Shared drives` answer none too, and the core never asks about a folder.
+- **A link file answers none and sends nothing.** Its bytes are its small web page, so Drive's picture of the item it opens is not a picture of them. `/`, `Shared drives`, and `Shared with me` answer none too, and the core never asks about a folder.
 - **The width and height are the file's own,** never the picture's: `imageMediaMetadata` for an image, `videoMediaMetadata` for a video. Google gives neither for other files, such as a PDF, and the answer then has none.
 
 ## The three change calls
@@ -156,15 +171,17 @@ What follows from that:
 
 These ids are not ordinary Drive files. The provider answers `AccessDenied` for them before it sends anything. An `Allowed` entry sends the usual requests, and `check_new_item` sends none:
 
-| Call                                                   | `/`            | `/shared-drives` | `root` (My Drive)       | `{d}/{d}` (a shared drive's top folder) |
-| ------------------------------------------------------ | -------------- | ---------------- | ----------------------- | --------------------------------------- |
-| `create_folder` with it as `parent`                    | `AccessDenied` | `AccessDenied`   | Allowed. Parent `root`. | Allowed. Parent `{d}`.                  |
-| `check_new_item` and `create_file` with it as `parent` | `AccessDenied` | `AccessDenied`   | Allowed.                | Allowed.                                |
-| `remove` of it                                         | `AccessDenied` | `AccessDenied`   | `AccessDenied`          | `AccessDenied`                          |
-| `rename` of it                                         | `AccessDenied` | `AccessDenied`   | `AccessDenied`          | `AccessDenied`                          |
-| `rename` with it as `to`                               | `AccessDenied` | `AccessDenied`   | Allowed.                | Allowed.                                |
+| Call                                                   | `/`            | `/shared-drives`, `/shared-with-me` | `root` (My Drive)       | `{d}/{d}` (a shared drive's top folder) |
+| ------------------------------------------------------ | -------------- | ----------------------------------- | ----------------------- | --------------------------------------- |
+| `create_folder` with it as `parent`                    | `AccessDenied` | `AccessDenied`                      | Allowed. Parent `root`. | Allowed. Parent `{d}`.                  |
+| `check_new_item` and `create_file` with it as `parent` | `AccessDenied` | `AccessDenied`                      | Allowed.                | Allowed.                                |
+| `remove` of it                                         | `AccessDenied` | `AccessDenied`                      | `AccessDenied`          | `AccessDenied`                          |
+| `rename` of it                                         | `AccessDenied` | `AccessDenied`                      | `AccessDenied`          | `AccessDenied`                          |
+| `rename` with it as `to`                               | `AccessDenied` | `AccessDenied`                      | Allowed.                | Allowed.                                |
 
 A link file as the parent of `create_folder`, `create_file`, or `check_new_item`, or as `to`, is `NotAFolder`.
+
+**Nothing leaves a folder the mount makes up.** `remove` with `/`, `/shared-drives`, or `/shared-with-me` as the folder, and `rename` with one as `from`, are `AccessDenied` too, and send nothing. For `Shared with me`, the account cannot see the item's parent on Drive, so there is no folder to take it out of. A rename in place there is refused with the rest, as in `Shared drives`. Inside a shared folder, the calls go to Google as anywhere else ([Shared with me](#shared-with-me)).
 
 **The item is still in the folder.** Before a remove or a rename, the provider reads the file with `parents` and `driveId`. The item is `NotFound` when it is trashed, when `driveId` is not the drive in the id (none in My Drive), when the answer would build a different id, or when `parents` does not hold the folder. `parents` holds My Drive's real id, never `root`, so a check against the top of My Drive also reads `files.get` of `root` at the same time. Nothing is kept between calls.
 
@@ -196,7 +213,7 @@ A link file as the parent of `create_folder`, `create_file`, or `check_new_item`
 - **A link file's name keeps its ending,** as for a rename: a copy named `Notes copy.document.html` is named `Notes copy` on Drive. A name without the ending is `NotSupported`, and no copy is sent. The `files.get` reads the type the ending comes from.
 - **A retry never makes a second copy.** A plain file and a shortcut send one pre-made id on every try. If an earlier try landed, Google answers 409, and the provider reads the copy by that id. Google takes no pre-made id for a Google editor file: "pre-generated IDs aren't supported for the creation of Google Workspace files" ([Create and populate files](https://developers.google.com/workspace/drive/api/guides/create-file#generate_ids_to_use_with_your_files)). So that copy goes through `request_without_server_retry`: a server error ends the call, and the core drops the folder's listing, so the next listing shows the copy if it landed. A rate limit and a 401 are still sent again: Google made no copy then.
 - **A file the account may not copy** gets Google's 403, so the call is `AccessDenied`. That is a file whose `capabilities.canCopy` is false, such as one whose owner stopped viewers from copying it. The provider does not ask first: that would cost one more request per file, and the refusal makes nothing.
-- `/` and `Shared drives` are not files, so a copy of either is `IsAFolder`. As the folder to copy into, they are `AccessDenied`, and a link file is `NotAFolder`, as for `create_folder`.
+- `/`, `Shared drives`, and `Shared with me` are not files, so a copy of any of them is `IsAFolder`. As the folder to copy into, they are `AccessDenied`, and a link file is `NotAFolder`, as for `create_folder`.
 
 ## The two byte calls
 
@@ -244,10 +261,10 @@ The fourth failure in a row ends the call. Only bytes past the most Google has h
 
 **What a call refuses before it opens a session.** `replace_bytes` learns the kind, the revision, and whether the account may change the file from the `files.get` of its check. The others send nothing.
 
-| Call            | `/`, `Shared drives` | A link file    | A folder    | A file the account may only view | A file with no revision |
-| --------------- | -------------------- | -------------- | ----------- | -------------------------------- | ----------------------- |
-| `create_file`   | `AccessDenied`       | `NotAFolder`   | Allowed     |                                  |                         |
-| `replace_bytes` | `IsAFolder`          | `NotSupported` | `IsAFolder` | `AccessDenied`                   | `NotSupported`          |
+| Call            | `/`, `Shared drives`, `Shared with me` | A link file    | A folder    | A file the account may only view | A file with no revision |
+| --------------- | -------------------------------------- | -------------- | ----------- | -------------------------------- | ----------------------- |
+| `create_file`   | `AccessDenied`                         | `NotAFolder`   | Allowed     |                                  |                         |
+| `replace_bytes` | `IsAFolder`                            | `NotSupported` | `IsAFolder` | `AccessDenied`                   | `NotSupported`          |
 
 A link file has no bytes on Drive to replace. The mount shows it, and a file the account may only view, as read-only, so the core refuses a write to either before anything is spooled. It refuses a new file in a folder the account may only view the same way, so `create_file` there is seldom asked. The core stops an upload that one of these refusals ends: see [Mount core](mount-core.md#rules-the-core-keeps).
 
@@ -383,6 +400,14 @@ The [mount core](mount-core.md) runs at most 16 provider calls at once and ends 
 - **`locate` puts each item where the listing shows it.** It located six items by their Drive IDs: an item and a folder at the top of My Drive, an item in that folder, a link file, the top folder of the first shared drive, and an item in that drive. Each chain matched the listing. So `files.get` names an item's parent and its drive, names the top of My Drive by its real ID, and gives a shared drive's top folder the drive's ID, with no parent.
 - **One `locate` took 165 to 360 ms,** for an item two or three levels down.
 
+A one-time read-only probe on 2026-11-29, against the same account, checked how Google answers for the items shared with it. Its numbers are in [decision 0013](decisions/0013-gdrive-shared-with-me.md): which items have a parent the account can see, where a walk up from each of them ends, and that a folder from a shared drive the account is not a member of lists the same items whether the request names the drive or not.
+
+`a_real_account_shows_shared_with_me_and_locates_items_there` ran on 2026-11-29 against the same account:
+
+- **`Shared with me` held the 166 items the probe predicted,** listed in 1.4 s: 9 folders, 139 link files, and 8 items from a shared drive the account is not a member of.
+- **`locate` puts a shared item where the listing shows it.** Five items at the top located under `Shared with me` (the slowest in 303 ms), and an item inside a shared folder under that folder. The core's own `locate` gave a path under `Shared with me` too.
+- **A folder from a shared drive the account is not a member of lists by naming the drive:** 15 items in 193 ms.
+
 `tests/live_changes.rs` is a manual test of the three change calls. It changes the account: it makes a folder `Marlin live test {time}` at the top of My Drive, works inside it, moves one folder to the top of My Drive and back, and trashes the test folder at the end. It never touches a shared drive. Its header has the command. It ran on 2026-11-20 against the same account:
 
 - **A listing right after a change holds the change.** Five folders were made one after another, and the listing sent right after each one held it, 5 of 5. A listing right after a rename, a remove, and a move each showed the change. So the core needs no list of its own recent changes to lay over a new listing (risk 3 of [decision 0005](decisions/0005-mount-writes.md)). One run on one account is not a promise from Google.
@@ -407,10 +432,10 @@ Not checked live: `thumbnail`. The fake server's tests cover a link that ends in
 
 Every automated test runs against the fake server, so these still rest on Google's documentation:
 
-- That `corpora=drive` with `driveId` lists every child of a folder in a shared drive. The live test lists a shared drive, but it cannot tell whether the listing is complete.
+- That `corpora=drive` with `driveId` lists every child of a folder in a shared drive. The live test lists a shared drive, but it cannot tell whether the listing is complete. For a folder from a shared drive the account is not a member of, the probe got the same 15 items with and without naming the drive.
 - That every child of a folder is in the folder's own drive.
 - **`canAddChildren`.** Google's published API schema has it on a file and on a shared drive. That it is false for a folder the account may only view or comment on, and for a shared drive where its role is viewer or commenter, rests on Google's documentation.
-- **`locate` of an item shared with the account.** That an item outside the account's My Drive and its shared drives has no parent the account can see, or one Google answers with 404 or 403, so `locate` answers no place. The live run located only items the account holds.
+- **`Shared with me` beyond what one account showed.** A listing of more than one page, an account that is a member of no shared drive, and an item whose parent the account can see but that the mount shows nowhere: see "Untested" in [decision 0013](decisions/0013-gdrive-shared-with-me.md).
 - That Google answers a read of an empty file with 416. The account had no empty file at the top of My Drive.
 - **An upload that fails partway.** `tests/live_uploads.rs` uploads with no failure. What a session answers after a dropped connection, a 308 with no `Range`, a new session after a 429, a 409 on a session, and an upload into a shared drive rest on Google's guide.
 - How long a page of 1,000 items takes, and so how big a folder can be before its listing passes the core's 30 seconds.
@@ -427,14 +452,15 @@ Every automated test runs against the fake server, so these still rest on Google
 - Each test starts a `wiremock` server on a free local port. A provider test points `Config::api` at it, and a sign-in test points `OAuthClient::token_uri` at it.
 - The sign-in tests use the in-memory keychain from the `marlin-test-keychain` crate (see [Testing](testing.md)), and one email per test. They cover a refused refresh token, a missing entry, recovery after each with the same `SavedSignIn`, a failed connection, an answer that repeats the secrets, and eight calls at once.
 - The test token source hands out `token-1`, then `token-2` after `token-1` is rejected. One test holds eight calls until all have `token-1`, and checks that they cause one new token, not eight.
-- Seven tests put the provider under a real `Vfs`: one for duplicate names and a `/` in a name, one for a rename seen on the remote, one for link files that share a name, one for a file moved into a shared drive (it keeps its node), one for a duplicate link file moved under its shown name, one for a new file in a view-only folder, which fails before anything is spooled or sent, and one for a copy, which reads no bytes and shows at once.
+- Nine tests put the provider under a real `Vfs`: one for duplicate names and a `/` in a name, one for a rename seen on the remote, one for link files that share a name, one for a file moved into a shared drive (it keeps its node), one for a duplicate link file moved under its shown name, one for a new file in a view-only folder, which fails before anything is spooled or sent, one for a copy, which reads no bytes and shows at once, one that reads a file inside a shared folder under `Shared with me` and does not find an item that has a parent, and one for a new file and a new folder in `Shared with me`, which fail before anything is spooled or sent. Two `locate` tests use one too: see below.
 - The copy tests cover a plain file into My Drive and into a shared drive, a Google Doc (no pre-made id, a name without its ending, and no resend after a 500), a shortcut (an id of type `shortcuts`), a plain file answered 500 and then 409 (sent again with the same id, then read back by it), and a file Google refuses to copy. They check the request, not only the result.
 - The link file tests cover the name and the ID of each kind, the size in a listing against the bytes a read returns, `item` of a shortcut, a read in parts, a shared drive, a shortcut whose target is gone or missing from the answer, and a read that sends the server nothing.
 - The change-call tests cover creating a folder, trashing, renaming, moving, the refusals, a resent create, and a move whose answer was lost. They check the request, not only the result.
 - The byte-call tests cover a new file, a replacement, the pieces, a resume from an even and an uneven offset, a dropped connection, a body cut off after a finished upload, a lost session, the revision check before a first send and a resend of the last request, and the refusals. The tests of a dropped connection, a cut-off answer, and a local file cut during an upload serve the session from a small HTTP server in the test, because wiremock cannot drop a connection partway through a body. They check the request, not only the result.
 - One test checks that the five read calls send only GET.
 - `thumbnail` is tested for an image and a video, a file with no picture, a link file (no request), a picture Google refuses with 404 or 403, and a link with no size. The image test checks the size in the link and the token sent with it.
-- `locate` and `reference` are tested for a My Drive file, a shared drive item, an item the mount shows nowhere, an unknown or unsafe ID, each ID form, and a `Vfs` on the fake server whose shared drive holds two files named `a.txt`. They check the fields each request asks for.
-- The listing test checks the read-only mark of a file the account may only view, a file it owns, a file with no `capabilities`, a link file, and a folder with `canAddChildren` false, true, and missing. The `item` test checks a view-only file and folder and an owned one of each. The shared drive tests check the drive's mark, in the listing and in `drives.get`, and the fields each asks for. The top of the mount and `Shared drives` are read-only. A replace of a view-only file opens no upload session.
+- `Shared with me` is tested for its request, two pages, and the items it keeps and leaves out, and a shared folder from a shared drive the account is not a member of for a listing that names the drive.
+- `locate` and `reference` are tested for a My Drive file, a shared drive item, an item under `Shared with me` (a file in a shared folder, a Google Doc, a loose file, and an item from a shared drive the account is not a member of), an item the mount shows nowhere, an unknown or unsafe ID, each ID form, a `Vfs` on the fake server whose shared drive holds two files named `a.txt`, and a `Vfs` that finds a shared item under `Shared with me` and an orphan file nowhere. They check the fields each request asks for.
+- The listing test checks the read-only mark of a file the account may only view, a file it owns, a file with no `capabilities`, a link file, and a folder with `canAddChildren` false, true, and missing. The `item` test checks a view-only file and folder and an owned one of each. The shared drive tests check the drive's mark, in the listing and in `drives.get`, and the fields each asks for. The top of the mount, `Shared drives`, and `Shared with me` are read-only, and the tests of their refusals cover `Shared with me` and an item at its top. A replace of a view-only file opens no upload session.
 - The helper's tests mount this provider through FUSE against a fake Google: see [Mount helper](mount-helper.md#testing). So does one real-app test: see [A test that mounts](testing.md#a-test-that-mounts).
 - `tests/live.rs`, `tests/live_changes.rs`, and `tests/live_uploads.rs` are marked `#[ignore]`. Never run this crate's tests with `--ignored` or `--include-ignored`: that runs all three, and `live_changes.rs` and `live_uploads.rs` change the account. To run one, use the command in its header.

@@ -40,6 +40,10 @@ pub struct GoogleState {
     pub rejected: bool,
     pub drive: Drive,
     pub files: Vec<FakeFile>,
+    /// The folder shared with the account from another user's My Drive, so it has no parent the account can see.
+    pub shared_folder: FakeFile,
+    /// The files inside `shared_folder`.
+    pub shared_files: Vec<FakeFile>,
     /// Session id to file name, so the upload's PUT can answer with the name the POST sent.
     pub uploads: HashMap<String, String>,
     /// The next id handed out by `generateIds`. The first new file is `new-1`.
@@ -85,6 +89,18 @@ impl GoogleState {
                     bytes: Vec::new(),
                 },
             ],
+            shared_folder: FakeFile {
+                id: "shared-folder",
+                name: "Plans",
+                mime: "application/vnd.google-apps.folder",
+                bytes: Vec::new(),
+            },
+            shared_files: vec![FakeFile {
+                id: "nested",
+                name: "nested.txt",
+                mime: "application/octet-stream",
+                bytes: b"shared bytes".to_vec(),
+            }],
             uploads: HashMap::new(),
             next_id: 1,
         }
@@ -228,6 +244,17 @@ impl Respond for FakeGoogle {
             .collect();
         if path == "/files" {
             let q = query.get("q").map(String::as_str).unwrap_or("");
+            if q == "sharedWithMe = true and trashed = false" {
+                let folder = file_json(&state.shared_folder);
+                return ResponseTemplate::new(200).set_body_json(json!({ "files": [folder] }));
+            }
+            if q == format!(
+                "'{}' in parents and trashed = false",
+                state.shared_folder.id
+            ) {
+                let files: Vec<_> = state.shared_files.iter().map(file_json).collect();
+                return ResponseTemplate::new(200).set_body_json(json!({ "files": files }));
+            }
             if !q.contains("'root' in parents") {
                 return ResponseTemplate::new(200).set_body_json(json!({"files": []}));
             }
@@ -261,7 +288,13 @@ impl Respond for FakeGoogle {
                 "trashed": false,
             }));
         }
-        let Some(file) = state.files.iter().find(|file| file.id == id) else {
+        let Some(file) = state
+            .files
+            .iter()
+            .chain(&state.shared_files)
+            .chain([&state.shared_folder])
+            .find(|file| file.id == id)
+        else {
             return ResponseTemplate::new(404);
         };
         if query.get("alt").map(String::as_str) != Some("media") {

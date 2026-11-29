@@ -10,11 +10,14 @@ use reqwest::{Method, StatusCode};
 use crate::api::{self, About, DriveFile, DrivePage, FilePage, FileParents, SharedDrive};
 use crate::upload::Upload;
 
-/// The id of the top of a mount. A Drive id never holds `/`, so neither made-up id can be a real one.
+/// The id of the top of a mount. A Drive id never holds `/`, so no made-up id can be a real one.
 const MOUNT_ROOT: &str = "/";
 
 /// The id of the folder that lists the account's shared drives.
 const SHARED_DRIVES: &str = "/shared-drives";
+
+/// The id of the folder that lists the items shared with the account that the mount shows nowhere else.
+const SHARED_WITH_ME: &str = "/shared-with-me";
 
 /// Google's own name for the My Drive folder. It works wherever a file id does.
 const MY_DRIVE: &str = "root";
@@ -67,7 +70,7 @@ impl Default for Config {
     }
 }
 
-/// One Google account through the Drive API. It shows My Drive and the shared drives.
+/// One Google account through the Drive API. It shows My Drive, the shared drives, and the items shared with the account.
 ///
 /// It can make a folder, rename or move an item, trash one, write a file's bytes, and copy a file on Drive. `can_write` is true. A mount still takes writes only when it has a spool.
 pub struct DriveProvider {
@@ -96,6 +99,7 @@ impl DriveProvider {
 enum Place<'a> {
     Top,
     SharedDrives,
+    SharedWithMe,
     /// A Drive file or folder, and the shared drive it is in, if any.
     ///
     /// An item in a shared drive has the id `{drive id}/{file id}`. Google lists a shared drive's folder in full only when the request names that drive, and the provider keeps nothing between calls, so the id has to carry it.
@@ -123,6 +127,7 @@ impl Place<'_> {
         ItemId(match self {
             Place::Top => MOUNT_ROOT.to_string(),
             Place::SharedDrives => SHARED_DRIVES.to_string(),
+            Place::SharedWithMe => SHARED_WITH_ME.to_string(),
             Place::File { drive, file } => real(drive, file),
             Place::Link { drive, file, opens } => format!("{}#{opens}", real(drive, file)),
         })
@@ -133,6 +138,7 @@ fn place(id: &ItemId) -> Place<'_> {
     match id.0.as_str() {
         MOUNT_ROOT => Place::Top,
         SHARED_DRIVES => Place::SharedDrives,
+        SHARED_WITH_ME => Place::SharedWithMe,
         real => {
             let (real, opens) = match real.split_once('#') {
                 Some((real, opens)) => (real, Some(opens)),
@@ -150,7 +156,7 @@ fn place(id: &ItemId) -> Place<'_> {
     }
 }
 
-/// One of the two folders that exist only in a mount. Google knows neither, so neither has a modified time. Neither takes a new item (`destination` refuses both), so both are read-only.
+/// One of the three folders that exist only in a mount. Google knows none of them, so none has a modified time. None takes a new item (`destination` refuses each), so each is read-only.
 fn made_up_folder(id: &ItemId, name: &str) -> Item {
     Item {
         id: id.clone(),
@@ -278,19 +284,28 @@ fn shared_drive_item(drive: SharedDrive) -> Item {
     }
 }
 
-/// The drive and the Drive folder of a folder that takes a new item. `/` and Shared drives are not Drive folders, and a link file is not a folder.
+/// The drive and the Drive folder of a folder that takes a new item. `/`, Shared drives, and Shared with me are not Drive folders, and a link file is not a folder.
 fn destination(id: &ItemId) -> Result<(Option<&str>, &str), VfsError> {
     match place(id) {
-        Place::Top | Place::SharedDrives => Err(VfsError::AccessDenied),
+        Place::Top | Place::SharedDrives | Place::SharedWithMe => Err(VfsError::AccessDenied),
         Place::Link { .. } => Err(VfsError::NotAFolder),
         Place::File { drive, file } => Ok((drive, file)),
     }
 }
 
-/// The Drive file of an item a caller removes or renames, and the id a link file opens. `/`, Shared drives, My Drive, and a shared drive's top folder are not Drive files that can be removed or renamed.
+/// The drive and the Drive folder of a folder an item is taken out of, by a remove or a move. The folders the mount makes up take no change to what they hold. A link file holds nothing, so no item is in it.
+fn holder(id: &ItemId) -> Result<(Option<&str>, &str), VfsError> {
+    match place(id) {
+        Place::Top | Place::SharedDrives | Place::SharedWithMe => Err(VfsError::AccessDenied),
+        Place::Link { .. } => Err(VfsError::NotFound),
+        Place::File { drive, file } => Ok((drive, file)),
+    }
+}
+
+/// The Drive file of an item a caller removes or renames, and the id a link file opens. `/`, Shared drives, Shared with me, My Drive, and a shared drive's top folder are not Drive files that can be removed or renamed.
 fn changeable(id: &ItemId) -> Result<(&str, Option<&str>), VfsError> {
     match place(id) {
-        Place::Top | Place::SharedDrives => Err(VfsError::AccessDenied),
+        Place::Top | Place::SharedDrives | Place::SharedWithMe => Err(VfsError::AccessDenied),
         Place::File {
             drive: None,
             file: MY_DRIVE,
@@ -304,10 +319,10 @@ fn changeable(id: &ItemId) -> Result<(&str, Option<&str>), VfsError> {
     }
 }
 
-/// The query for the children of a folder that are not trashed. `children` is the `q` that names the folder. Google lists a shared drive's folder in full only when the request names that drive.
-fn children_query<'a>(drive: Option<&'a str>, children: &'a str) -> Vec<(&'a str, &'a str)> {
+/// The query for a `files.list` of the items that `q` names: a folder's children, or the items shared with the account. Google lists a shared drive's folder in full only when the request names that drive.
+fn list_query<'a>(drive: Option<&'a str>, q: &'a str) -> Vec<(&'a str, &'a str)> {
     let mut query = vec![
-        ("q", children),
+        ("q", q),
         ("supportsAllDrives", "true"),
         ("includeItemsFromAllDrives", "true"),
     ];
@@ -327,16 +342,15 @@ fn modified(time: Option<&str>) -> SystemTime {
 impl DriveProvider {
     /// The Drive file the core holds as `id` in `folder`, as Google has it now.
     ///
-    /// `NotFound` when Google has trashed it, moved it out of `folder`, or given it a drive or a type that would build a different id. My Drive's top is `root` in an id, while `parents` holds My Drive's real id, so that id is read at the same time and nothing is kept.
+    /// `NotFound` when Google has trashed it, moved it out of `folder`, or given it a drive or a type that would build a different id. `AccessDenied` when `folder` is one the mount makes up: see `holder`. My Drive's top is `root` in an id, while `parents` holds My Drive's real id, so that id is read at the same time and nothing is kept.
     async fn held(&self, id: &ItemId, folder: &ItemId) -> Result<DriveFile, VfsError> {
         let drive = match place(id) {
             Place::File { drive, .. } | Place::Link { drive, .. } => drive,
-            Place::Top | Place::SharedDrives => return Err(VfsError::NotFound),
+            Place::Top | Place::SharedDrives | Place::SharedWithMe => {
+                return Err(VfsError::NotFound)
+            }
         };
-        let folder_file = match place(folder) {
-            Place::File { file, .. } => file,
-            _ => return Err(VfsError::NotFound),
-        };
+        let (_, folder_file) = holder(folder)?;
         let fields = format!("{ITEM_FIELDS},parents");
         let asked = self.file_of(id, &fields);
         let (found, parent_id) = if folder_file == MY_DRIVE {
@@ -365,7 +379,7 @@ impl DriveProvider {
         // Google can send an empty page that still has a next page, so an empty first page is not an empty folder.
         loop {
             // `held` checked that this is the drive in `id`.
-            let mut query = children_query(found.drive_id.as_deref(), &children);
+            let mut query = list_query(found.drive_id.as_deref(), &children);
             query.push(("fields", "nextPageToken,files(id)"));
             query.push(("pageSize", "1"));
             if let Some(token) = &page_token {
@@ -414,7 +428,9 @@ impl DriveProvider {
     async fn file_of(&self, id: &ItemId, fields: &str) -> Result<DriveFile, VfsError> {
         let (drive, file) = match place(id) {
             Place::File { drive, file } | Place::Link { drive, file, .. } => (drive, file),
-            Place::Top | Place::SharedDrives => return Err(VfsError::NotFound),
+            Place::Top | Place::SharedDrives | Place::SharedWithMe => {
+                return Err(VfsError::NotFound)
+            }
         };
         let query = [("fields", fields), ("supportsAllDrives", "true")];
         let response = self
@@ -447,6 +463,35 @@ impl DriveProvider {
             Some(_) => Err(VfsError::Conflict),
         }
     }
+
+    /// Every file Google lists for the query `q`, page by page, each with the fields `fields`. `drive` is the shared drive the request names, as in `list_query`.
+    async fn listed(
+        &self,
+        drive: Option<&str>,
+        q: &str,
+        fields: &str,
+    ) -> Result<Vec<DriveFile>, VfsError> {
+        let fields = format!("nextPageToken,files({fields})");
+        let mut files = Vec::new();
+        let mut page_token: Option<String> = None;
+        loop {
+            let mut query = list_query(drive, q);
+            query.push(("fields", &fields));
+            query.push(("pageSize", "1000"));
+            if let Some(token) = &page_token {
+                query.push(("pageToken", token.as_str()));
+            }
+            let response = self
+                .request(Method::GET, "/files", &query, None, None)
+                .await?;
+            let page: FilePage = api::json(response).await?;
+            files.extend(page.files);
+            let Some(next) = page.next_page_token else {
+                return Ok(files);
+            };
+            page_token = Some(next);
+        }
+    }
 }
 
 #[async_trait::async_trait]
@@ -459,6 +504,7 @@ impl Provider for DriveProvider {
         let (drive, file) = match place(id) {
             Place::Top => return Ok(made_up_folder(id, "")),
             Place::SharedDrives => return Ok(made_up_folder(id, "Shared drives")),
+            Place::SharedWithMe => return Ok(made_up_folder(id, "Shared with me")),
             // The top folder of a shared drive. `files.get` gives that folder another name than the drive's, so the answer comes from the drive itself, as it does in the listing of shared drives.
             Place::File {
                 drive: Some(drive),
@@ -473,7 +519,7 @@ impl Provider for DriveProvider {
             Place::File { drive, file } | Place::Link { drive, file, .. } => (drive, file),
         };
         let mut found = self.file_of(id, ITEM_FIELDS).await?;
-        // The two folders at the top of a mount have the same names for every account, whatever Google calls My Drive.
+        // The folders at the top of a mount have the same names for every account, whatever Google calls My Drive.
         if file == MY_DRIVE {
             found.name = "My Drive".to_string();
         }
@@ -486,6 +532,7 @@ impl Provider for DriveProvider {
             Place::Top => Ok(vec![
                 self.item(&ItemId(MY_DRIVE.to_string())).await?,
                 self.item(&ItemId(SHARED_DRIVES.to_string())).await?,
+                self.item(&ItemId(SHARED_WITH_ME.to_string())).await?,
             ]),
             Place::SharedDrives => {
                 let mut items = Vec::new();
@@ -508,42 +555,37 @@ impl Provider for DriveProvider {
                 }
             }
             Place::Link { .. } => Err(VfsError::NotAFolder),
+            // Google lists every item shared with the account, wherever it is. One with a parent the account can see is shown through that parent, so it is left out, and no folder has two places (decision 0013). The item keeps the drive Google gives it, so a shared folder in a shared drive is listed by naming that drive, as any folder of a shared drive is.
+            Place::SharedWithMe => {
+                let files = self
+                    .listed(
+                        None,
+                        "sharedWithMe = true and trashed = false",
+                        &format!("{ITEM_FIELDS},parents"),
+                    )
+                    .await?;
+                Ok(files
+                    .into_iter()
+                    .filter(|file| file.parents.is_empty())
+                    .map(|file| item_from(file.drive_id.clone().as_deref(), file.id.clone(), file))
+                    .collect())
+            }
             Place::File {
                 drive,
                 file: parent,
             } => {
                 let children = format!("'{parent}' in parents and trashed = false");
-                let mut items = Vec::new();
-                let mut google_listed_any = false;
-                let mut page_token: Option<String> = None;
-                loop {
-                    let mut query = children_query(drive, &children);
-                    // The fields `item` asks for, so a listed item and an asked one are built from the same facts.
-                    let fields = format!("nextPageToken,files({ITEM_FIELDS})");
-                    query.push(("fields", &fields));
-                    query.push(("pageSize", "1000"));
-                    if let Some(token) = &page_token {
-                        query.push(("pageToken", token.as_str()));
-                    }
-                    let response = self
-                        .request(Method::GET, "/files", &query, None, None)
-                        .await?;
-                    let page: FilePage = api::json(response).await?;
-                    google_listed_any |= !page.files.is_empty();
-                    for file in page.files {
-                        // A folder's children are in the folder's own drive.
-                        items.push(item_from(drive, file.id.clone(), file));
-                    }
-                    let Some(next) = page.next_page_token else {
-                        break;
-                    };
-                    page_token = Some(next);
-                }
+                // The fields `item` asks for, so a listed item and an asked one are built from the same facts.
+                let files = self.listed(drive, &children, ITEM_FIELDS).await?;
                 // Google answers a listing of a file, and of a folder that is gone, with an empty list and no error.
-                if !google_listed_any && self.item(folder).await?.attributes.kind != Kind::Folder {
+                if files.is_empty() && self.item(folder).await?.attributes.kind != Kind::Folder {
                     return Err(VfsError::NotAFolder);
                 }
-                Ok(items)
+                // A folder's children are in the folder's own drive.
+                Ok(files
+                    .into_iter()
+                    .map(|file| item_from(drive, file.id.clone(), file))
+                    .collect())
             }
         }
     }
@@ -558,7 +600,9 @@ impl Provider for DriveProvider {
                 let end = start.saturating_add(length as usize).min(page.len());
                 return Ok(page.as_bytes()[start..end].to_vec());
             }
-            Place::Top | Place::SharedDrives => return Err(VfsError::IsAFolder),
+            Place::Top | Place::SharedDrives | Place::SharedWithMe => {
+                return Err(VfsError::IsAFolder)
+            }
         };
         if length == 0 {
             return Ok(Vec::new());
@@ -644,26 +688,17 @@ impl Provider for DriveProvider {
             return Ok(None);
         }
         let drive = found.drive_id.as_deref();
-        // The walk up ends at the top folder of the item's shared drive, or at the top of My Drive. Only the second needs `root`'s answer.
+        // The top folder of the item's drive: its shared drive, or My Drive. Only My Drive needs `root`'s answer.
         let top = match drive {
             Some(drive) => drive.to_string(),
             None => api::json::<FileParents>(root?).await?.id,
         };
-        let id_of = |file: &str| match drive {
-            None if file == top => ItemId(MY_DRIVE.to_string()),
-            drive => Place::File { drive, file }.id(),
-        };
-        let mut chain = vec![if found.id == top {
-            id_of(&found.id)
-        } else {
-            shown(drive, &found.id, &found).0.id()
-        }];
-        let mut file = found.id.clone();
+        // The Drive files from the item up. The walk ends at `top`, or at an item with no parent the account can see.
+        let mut files = vec![found.id.clone()];
         let mut parents = found.parents.clone();
-        while file != top {
-            // An item outside My Drive and the account's shared drives, such as a file shared with the account, has no parent the account can see.
+        while files.last() != Some(&top) {
             let Some(parent) = parents.first().cloned() else {
-                return Ok(None);
+                break;
             };
             if parent != top {
                 let query = [("fields", "id,parents"), ("supportsAllDrives", "true")];
@@ -676,10 +711,23 @@ impl Provider for DriveProvider {
                     Err(error) => return Err(error),
                 }
             }
-            chain.push(id_of(&parent));
-            file = parent;
+            files.push(parent);
         }
-        if drive.is_some() {
+        let id_of = |file: &str| match drive {
+            None if file == top => ItemId(MY_DRIVE.to_string()),
+            drive => Place::File { drive, file }.id(),
+        };
+        let mut chain = vec![if found.id == top {
+            id_of(&found.id)
+        } else {
+            shown(drive, &found.id, &found).0.id()
+        }];
+        chain.extend(files[1..].iter().map(|file| id_of(file)));
+        let reached_top = files.last() == Some(&top);
+        // An item whose walk ends below the top, such as a file shared with the account, is under Shared with me, with the last item reached at its top. The core finds that top item in its own listing of Shared with me, or answers no place.
+        if !reached_top {
+            chain.push(ItemId(SHARED_WITH_ME.to_string()));
+        } else if drive.is_some() {
             chain.push(ItemId(SHARED_DRIVES.to_string()));
         }
         chain.reverse();
@@ -688,9 +736,10 @@ impl Provider for DriveProvider {
 
     fn reference(&self, id: &ItemId) -> Option<String> {
         match place(id) {
-            // The top and the two folders under it are the mount's own: Google gives My Drive's top another real ID, and decision 0009 stores these by name.
+            // The top and the three folders under it are the mount's own: Google gives My Drive's top another real ID, and decision 0009 stores these by name.
             Place::Top
             | Place::SharedDrives
+            | Place::SharedWithMe
             | Place::File {
                 drive: None,
                 file: MY_DRIVE,
@@ -701,7 +750,7 @@ impl Provider for DriveProvider {
     }
 
     async fn thumbnail(&self, id: &ItemId, size: u32) -> Result<Option<Thumbnail>, VfsError> {
-        // A link file's bytes are its small web page, so Drive's picture of the item it opens is not a picture of the file's bytes. The top and Shared drives are not Drive files.
+        // A link file's bytes are its small web page, so Drive's picture of the item it opens is not a picture of the file's bytes. The top and the folders the mount makes up are not Drive files.
         let Place::File { .. } = place(id) else {
             return Ok(None);
         };
@@ -752,7 +801,9 @@ impl Provider for DriveProvider {
         let (to_drive, to_file) = destination(to)?;
         // Asking `canCopy` first would cost one more request per file. Google's 403 `cannotCopyFile` is the same refusal, and it makes nothing.
         let (file, drive_name, premade) = match place(id) {
-            Place::Top | Place::SharedDrives => return Err(VfsError::IsAFolder),
+            Place::Top | Place::SharedDrives | Place::SharedWithMe => {
+                return Err(VfsError::IsAFolder)
+            }
             Place::File { file, .. } => (file, name, Some("files")),
             Place::Link { file, .. } => {
                 let found = self.file_of(id, ITEM_FIELDS).await?;
@@ -835,13 +886,7 @@ impl Provider for DriveProvider {
     ) -> Result<Item, VfsError> {
         let (file, opens) = changeable(id)?;
         let (to_drive, to_file) = destination(to)?;
-        let Place::File {
-            drive: from_drive,
-            file: from_file,
-        } = place(from)
-        else {
-            return Err(VfsError::NotFound);
-        };
+        let (from_drive, from_file) = holder(from)?;
         let found = self.held(id, from).await?;
         let drive_name = match link_ending(&found.mime_type) {
             // Drive stores a link file's name without the ending the mount adds. A name without that ending would not show back as the name asked for, and a duplicate's `Notes.document (2).html` is such a name.
@@ -957,7 +1002,9 @@ impl Provider for DriveProvider {
         let (drive, file) = match place(id) {
             // A link file has no bytes on Drive to replace.
             Place::Link { .. } => return Err(VfsError::NotSupported),
-            Place::Top | Place::SharedDrives => return Err(VfsError::IsAFolder),
+            Place::Top | Place::SharedDrives | Place::SharedWithMe => {
+                return Err(VfsError::IsAFolder)
+            }
             Place::File { drive, file } => (drive, file),
         };
         // A file that already changed costs no upload.

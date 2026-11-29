@@ -13,7 +13,7 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use marlin_gdrive::{Config, DriveProvider, OAuthClient, SavedSignIn};
-use marlin_vfs::{ItemId, Kind, Provider};
+use marlin_vfs::{ItemId, Kind, Options, Provider, Vfs, POSIX};
 
 fn provider() -> DriveProvider {
     let email = std::env::var("MARLIN_GDRIVE_LIVE_ACCOUNT")
@@ -33,7 +33,7 @@ async fn a_real_account_lists_and_reads() {
 
     let top = provider.list(&provider.root()).await.unwrap();
     let names: Vec<_> = top.iter().map(|item| item.name.as_str()).collect();
-    assert_eq!(names, ["My Drive", "Shared drives"]);
+    assert_eq!(names, ["My Drive", "Shared drives", "Shared with me"]);
 
     let space = provider.space().await.unwrap();
     assert!(space.total >= space.free);
@@ -238,4 +238,113 @@ async fn a_real_account_locates_items_where_the_listing_shows_them() {
             started.elapsed().as_millis()
         );
     }
+}
+
+/// `Shared with me` lists what the account was shared, and `locate` puts a top item there and an item inside a shared folder under that folder.
+#[tokio::test]
+#[ignore = "reads a real Google account and the real keychain: see the header"]
+async fn a_real_account_shows_shared_with_me_and_locates_items_there() {
+    let drive = provider();
+    let top = drive.list(&drive.root()).await.unwrap();
+    let shared = top
+        .iter()
+        .find(|item| item.name == "Shared with me")
+        .unwrap();
+    let started = Instant::now();
+    let items = drive.list(&shared.id).await.unwrap();
+    println!(
+        "Shared with me: {} items in {} ms",
+        items.len(),
+        started.elapsed().as_millis()
+    );
+    println!(
+        "folders {}, link files {}, items in a shared drive {}",
+        items
+            .iter()
+            .filter(|item| item.attributes.kind == Kind::Folder)
+            .count(),
+        items.iter().filter(|item| item.id.0.contains('#')).count(),
+        items.iter().filter(|item| item.id.0.contains('/')).count()
+    );
+
+    let mut slowest = 0u128;
+    let located = items.len().min(5);
+    for item in items.iter().take(5) {
+        let reference = drive.reference(&item.id).unwrap();
+        let started = Instant::now();
+        let found = drive.locate(&reference).await.unwrap();
+        slowest = slowest.max(started.elapsed().as_millis());
+        assert!(
+            found.as_ref() == Some(&vec![shared.id.clone(), item.id.clone()]),
+            "locate of a top item gave another place"
+        );
+    }
+    println!("located {located} top items, slowest {slowest} ms");
+
+    let mut nested = None;
+    for (tried, folder) in items
+        .iter()
+        .filter(|item| item.attributes.kind == Kind::Folder)
+        .enumerate()
+    {
+        if tried == 10 {
+            break;
+        }
+        let started = Instant::now();
+        let children = drive.list(&folder.id).await.unwrap();
+        let Some(child) = children.first() else {
+            continue;
+        };
+        println!(
+            "a shared folder: {} items in {} ms",
+            children.len(),
+            started.elapsed().as_millis()
+        );
+        let reference = drive.reference(&child.id).unwrap();
+        let found = drive.locate(&reference).await.unwrap();
+        assert!(
+            found.as_ref()
+                == Some(&vec![
+                    shared.id.clone(),
+                    folder.id.clone(),
+                    child.id.clone()
+                ]),
+            "locate of an item inside a shared folder gave another place"
+        );
+        nested = Some(reference);
+        break;
+    }
+
+    if let Some(folder) = items
+        .iter()
+        .find(|item| item.attributes.kind == Kind::Folder && item.id.0.contains('/'))
+    {
+        let started = Instant::now();
+        let children = drive.list(&folder.id).await.unwrap();
+        println!(
+            "a folder from a shared drive the account is not a member of: {} items in {} ms",
+            children.len(),
+            started.elapsed().as_millis()
+        );
+        if let Some(child) = children.first() {
+            let reference = drive.reference(&child.id).unwrap();
+            let found = drive.locate(&reference).await.unwrap();
+            assert!(
+                found.as_ref()
+                    == Some(&vec![shared.id.clone(), folder.id.clone(), child.id.clone()]),
+                "locate of an item in a shared drive the account is not a member of gave another place"
+            );
+        }
+    }
+
+    let Some(reference) = nested else {
+        println!("no shared folder with an item: nested locate not checked");
+        return;
+    };
+    let vfs = Vfs::new(Arc::new(provider()), POSIX, Options::default());
+    let path = vfs.locate(&reference).await.unwrap();
+    assert!(
+        path.is_some_and(|path| path.starts_with("Shared with me/")),
+        "a shared item is not under Shared with me"
+    );
 }

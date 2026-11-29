@@ -43,6 +43,7 @@ Start here. Each line says what a page answers. The rules for keeping these page
 | [0010: SMB uploads run on their own processes](decisions/0010-smb-uploads-run-on-their-own-processes.md)            | Why an SMB mount runs byte calls on processes of their own, up to four, on top of the four call processes from 0006.                                                                                                       |
 | [0011: Read-only folders](decisions/0011-read-only-folders.md)                                                      | How a mount shows a folder the account may not add to, what the core refuses there, and why Finder's own files are still taken.                                                                                            |
 | [0012: Empty new files wait for the mount's writers](decisions/0012-empty-new-files-wait-for-the-mounts-writers.md) | When a new file that holds no bytes uploads, and why the placeholder files Finder removes during a copy stay on this computer.                                                                                             |
+| [0013: Google Drive Shared with me](decisions/0013-gdrive-shared-with-me.md)                                        | Which shared items a Google Drive mount lists in `Shared with me`, and how it keeps each one in one place.                                                                                                                 |
 
 ## Frozen history
 

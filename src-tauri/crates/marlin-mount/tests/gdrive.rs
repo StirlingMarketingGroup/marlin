@@ -310,7 +310,11 @@ async fn a_google_account_mounts_and_reads_through_fuse() {
     let point = PathBuf::from(&status.mount_point);
     assert_eq!(
         names(&point).await,
-        ["My Drive".to_string(), "Shared drives".to_string()]
+        [
+            "My Drive".to_string(),
+            "Shared drives".to_string(),
+            "Shared with me".to_string(),
+        ]
     );
     let my_drive = point.join("My Drive");
     assert_eq!(
@@ -379,6 +383,13 @@ async fn a_google_account_mounts_and_reads_through_fuse() {
     .unwrap()
     .unwrap_err();
     assert_eq!(renamed.raw_os_error(), Some(libc::EROFS));
+
+    let shared_with_me = point.join("Shared with me");
+    assert_eq!(names(&shared_with_me).await, ["Plans".to_string()]);
+    assert_eq!(
+        read_file(&shared_with_me.join("Plans").join("nested.txt")).await,
+        b"shared bytes".to_vec()
+    );
 
     running
         .client
