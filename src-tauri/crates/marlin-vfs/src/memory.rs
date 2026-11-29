@@ -29,6 +29,11 @@ struct Inner {
     uploads: usize,
     rename_changes_ids: bool,
     hide_revisions: bool,
+    /// `asks_may_add` is true, and `ask_may_add` answers from the folder's read-only mark.
+    answer_may_add: bool,
+    /// Folders show no read-only mark in `item` and `list`: a remote whose listings say nothing about adding, as SFTP's say nothing.
+    hide_folder_marks: bool,
+    may_add_asks: usize,
     /// A byte call changes the tree, then never answers.
     lose_answers: bool,
     largest_read: u32,
@@ -99,6 +104,9 @@ impl MemoryProvider {
                 uploads: 0,
                 rename_changes_ids: false,
                 hide_revisions: false,
+                answer_may_add: false,
+                hide_folder_marks: false,
+                may_add_asks: 0,
                 lose_answers: false,
                 largest_read: 0,
             }),
@@ -209,6 +217,21 @@ impl MemoryProvider {
     /// While on, `item` and `list` give no revision, as a provider without revisions would. Off by default.
     pub fn hide_revisions(&self, on: bool) {
         self.inner.lock().unwrap().hide_revisions = on;
+    }
+
+    /// While on, the core asks `ask_may_add` before the first new file in a folder, and it answers [`VfsError::AccessDenied`] for a folder marked read-only ([`Self::set_read_only`]). While off, as for Google Drive, the core never asks.
+    pub fn answer_may_add(&self, on: bool) {
+        self.inner.lock().unwrap().answer_may_add = on;
+    }
+
+    /// While on, a folder's read-only mark shows in neither `item` nor `list`, so only `ask_may_add` can tell the core.
+    pub fn hide_folder_marks(&self, on: bool) {
+        self.inner.lock().unwrap().hide_folder_marks = on;
+    }
+
+    /// How many times the core asked `ask_may_add`.
+    pub fn may_add_asks(&self) -> usize {
+        self.inner.lock().unwrap().may_add_asks
     }
 
     /// While on, a byte call changes the tree as usual and then never answers, as an upload whose answer a crash lost.
@@ -430,6 +453,23 @@ impl Provider for MemoryProvider {
 
     fn check_new_item(&self, folder: &ItemId, name: &str) -> Result<(), VfsError> {
         self.check_new(&self.inner.lock().unwrap(), folder, name)
+    }
+
+    fn asks_may_add(&self) -> bool {
+        self.inner.lock().unwrap().answer_may_add
+    }
+
+    async fn ask_may_add(&self, folder: &ItemId) -> Result<(), VfsError> {
+        self.inner.lock().unwrap().may_add_asks += 1;
+        self.answer(|inner| {
+            let stored = find(&inner.stored, folder)?;
+            if stored.item.attributes.read_only {
+                Err(VfsError::AccessDenied)
+            } else {
+                Ok(())
+            }
+        })
+        .await
     }
 
     async fn item(&self, id: &ItemId) -> Result<Item, VfsError> {
@@ -692,6 +732,9 @@ fn shown(inner: &Inner, item: &Item) -> Item {
     let mut item = item.clone();
     if inner.hide_revisions {
         item.attributes.revision = None;
+    }
+    if inner.hide_folder_marks && item.attributes.kind == Kind::Folder {
+        item.attributes.read_only = false;
     }
     item
 }

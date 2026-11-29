@@ -5,7 +5,7 @@
 This is not the code behind `smb://` paths. The app handles those through its own location provider and its own `marlin-smb` process: see [Location providers](location-providers.md).
 
 **Covers:** `src-tauri/crates/marlin-smb-client/src/provider.rs`, `src-tauri/crates/marlin-smb-client/tests/provider.rs`, `src-tauri/crates/marlin-smb/tests/provider.rs`
-**Checked against the code:** 2026-11-26
+**Checked against the code:** 2026-11-29
 
 ## The parts
 
@@ -142,7 +142,7 @@ The provider goes by the error code `marlin-smb` answers, never by the text: `ma
 - **One free space for all shares.** A mount reports one size, the first share's. A copy into another share can still run out of room.
 - **Free space asks each share in turn until one answers.** A server that lists many shares the user cannot open before one it can makes `space`, the mount's first call, slow: each refused share is a connection and an `smbclient -L` run. Nobody has measured it (#543).
 - IPv6 servers do not work yet (#642).
-- **A file made in a folder the account may not write in is refused only at upload** (#784). The mount shows it, and it stays on this computer as a refused unsent file.
+- **A file made in a folder the account may not write in is refused only at upload** (#790). The provider does not answer the core's `ask_may_add` yet ([decision 0014](decisions/0014-the-core-asks-once-whether-a-folder-takes-new-files.md)). The mount shows the file, and it stays on this computer as a refused unsent file.
 
 ## Testing
 

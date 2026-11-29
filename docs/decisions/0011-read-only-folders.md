@@ -1,6 +1,6 @@
 # 0011: A mount shows a folder it cannot add to as read-only
 
-**Status:** accepted
+**Status:** accepted; extended by [0014](0014-the-core-asks-once-whether-a-folder-takes-new-files.md): after the mark, the core asks the remote once per folder, which reverses the rejected "a provider call at each new file" for a question per folder
 **Date:** 2026-11-26
 **Issue:** #639 (epic #368)
 

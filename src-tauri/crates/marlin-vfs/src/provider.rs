@@ -121,9 +121,20 @@ pub trait Provider: Send + Sync + 'static {
         false
     }
 
-    /// Whether the remote can hold a new item named `name` in the folder `folder`, by rules the provider knows without asking the remote: names the remote cannot hold, and folders where nothing new can go, such as an SMB server's list of shares. `name` is a remote name. The answer is the error [`Self::create_folder`], [`Self::create_file`], and [`Self::rename`] give for that folder and name, and the call makes no remote request. The core asks before it makes a new file in the spool or gives one a new name, so the file fails at once instead of at its upload. A folder the account may not add to is not this call's question: the provider marks that folder read-only ([`Attributes::read_only`]), and the core refuses from the mark. A provider whose remote takes any name in any folder leaves this out, and it answers `Ok`.
+    /// Whether the remote can hold a new item named `name` in the folder `folder`, by rules the provider knows without asking the remote: names the remote cannot hold, and folders where nothing new can go, such as an SMB server's list of shares. `name` is a remote name. The answer is the error [`Self::create_folder`], [`Self::create_file`], and [`Self::rename`] give for that folder and name, and the call makes no remote request. The core asks before it makes a new file in the spool or gives one a new name, so the file fails at once instead of at its upload. A folder the account may not add to is not this call's question: the provider marks that folder read-only ([`Attributes::read_only`]), or answers [`Self::ask_may_add`], and the core refuses from that. A provider whose remote takes any name in any folder leaves this out, and it answers `Ok`.
     fn check_new_item(&self, folder: &ItemId, name: &str) -> Result<(), VfsError> {
         let _ = (folder, name);
+        Ok(())
+    }
+
+    /// Whether the core should ask [`Self::ask_may_add`] before the first new file in a folder. A provider whose listings already mark every folder the account may not add to ([`Attributes::read_only`]), as Google Drive's do, leaves this at `false`, and the core never asks.
+    fn asks_may_add(&self) -> bool {
+        false
+    }
+
+    /// Asks the remote whether the account may add an item to the folder `folder`. `Ok` is yes. An error that [`VfsError::refuses_for_good`], access denied or not supported, is no: the same answers stop an upload for good (decision 0008). Any other error means the provider could not tell, as when the remote is out of reach. The core asks only when [`Self::asks_may_add`] is true, at the first new file in a folder, and keeps a yes or a no for [`crate::Options::may_add_ttl`] (decision 0014).
+    async fn ask_may_add(&self, folder: &ItemId) -> Result<(), VfsError> {
+        let _ = folder;
         Ok(())
     }
 

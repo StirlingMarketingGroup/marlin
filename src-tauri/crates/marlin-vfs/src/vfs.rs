@@ -110,6 +110,9 @@ pub struct Options {
     /// How long an answer about one item's attributes may be reused. Zero turns it off.
     pub attributes_ttl: Duration,
 
+    /// How long the provider's answer to [`Provider::ask_may_add`] for a folder may be reused. Zero asks at every new file.
+    pub may_add_ttl: Duration,
+
     /// How long the account's total and free space may be reused. Zero turns it off.
     pub space_ttl: Duration,
 
@@ -131,6 +134,7 @@ impl Default for Options {
             listing_ttl: Duration::from_secs(5),
             max_listings: 64,
             attributes_ttl: Duration::from_secs(5),
+            may_add_ttl: Duration::from_secs(60),
             space_ttl: Duration::from_secs(30),
             settle: Duration::from_secs(2),
             max_uploads: 4,
@@ -275,6 +279,9 @@ struct Node {
 
     /// What the provider last said about the item.
     attributes: Option<(Asked, Attributes)>,
+
+    /// The provider's last yes (`true`) or no (`false`) to [`Provider::ask_may_add`] for this folder.
+    may_add: Option<(Asked, bool)>,
 
     bytes: Bytes,
 }
@@ -442,6 +449,7 @@ impl Vfs {
                 handles: 0,
                 writers: 0,
                 attributes: None,
+                may_add: None,
                 bytes: Bytes::Clean,
             },
         );
@@ -849,7 +857,7 @@ impl Vfs {
             .map_err(spool::map_io)
     }
 
-    /// Makes a new empty file named `name` in `parent`, opens it, and counts one lookup and one handle. `name` is the name the OS sent. A mount with no spool answers [`VfsError::ReadOnly`], and a name that is taken is [`VfsError::Conflict`]. A name the remote cannot hold in `parent` is the error [`Provider::check_new_item`] gives, and a `parent` the provider marks read-only is [`VfsError::AccessDenied`]. Nothing is made in either case, unless the name stays on this computer.
+    /// Makes a new empty file named `name` in `parent`, opens it, and counts one lookup and one handle. `name` is the name the OS sent. A mount with no spool answers [`VfsError::ReadOnly`], and a name that is taken is [`VfsError::Conflict`]. A name the remote cannot hold in `parent` is the error [`Provider::check_new_item`] gives, and a `parent` the provider marks read-only, or the provider's answer to [`Provider::ask_may_add`] is no, is [`VfsError::AccessDenied`]. Nothing is made in either case, unless the name stays on this computer.
     pub async fn create(
         &self,
         parent: NodeId,
@@ -881,6 +889,7 @@ impl Vfs {
                 handles: 1,
                 writers: u64::from(access == Access::Write),
                 attributes: None,
+                may_add: None,
                 bytes: Bytes::Spooled(spool_id),
             },
         );
@@ -910,7 +919,7 @@ impl Vfs {
         ))
     }
 
-    /// Whether a new file named `name`, a name the OS sent, may go in `folder`, the item of the node `folder_node`. [`Provider::check_new_item`] answers for its remote name. A folder the provider marks read-only is [`VfsError::AccessDenied`], from the answer the folder holds, however old. A folder holding no answer (only the root) is asked once. A name that stays on this computer never reaches the remote, so the remote's rules do not apply to it (decision 0005, choice 14).
+    /// Whether a new file named `name`, a name the OS sent, may go in `folder`, the item of the node `folder_node`. [`Provider::check_new_item`] answers for its remote name. A folder the provider marks read-only is [`VfsError::AccessDenied`], from the answer the folder holds, however old. A folder holding no answer (only the root) is asked once. When [`Provider::asks_may_add`] is true, the core then asks [`Provider::ask_may_add`] once and keeps a yes or a no for [`Options::may_add_ttl`]: a no, which the provider gives as access denied or not supported, is [`VfsError::AccessDenied`], and any other error lets the file be made. A name that stays on this computer never reaches the remote, so the remote's rules do not apply to it (decision 0005, choice 14).
     async fn check_new_file(
         &self,
         folder_node: NodeId,
@@ -940,7 +949,45 @@ impl Vfs {
         if read_only {
             return Err(VfsError::AccessDenied);
         }
-        Ok(())
+        // The mark comes from listings. A provider whose listings cannot say this answers the question instead (decision 0014).
+        if !self.provider.asks_may_add() || self.may_add(folder_node, folder).await? {
+            return Ok(());
+        }
+        Err(VfsError::AccessDenied)
+    }
+
+    /// Whether the account may add an item to `folder`, the item of the node `folder_node`: the provider's answer to [`Provider::ask_may_add`] while it is fresh ([`Options::may_add_ttl`]), or a new one. When the provider could not tell, the answer is yes and nothing is kept: the file is made, its upload gets the remote's answer, and the next new file asks again.
+    async fn may_add(&self, folder_node: NodeId, folder: &ItemId) -> Result<bool, VfsError> {
+        let (at, generation) = {
+            let state = self.state.lock().unwrap();
+            let Some(found) = state.nodes.get(&folder_node) else {
+                return Err(VfsError::StaleHandle);
+            };
+            if let Some((held, may_add)) = found.may_add {
+                if held.is_fresh(state.generation, self.options.may_add_ttl) {
+                    return Ok(may_add);
+                }
+            }
+            (Instant::now(), state.generation)
+        };
+        let may_add = match self.call(self.provider.ask_may_add(folder)).await {
+            Ok(()) => true,
+            // A read-only disk often answers not supported.
+            Err(error) if error.refuses_for_good() => false,
+            Err(_) => return Ok(true),
+        };
+        let asked = Asked {
+            at,
+            generation,
+            answered: Instant::now(),
+        };
+        let mut state = self.state.lock().unwrap();
+        // On a provider whose ids are paths, a rename during the call means the answer was about the old path.
+        if !holds_id(&state, folder_node, folder) {
+            return Ok(may_add);
+        }
+        let found = state.nodes.get_mut(&folder_node).unwrap();
+        Ok(remember(&mut found.may_add, asked, may_add))
     }
 
     /// Closes a handle and drops the handle references it held. An unknown handle does nothing.
@@ -1007,7 +1054,7 @@ impl Vfs {
         Ok(remember(&mut state.space, asked, space))
     }
 
-    /// Drops cached listings and makes every stored attributes and space answer stale. A call already in flight cannot put a fresh result back, and a listing in flight is not kept.
+    /// Drops cached listings and makes every stored answer stale: attributes, space, and whether a folder takes new files. A call already in flight cannot put a fresh result back, and a listing in flight is not kept.
     pub fn refresh(&self) {
         let mut state = self.state.lock().unwrap();
         state.listings.clear();
@@ -1231,6 +1278,8 @@ impl Vfs {
         let found_node = state.nodes.get_mut(&node).unwrap();
         found_node.lookups += 1;
         let attributes = remember(&mut found_node.attributes, asked, created.attributes);
+        // The account just made this folder, so it may add to it. Without this, a copy of a tree would ask about every folder it makes (decision 0014).
+        remember(&mut found_node.may_add, asked, true);
         Ok(Entry {
             node,
             name: name.to_string(),
@@ -1304,7 +1353,7 @@ impl Vfs {
         Ok(())
     }
 
-    /// Renames `name` in `parent` to `new_name` in `new_parent`. The names are the names the OS sent, and the provider gets `new_name` unescaped: moving a duplicate shown as `a (2).txt` names the remote item `a (2).txt`. `if_exists` says what to do when `new_name` is taken. A rename of an item onto a name that another item in the destination also holds on the remote is [`VfsError::Conflict`]. A new file renamed over an item keeps its own node and bytes and takes that item's id. A new file renamed over an item the provider marks read-only is [`VfsError::AccessDenied`], and nothing is spooled for that item. Replacing a folder that holds a new file is [`VfsError::NotEmpty`]. On a provider whose ids are paths, a rename moves every node, new file, and place at or under the old path to the new one. A new file renamed or moved to a name the remote cannot hold there is the error [`Provider::check_new_item`] gives, and one moved into a folder the provider marks read-only is [`VfsError::AccessDenied`]. Nothing changes in either case, unless the new file takes an item's place or its new name stays on this computer.
+    /// Renames `name` in `parent` to `new_name` in `new_parent`. The names are the names the OS sent, and the provider gets `new_name` unescaped: moving a duplicate shown as `a (2).txt` names the remote item `a (2).txt`. `if_exists` says what to do when `new_name` is taken. A rename of an item onto a name that another item in the destination also holds on the remote is [`VfsError::Conflict`]. A new file renamed over an item keeps its own node and bytes and takes that item's id. A new file renamed over an item the provider marks read-only is [`VfsError::AccessDenied`], and nothing is spooled for that item. Replacing a folder that holds a new file is [`VfsError::NotEmpty`]. On a provider whose ids are paths, a rename moves every node, new file, and place at or under the old path to the new one. A new file renamed or moved to a name the remote cannot hold there is the error [`Provider::check_new_item`] gives, and one moved into a folder the provider marks read-only, or the provider's answer to [`Provider::ask_may_add`] is no, is [`VfsError::AccessDenied`]. Nothing changes in either case, unless the new file takes an item's place or its new name stays on this computer.
     pub async fn rename(
         &self,
         parent: NodeId,
@@ -1884,7 +1933,7 @@ impl Vfs {
         }
     }
 
-    /// Renames a new file. Nothing reaches the remote. A new file renamed over an item takes that item's id, so its bytes become the item's next bytes and the item keeps its id (decision 0005, choice 9). The node the item had is retired. A spooled handle on it reads its own bytes. On a provider whose ids stay with their items, a clean handle on it reads the item by id, so it reads the new bytes once they upload. On a provider whose ids are paths, a clean handle on it is [`VfsError::StaleHandle`] at once. An item the provider marks read-only is [`VfsError::AccessDenied`]: the new file stays as it is. A new file that does not take an item's id fails first with the error [`Provider::check_new_item`] gives for its new folder and name, or with [`VfsError::AccessDenied`] when that folder is marked read-only, and nothing changes, unless its new name stays on this computer.
+    /// Renames a new file. Its name and bytes stay in the spool. When it takes a new place, the core checks the new folder as it does for a create, which can ask the provider. A new file renamed over an item takes that item's id, so its bytes become the item's next bytes and the item keeps its id (decision 0005, choice 9). The node the item had is retired. A spooled handle on it reads its own bytes. On a provider whose ids stay with their items, a clean handle on it reads the item by id, so it reads the new bytes once they upload. On a provider whose ids are paths, a clean handle on it is [`VfsError::StaleHandle`] at once. An item the provider marks read-only is [`VfsError::AccessDenied`]: the new file stays as it is. A new file that does not take an item's id fails first with the error [`Provider::check_new_item`] gives for its new folder and name, or with [`VfsError::AccessDenied`] when that folder is marked read-only, or the provider's answer to [`Provider::ask_may_add`] is no, and nothing changes, unless its new name stays on this computer.
     async fn rename_new(
         &self,
         node: NodeId,
@@ -2548,6 +2597,7 @@ fn node_for(state: &mut State, item: ItemId) -> NodeId {
             handles: 0,
             writers: 0,
             attributes: None,
+            may_add: None,
             bytes: Bytes::Clean,
         },
     );

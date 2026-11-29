@@ -23,6 +23,13 @@ pub enum VfsError {
     Other(String),
 }
 
+impl VfsError {
+    /// Whether the remote refused a write in a way that waiting does not change: access denied or not supported (decision 0008, choice 5). An upload stops on it, and the question before a new file takes it as a no (decision 0014).
+    pub fn refuses_for_good(&self) -> bool {
+        matches!(self, Self::AccessDenied | Self::NotSupported)
+    }
+}
+
 impl fmt::Display for VfsError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(match self {

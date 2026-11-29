@@ -834,8 +834,7 @@ impl Vfs {
         if !matches!(&spool.attempt, Some(attempt) if !attempt.stopped) {
             return;
         }
-        // Waiting does not change these answers.
-        if matches!(error, VfsError::AccessDenied | VfsError::NotSupported) {
+        if error.refuses_for_good() {
             spool.failure = Some(Failure::Refused(error));
             return;
         }
