@@ -1,6 +1,7 @@
 import { defineConfig, devices } from '@playwright/test';
 
-// CI sets E2E_PORT to a free port: runners on one host share its ports.
+// A run beside another checkout's dev server sets E2E_PORT: a local run reuses a server
+// already on its port, and would test that checkout's code.
 const port = Number(process.env.E2E_PORT ?? 1420);
 
 export default defineConfig({

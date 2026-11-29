@@ -3,7 +3,7 @@
 A release is built, signed, and notarized by `.github/workflows/release.yml`. Pushing a `v*` tag, or running the workflow by hand with a tag, starts it. Signing needs six Apple secrets and two Tauri updater secrets in the repository settings. The build also needs Marlin's Google OAuth client.
 
 **Covers:** `.github/workflows/release.yml`, `src-tauri/Entitlements.plist`, `src-tauri/Info.plist`, `src-tauri/tauri.conf.json`, `scripts/check-linux-package-libraries.mjs`, `scripts/check-bundled-licenses.mjs`, `src-tauri/build.rs`
-**Checked against the code:** 2026-11-24
+**Checked against the code:** 2026-11-29
 
 ## What the workflow does
 
@@ -22,7 +22,7 @@ Build targets:
 | --------------------------- | ------------------------- | ---------- | ------------ |
 | `aarch64-apple-darwin`      | GitHub `macos-15`         | yes        | yes          |
 | `x86_64-apple-darwin`       | GitHub `macos-15-intel`   | no         | yes          |
-| `x86_64-unknown-linux-gnu`  | self-hosted               | yes        | yes          |
+| `x86_64-unknown-linux-gnu`  | GitHub `ubuntu-24.04`     | yes        | yes          |
 | `aarch64-unknown-linux-gnu` | GitHub `ubuntu-24.04-arm` | yes        | yes          |
 
 There is no Windows build (issue #135).
@@ -44,7 +44,7 @@ Tauri merges `src-tauri/Info.plist` into the app's `Info.plist`. It holds the te
 
 A newer push cancels a running PR build, but never a `master` build. Only `master` builds save the Rust cache, and a cancelled one would save a partial cache under a key that is never written again. If a cache does get poisoned, delete it with `gh cache delete <id>` and the next `master` build saves a full one.
 
-The Linux step that installs system packages stops after 10 minutes. It normally takes about a minute. A runner that cannot reach the Ubuntu mirror fails there, and rerunning the job gets a new runner. `check.yml` has the same limit.
+The Linux step that installs system packages stops after 10 minutes. It takes one to two minutes. A mirror that stops answering fails the job there, and a rerun gets a new runner.
 
 The dry run is skipped when a change touches nothing that goes into the bundle. The list of paths is in the `dry-run-changes` job. Add a path there when a new file starts to affect the build.
 

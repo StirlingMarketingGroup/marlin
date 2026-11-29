@@ -7,39 +7,38 @@ on:
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: true
+  # Only PR runs are cancelled by a newer push. A master run saves the Rust cache that
+  # every PR restores.
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+# dorny/paths-filter reads a pull request's changed files through the API.
+permissions:
+  contents: read
+  pull-requests: read
 
 env:
   # Every Rust build in this workflow uses the same flags, so the real-app test build
-  # reuses most of the crates the Rust tests compiled in the runner's build folder.
+  # reuses most of the crates the Rust tests compiled.
   RUSTFLAGS: '-D warnings'
   # A fraction of the disk of full debug info. A backtrace (RUST_BACKTRACE=1) still
   # names file and line.
   CARGO_PROFILE_DEV_DEBUG: line-tables-only
 
 jobs:
-  # Every step that needs Rust is in this job. The runners on one machine share one
-  # ~/.cargo, and two jobs of one run that install the toolchain in the same second
-  # can fail with "Text file busy" (#648).
+  # Every step that builds Rust is in this job, so they share one build folder and one
+  # Rust cache.
   lint-typecheck-rust:
-    runs-on: [self-hosted, medium]
+    runs-on: ubuntu-24.04
+    # About three times a run with no Rust cache (14 minutes on 2026-11-29).
+    timeout-minutes: 45
+    env:
+      # app-tests/build-app.ts builds the test app in this folder, so the other Rust steps
+      # build here too.
+      CARGO_TARGET_DIR: ${{ github.workspace }}/src-tauri/target/app-test
     steps:
       - uses: actions/checkout@v7
         with:
           fetch-depth: 0
-
-      - name: Setup persistent cargo target dir
-        run: |
-          # One folder per runner. Cargo judges a workspace crate fresh by file times, so a
-          # folder shared by two checkouts can hand one PR's build of a crate to another PR.
-          # A runner runs one job at a time, so no two jobs write its folder at once.
-          dir="$HOME/.cache/cargo-target/$RUNNER_NAME/marlin-check"
-          # Old builds pile up with each toolchain or dependency change. Start over past 25 GB.
-          if [ -d "$dir" ] && [ "$(du -s --block-size=1G "$dir" | cut -f1)" -gt 25 ]; then
-            rm -rf "$dir"
-          fi
-          mkdir -p "$dir"
-          echo "CARGO_TARGET_DIR=$dir" >> "$GITHUB_ENV"
 
       - name: Detect files requiring checks
         id: changes
@@ -79,28 +78,23 @@ jobs:
         if: steps.changes.outputs.check == 'true'
         uses: dtolnay/rust-toolchain@stable
 
-      - name: Install system dependencies (Ubuntu)
-        if: runner.os == 'Linux' && steps.changes.outputs.check == 'true'
-        # A runner that cannot reach the Ubuntu mirror would otherwise try
-        # every package for hours.
-        timeout-minutes: 10
-        run: |
-          apt_retry() {
-            for attempt in 1 2 3 4 5 6 7 8 9 10 11 12; do
-              if sudo DEBIAN_FRONTEND=noninteractive apt-get "$@"; then
-                return 0
-              fi
-              echo "apt-get $* failed on attempt $attempt; retrying in 10s..." >&2
-              sleep 10
-            done
-            sudo DEBIAN_FRONTEND=noninteractive apt-get "$@"
-          }
+      - name: Cache the Rust build
+        if: steps.changes.outputs.check == 'true'
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: src-tauri -> target/app-test
+          # A pull request can restore its base branch's caches, never another pull
+          # request's. So only master saves one: a pull request's own cache would only
+          # fill the repository's 10 GB.
+          save-if: ${{ github.ref == 'refs/heads/master' }}
 
-          # Fail on a mirror that does not answer, so the retry loop sees it.
-          apt_retry update -o APT::Update::Error-Mode=any
+      - name: Install system dependencies (Ubuntu)
+        if: steps.changes.outputs.check == 'true'
+        run: |
+          sudo apt-get update
           # xvfb and xauth give the real-app tests a display; their SFTP test runs sshd.
           # The copy and paste test runs xclip. The mount test needs fuse3.
-          apt_retry install -y \
+          sudo DEBIAN_FRONTEND=noninteractive apt-get install -y \
             build-essential \
             clang \
             curl \
@@ -124,13 +118,15 @@ jobs:
             desktop-file-utils \
             shared-mime-info \
             gperf \
-            procps
-          apt_retry install -y libwebkit2gtk-4.1-dev || apt_retry install -y libwebkit2gtk-4.0-dev
+            procps \
+            libwebkit2gtk-4.1-dev
 
       - name: Setup Node.js
+        if: steps.changes.outputs.check == 'true'
         uses: actions/setup-node@v7
         with:
           node-version: '24'
+          cache: npm
 
       - name: Install dependencies
         if: steps.changes.outputs.check == 'true'
@@ -145,21 +141,13 @@ jobs:
         run: npm run check
 
       - name: Run Rust tests
-        if: steps.changes.outputs.rust == 'true'
-        # A test that hangs would otherwise hold the runner for six hours.
-        timeout-minutes: 45
+        # A master run saves the Rust cache, so it also builds the test crates a PR restores.
+        if: steps.changes.outputs.rust == 'true' || (github.ref == 'refs/heads/master' && steps.changes.outputs.check == 'true')
         run: npm run test:rust
 
       - name: Run real-app tests
         if: steps.changes.outputs.check == 'true'
-        # A hung test or build would otherwise hold the runner for six hours.
-        timeout-minutes: 30
-        run: |
-          # The harness builds and starts the app in src-tauri/target/app-test. Point that
-          # at this runner's build folder.
-          mkdir -p src-tauri/target
-          ln -sfn "$CARGO_TARGET_DIR" src-tauri/target/app-test
-          xvfb-run -a npm run test:app
+        run: xvfb-run -a npm run test:app
 
       - name: Upload real-app test screenshots
         if: failure() && steps.changes.outputs.check == 'true'
@@ -172,13 +160,19 @@ jobs:
 
       - name: Check dependency licenses
         if: steps.changes.outputs.check == 'true'
+        env:
+          # cargo install would otherwise build cargo-about's own crates in the Rust build
+          # folder, and the Rust cache would keep them.
+          CARGO_TARGET_DIR: ${{ runner.temp }}/cargo-about
         run: |
-          # Does nothing when the runner already has this version.
+          # Does nothing when the Rust cache restored this version.
           npm run install:cargo-about
           npm run check:licenses
 
   e2e-tests:
-    runs-on: [self-hosted, medium]
+    runs-on: ubuntu-24.04
+    # About four times a run (5 minutes on 2026-11-29).
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@v7
 
@@ -192,6 +186,7 @@ jobs:
               - 'e2e/**'
               - 'playwright.config.ts'
               - 'package.json'
+              - 'package-lock.json'
               - '.github/workflows/check.yml'
 
       - name: Skip e2e tests
@@ -199,9 +194,11 @@ jobs:
         run: echo "No relevant changes detected. Skipping e2e tests."
 
       - name: Setup Node.js
+        if: steps.changes.outputs.e2e == 'true'
         uses: actions/setup-node@v7
         with:
           node-version: '24'
+          cache: npm
 
       - name: Install dependencies
         if: steps.changes.outputs.e2e == 'true'
@@ -209,15 +206,11 @@ jobs:
 
       - name: Install Playwright browsers
         if: steps.changes.outputs.e2e == 'true'
-        run: npx playwright install chromium
+        run: npx playwright install --with-deps chromium
 
       - name: Run e2e tests
         if: steps.changes.outputs.e2e == 'true'
-        run: |
-          # Runners on one host share its ports, so two runs cannot both use 1420.
-          E2E_PORT=$(node -e "const s = require('net').createServer().listen(0, () => { console.log(s.address().port); s.close(); })")
-          export E2E_PORT
-          npm run test:e2e
+        run: npm run test:e2e
 
       - name: Upload test results
         if: failure() && steps.changes.outputs.e2e == 'true'
