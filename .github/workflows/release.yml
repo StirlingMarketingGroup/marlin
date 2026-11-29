@@ -157,40 +157,36 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          # macOS Apple Silicon (M1/M2/M3) - GitHub-hosted
+          # macOS Apple Silicon (M1/M2/M3)
           - os: macos-15
             target: aarch64-apple-darwin
             arch: arm64
             rust-targets: aarch64-apple-darwin
             smb: true
-            self_hosted: false
             friendly_os: macos
             friendly_arch: arm64
-          # macOS Intel - GitHub-hosted
+          # macOS Intel
           - os: macos-15-intel
             target: x86_64-apple-darwin
             arch: x86_64
             rust-targets: x86_64-apple-darwin
             smb: false
-            self_hosted: false
             friendly_os: macos
             friendly_arch: amd64
           # Linux x86_64
-          - os: [self-hosted, Linux, X64, medium]
+          - os: ubuntu-24.04
             target: x86_64-unknown-linux-gnu
             arch: x86_64
             rust-targets: x86_64-unknown-linux-gnu
             smb: true
-            self_hosted: true
             friendly_os: linux
             friendly_arch: amd64
-          # Linux arm64 - GitHub-hosted (no self-hosted arm64 runner yet)
+          # Linux arm64
           - os: ubuntu-24.04-arm
             target: aarch64-unknown-linux-gnu
             arch: arm64
             rust-targets: aarch64-unknown-linux-gnu
             smb: true
-            self_hosted: false
             friendly_os: linux
             friendly_arch: arm64
     permissions:
@@ -215,15 +211,6 @@ jobs:
             exit 1
           fi
 
-      - name: Setup persistent cargo target dir (self-hosted)
-        if: matrix.self_hosted
-        run: |
-          # Keep each runner isolated: concurrent jobs must not delete or overwrite
-          # another runner's sidecars and AppImage bundle in a shared target dir.
-          target_dir="$HOME/.cache/cargo-target/$RUNNER_NAME/marlin-${{ matrix.target }}"
-          echo "CARGO_TARGET_DIR=$target_dir" >> $GITHUB_ENV
-          mkdir -p "$target_dir"
-
       - name: Validate release tag
         shell: bash
         run: |
@@ -238,34 +225,14 @@ jobs:
           fetch-depth: 0
           ref: ${{ env.RELEASE_REF }}
 
-      - name: Isolate AppImage temporary files (Linux)
-        if: runner.os == 'Linux'
-        run: |
-          # AppImage extract-and-run reuses a checksum-based directory.
-          # Isolate jobs so cleanup cannot remove another job's linuxdeploy.
-          appimage_tmp="$(mktemp -d "$RUNNER_TEMP/marlin-appimage.XXXXXX")"
-          echo "TMPDIR=$appimage_tmp" >> "$GITHUB_ENV"
-
       - name: Install dependencies (Ubuntu)
         if: runner.os == 'Linux'
-        # This step takes about a minute. A runner that cannot reach the
-        # Ubuntu mirror would otherwise try every package for hours.
+        # This step takes one to two minutes. A mirror that stops answering would
+        # otherwise hold the job for hours.
         timeout-minutes: 10
         run: |
-          apt_retry() {
-            for attempt in 1 2 3 4 5 6 7 8 9 10 11 12; do
-              if sudo DEBIAN_FRONTEND=noninteractive apt-get "$@"; then
-                return 0
-              fi
-              echo "apt-get $* failed on attempt $attempt; retrying in 10s..." >&2
-              sleep 10
-            done
-            sudo DEBIAN_FRONTEND=noninteractive apt-get "$@"
-          }
-
-          # Fail on a mirror that does not answer, so the retry loop sees it.
-          apt_retry update -o APT::Update::Error-Mode=any
-          apt_retry install -y \
+          sudo apt-get update
+          sudo DEBIAN_FRONTEND=noninteractive apt-get install -y \
             build-essential \
             clang \
             curl \
@@ -284,29 +251,21 @@ jobs:
             libgdk-pixbuf2.0-bin \
             desktop-file-utils \
             shared-mime-info \
-            gperf
-          apt_retry install -y libwebkit2gtk-4.1-dev || apt_retry install -y libwebkit2gtk-4.0-dev
-          apt_retry install -y libfuse2 || apt_retry install -y libfuse2t64
+            gperf \
+            libwebkit2gtk-4.1-dev \
+            libfuse2t64
           # Install SMB dependencies if enabled for this target
           if [ "${{ matrix.smb }}" = "true" ]; then
-            apt_retry install -y libsmbclient-dev
+            sudo DEBIAN_FRONTEND=noninteractive apt-get install -y libsmbclient-dev
           fi
 
-      - name: Setup Homebrew PATH (macOS self-hosted)
-        if: runner.os == 'macOS' && matrix.self_hosted
-        run: |
-          # Add Homebrew to PATH for Apple Silicon Macs
-          echo "/opt/homebrew/bin" >> $GITHUB_PATH
-          echo "/opt/homebrew/sbin" >> $GITHUB_PATH
-
       - name: Install dependencies (macOS)
-        if: runner.os == 'macOS' && matrix.smb && !matrix.self_hosted
+        if: runner.os == 'macOS' && matrix.smb
         run: |
           brew install samba
 
-      # Only needed for GitHub-hosted runners (npm cache)
+      # The npm cache key leaves out the version, which every release changes.
       - name: Normalize npm lockfile for caching
-        if: ${{ !matrix.self_hosted }}
         run: |
           python3 - <<'PY'
           import json
@@ -328,7 +287,7 @@ jobs:
       - uses: actions/setup-node@v7
         with:
           node-version: '24'
-          cache: ${{ !matrix.self_hosted && 'npm' || '' }}
+          cache: npm
           cache-dependency-path: package-lock.ci.json
 
       - name: Install Rust toolchain
@@ -338,7 +297,6 @@ jobs:
           targets: ${{ matrix.rust-targets }}
 
       - name: Cache Rust build artifacts
-        if: ${{ !matrix.self_hosted }}
         uses: Swatinem/rust-cache@v2
         with:
           workspaces: |
@@ -350,13 +308,12 @@ jobs:
           cache-on-failure: true
           save-if: ${{ github.ref == 'refs/heads/master' }}
 
-      # Tauri caching only needed for GitHub-hosted runners
       - name: Prepare Tauri cache directory (Linux)
-        if: runner.os == 'Linux' && !matrix.self_hosted
+        if: runner.os == 'Linux'
         run: mkdir -p ~/.cache/tauri
 
       - name: Cache Tauri downloads (Linux)
-        if: runner.os == 'Linux' && !matrix.self_hosted
+        if: runner.os == 'Linux'
         uses: actions/cache@v6
         with:
           path: ~/.cache/tauri
@@ -366,11 +323,11 @@ jobs:
             tauri-${{ runner.os }}-
 
       - name: Prepare Tauri cache directory (macOS)
-        if: runner.os == 'macOS' && !matrix.self_hosted
+        if: runner.os == 'macOS'
         run: mkdir -p ~/Library/Caches/tauri
 
       - name: Cache Tauri downloads (macOS)
-        if: runner.os == 'macOS' && !matrix.self_hosted
+        if: runner.os == 'macOS'
         uses: actions/cache@v6
         with:
           path: ~/Library/Caches/tauri
@@ -382,7 +339,7 @@ jobs:
       - name: Install frontend dependencies
         run: npm ci
 
-      # The build writes the license texts with it. Does nothing when the runner already has this version.
+      # The build writes the license texts with it. Does nothing when the Rust cache restored this version.
       - name: Install cargo-about
         run: npm run install:cargo-about
 
@@ -444,7 +401,7 @@ jobs:
           cd src-tauri
           cargo build --release -p marlin-smb --target ${{ matrix.target }}
           # Copy sidecar to binaries directory with target triple suffix (Tauri convention)
-          # Use CARGO_TARGET_DIR if set (self-hosted), otherwise default 'target' dir
+          # Use CARGO_TARGET_DIR if set, otherwise the default 'target' dir
           TARGET_DIR="${CARGO_TARGET_DIR:-target}"
           cp "$TARGET_DIR/${{ matrix.target }}/release/marlin-smb" binaries/marlin-smb-${{ matrix.target }}
           chmod +x binaries/marlin-smb-${{ matrix.target }}
@@ -652,77 +609,44 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          # macOS Apple Silicon (M1/M2/M3) - GitHub-hosted
+          # macOS Apple Silicon (M1/M2/M3)
           - os: macos-15
             target: aarch64-apple-darwin
             arch: arm64
             rust-targets: aarch64-apple-darwin
             smb: true
-            self_hosted: false
-          # macOS Intel - GitHub-hosted
+          # macOS Intel
           - os: macos-15-intel
             target: x86_64-apple-darwin
             arch: x86_64
             rust-targets: x86_64-apple-darwin
             smb: false
-            self_hosted: false
           # Linux x86_64
-          - os: [self-hosted, Linux, X64, medium]
+          - os: ubuntu-24.04
             target: x86_64-unknown-linux-gnu
             arch: x86_64
             rust-targets: x86_64-unknown-linux-gnu
             smb: true
-            self_hosted: true
-          # Linux arm64 - GitHub-hosted (no self-hosted arm64 runner yet)
+          # Linux arm64
           - os: ubuntu-24.04-arm
             target: aarch64-unknown-linux-gnu
             arch: arm64
             rust-targets: aarch64-unknown-linux-gnu
             smb: true
-            self_hosted: false
     steps:
       - name: Checkout code
         uses: actions/checkout@v7
         with:
           persist-credentials: false
 
-      - name: Setup persistent cargo target dir (self-hosted)
-        if: matrix.self_hosted
-        run: |
-          # Keep each runner isolated: concurrent jobs must not delete or overwrite
-          # another runner's sidecars and AppImage bundle in a shared target dir.
-          target_dir="$HOME/.cache/cargo-target/$RUNNER_NAME/marlin-${{ matrix.target }}"
-          echo "CARGO_TARGET_DIR=$target_dir" >> $GITHUB_ENV
-          mkdir -p "$target_dir"
-
-      - name: Isolate AppImage temporary files (Linux)
-        if: runner.os == 'Linux'
-        run: |
-          # AppImage extract-and-run reuses a checksum-based directory.
-          # Isolate jobs so cleanup cannot remove another job's linuxdeploy.
-          appimage_tmp="$(mktemp -d "$RUNNER_TEMP/marlin-appimage.XXXXXX")"
-          echo "TMPDIR=$appimage_tmp" >> "$GITHUB_ENV"
-
       - name: Install dependencies (Ubuntu)
         if: runner.os == 'Linux'
-        # This step takes about a minute. A runner that cannot reach the
-        # Ubuntu mirror would otherwise try every package for hours.
+        # This step takes one to two minutes. A mirror that stops answering would
+        # otherwise hold the job for hours.
         timeout-minutes: 10
         run: |
-          apt_retry() {
-            for attempt in 1 2 3 4 5 6 7 8 9 10 11 12; do
-              if sudo DEBIAN_FRONTEND=noninteractive apt-get "$@"; then
-                return 0
-              fi
-              echo "apt-get $* failed on attempt $attempt; retrying in 10s..." >&2
-              sleep 10
-            done
-            sudo DEBIAN_FRONTEND=noninteractive apt-get "$@"
-          }
-
-          # Fail on a mirror that does not answer, so the retry loop sees it.
-          apt_retry update -o APT::Update::Error-Mode=any
-          apt_retry install -y \
+          sudo apt-get update
+          sudo DEBIAN_FRONTEND=noninteractive apt-get install -y \
             build-essential \
             clang \
             curl \
@@ -741,29 +665,21 @@ jobs:
             libgdk-pixbuf2.0-bin \
             desktop-file-utils \
             shared-mime-info \
-            gperf
-          apt_retry install -y libwebkit2gtk-4.1-dev || apt_retry install -y libwebkit2gtk-4.0-dev
-          apt_retry install -y libfuse2 || apt_retry install -y libfuse2t64
+            gperf \
+            libwebkit2gtk-4.1-dev \
+            libfuse2t64
           # Install SMB dependencies if enabled for this target
           if [ "${{ matrix.smb }}" = "true" ]; then
-            apt_retry install -y libsmbclient-dev
+            sudo DEBIAN_FRONTEND=noninteractive apt-get install -y libsmbclient-dev
           fi
 
-      - name: Setup Homebrew PATH (macOS self-hosted)
-        if: runner.os == 'macOS' && matrix.self_hosted
-        run: |
-          # Add Homebrew to PATH for Apple Silicon Macs
-          echo "/opt/homebrew/bin" >> $GITHUB_PATH
-          echo "/opt/homebrew/sbin" >> $GITHUB_PATH
-
       - name: Install dependencies (macOS)
-        if: runner.os == 'macOS' && matrix.smb && !matrix.self_hosted
+        if: runner.os == 'macOS' && matrix.smb
         run: |
           brew install samba
 
-      # Only needed for GitHub-hosted runners (npm cache)
+      # The npm cache key leaves out the version, which every release changes.
       - name: Normalize npm lockfile for caching
-        if: ${{ !matrix.self_hosted }}
         run: |
           python3 - <<'PY'
           import json
@@ -785,7 +701,7 @@ jobs:
       - uses: actions/setup-node@v7
         with:
           node-version: '24'
-          cache: ${{ !matrix.self_hosted && 'npm' || '' }}
+          cache: npm
           cache-dependency-path: package-lock.ci.json
 
       - name: Install Rust toolchain
@@ -795,7 +711,6 @@ jobs:
           targets: ${{ matrix.rust-targets }}
 
       - name: Cache Rust build artifacts
-        if: ${{ !matrix.self_hosted }}
         uses: Swatinem/rust-cache@v2
         with:
           workspaces: |
@@ -807,13 +722,12 @@ jobs:
           cache-on-failure: true
           save-if: ${{ github.ref == 'refs/heads/master' }}
 
-      # Tauri caching only needed for GitHub-hosted runners
       - name: Prepare Tauri cache directory (Linux)
-        if: runner.os == 'Linux' && !matrix.self_hosted
+        if: runner.os == 'Linux'
         run: mkdir -p ~/.cache/tauri
 
       - name: Cache Tauri downloads (Linux)
-        if: runner.os == 'Linux' && !matrix.self_hosted
+        if: runner.os == 'Linux'
         uses: actions/cache@v6
         with:
           path: ~/.cache/tauri
@@ -823,11 +737,11 @@ jobs:
             tauri-${{ runner.os }}-
 
       - name: Prepare Tauri cache directory (macOS)
-        if: runner.os == 'macOS' && !matrix.self_hosted
+        if: runner.os == 'macOS'
         run: mkdir -p ~/Library/Caches/tauri
 
       - name: Cache Tauri downloads (macOS)
-        if: runner.os == 'macOS' && !matrix.self_hosted
+        if: runner.os == 'macOS'
         uses: actions/cache@v6
         with:
           path: ~/Library/Caches/tauri
@@ -839,7 +753,7 @@ jobs:
       - name: Install frontend dependencies
         run: npm ci
 
-      # The build writes the license texts with it. Does nothing when the runner already has this version.
+      # The build writes the license texts with it. Does nothing when the Rust cache restored this version.
       - name: Install cargo-about
         run: npm run install:cargo-about
 
@@ -865,7 +779,7 @@ jobs:
           cd src-tauri
           cargo build --release -p marlin-smb --target ${{ matrix.target }}
           # Copy sidecar to binaries directory with target triple suffix (Tauri convention)
-          # Use CARGO_TARGET_DIR if set (self-hosted), otherwise default 'target' dir
+          # Use CARGO_TARGET_DIR if set, otherwise the default 'target' dir
           TARGET_DIR="${CARGO_TARGET_DIR:-target}"
           cp "$TARGET_DIR/${{ matrix.target }}/release/marlin-smb" binaries/marlin-smb-${{ matrix.target }}
           chmod +x binaries/marlin-smb-${{ matrix.target }}
