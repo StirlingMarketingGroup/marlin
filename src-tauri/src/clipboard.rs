@@ -26,6 +26,10 @@ pub struct ClipboardInfo {
 #[serde(rename_all = "camelCase")]
 pub struct PasteResult {
     pub pasted_paths: Vec<String>,
+    /// The pasted paths of moved items that also stayed in their source, whole or in part, because they are or hold Google Drive link files (decision 0009, choice 8). Their move has no undo.
+    pub kept_paths: Vec<String>,
+    /// How many Google Drive link files the moves copied and kept in their source.
+    pub links_kept: usize,
     pub skipped_count: usize,
     pub error_message: Option<String>,
     pub cancelled: bool,

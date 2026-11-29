@@ -1,6 +1,6 @@
 import { describe, it, expect, vi } from 'vitest';
 import { invoke } from '@tauri-apps/api/core';
-import { useUndoStore } from '../../../store/useUndoStore';
+import { pushUndoAndShowToast, useUndoStore } from '../../../store/useUndoStore';
 import { useToastStore } from '../../../store/useToastStore';
 
 vi.mock('@tauri-apps/api/core');
@@ -95,6 +95,53 @@ describe('useUndoStore', () => {
     expect(useUndoStore.getState().stack.map((entry) => entry.description)).toEqual([
       'Copied a.txt',
       'Copied b.txt',
+    ]);
+  });
+
+  it('a cut that kept a Google file in Drive gives it no undo and says so', () => {
+    useToastStore.setState({ toasts: [] });
+    useUndoStore.setState({ stack: [] });
+
+    pushUndoAndShowToast(
+      {
+        pastedPaths: ['/d/a.txt', '/d/Notes.document.html'],
+        keptPaths: ['/d/Notes.document.html'],
+        linksKept: 1,
+      },
+      true,
+      ['/m/a.txt', '/m/Notes.document.html'],
+      useToastStore.getState()
+    );
+
+    expect(useUndoStore.getState().stack).toHaveLength(1);
+    expect(useUndoStore.getState().stack[0].record).toEqual({
+      type: 'move',
+      files: [{ originalPath: '/m/a.txt', currentPath: '/d/a.txt' }],
+    });
+    expect(useToastStore.getState().toasts.map((toast) => toast.message)).toEqual([
+      'A Google Doc or other Google file stayed in Google Drive. Marlin copied a link to it.',
+      'Moved 1 item',
+    ]);
+  });
+
+  it('a cut whose every item stayed in Drive has no undo', () => {
+    useToastStore.setState({ toasts: [] });
+    useUndoStore.setState({ stack: [] });
+
+    pushUndoAndShowToast(
+      {
+        pastedPaths: ['/d/Project'],
+        keptPaths: ['/d/Project'],
+        linksKept: 3,
+      },
+      true,
+      ['/m/Project'],
+      useToastStore.getState()
+    );
+
+    expect(useUndoStore.getState().stack).toEqual([]);
+    expect(useToastStore.getState().toasts.map((toast) => toast.message)).toEqual([
+      '3 Google Docs or other Google files stayed in Google Drive. Marlin copied a link to each.',
     ]);
   });
 });

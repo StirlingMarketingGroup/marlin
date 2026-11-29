@@ -547,7 +547,7 @@ export function getTauriMockScript(viewMode: 'list' | 'grid' = 'list'): string {
           for (const handler of listeners.get('directory-changed') || []) {
             runCallback(handler, { event: 'directory-changed', payload });
           }
-          return { pastedPaths, skippedCount: 0, errorMessage: null, cancelled: false };
+          return { pastedPaths, keptPaths: [], linksKept: 0, skippedCount: 0, errorMessage: null, cancelled: false };
         },
         resolve_drop_operation: () => ({ operation: 'copy', isRemote: false, valid: true }),
         read_preferences: () => JSON.stringify({

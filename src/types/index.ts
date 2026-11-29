@@ -335,6 +335,10 @@ export interface ClipboardInfo {
 
 export interface PasteResult {
   pastedPaths: string[];
+  /** The pasted paths of moved items that also stayed in their source, whole or in part, because they are or hold Google Drive link files (decision 0009, choice 8). Their move has no undo. */
+  keptPaths: string[];
+  /** How many Google Drive link files the moves copied and kept in their source. */
+  linksKept: number;
   skippedCount: number;
   errorMessage?: string | null;
   cancelled: boolean;

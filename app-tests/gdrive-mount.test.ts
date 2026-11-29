@@ -1,5 +1,6 @@
 import { spawnSync } from 'node:child_process';
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import type { Browser } from 'webdriverio';
@@ -94,5 +95,27 @@ describe.skipIf(!canMount && !process.env.CI)('a Google account in a mount', () 
     );
     expect(await list.getText()).not.toContain('saved.txt');
     expect(await browser.$('[data-testid="unsent-mark"]').isExisting()).toBe(false);
+
+    // A cut of a Google Doc out of Drive copies its link file and leaves the Doc in Drive.
+    const cutTo = fs.mkdtempSync(path.join(os.tmpdir(), 'marlin-cut-'));
+    const cut = (await runCommand(browser, 'paste_items_to_location', {
+      destination: cutTo,
+      sourcePaths: [path.join(status.mountPoint, 'My Drive', 'Notes.document.html')],
+      isCut: true,
+    })) as {
+      pastedPaths: string[];
+      keptPaths: string[];
+      linksKept: number;
+      errorMessage?: string | null;
+    };
+    expect(cut.linksKept).toBe(1);
+    expect(cut.errorMessage).toBeNull();
+    expect(cut.keptPaths).toEqual([path.join(cutTo, 'Notes.document.html')]);
+    expect(fs.readFileSync(path.join(cutTo, 'Notes.document.html'), 'utf8')).toContain(
+      'https://drive.google.com/open?id=doc'
+    );
+    expect(fs.existsSync(path.join(status.mountPoint, 'My Drive', 'Notes.document.html'))).toBe(
+      true
+    );
   });
 });

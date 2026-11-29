@@ -2536,6 +2536,8 @@ describe('useAppStore', () => {
         clipboard_get_contents: { hasFiles: true, hasImage: false, filePaths, isCut },
         paste_items_to_location: {
           pastedPaths,
+          keptPaths: [],
+          linksKept: 0,
           skippedCount: filePaths.length - pastedPaths.length,
           errorMessage,
           cancelled: false,

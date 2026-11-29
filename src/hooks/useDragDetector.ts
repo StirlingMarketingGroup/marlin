@@ -2,6 +2,7 @@ import { useEffect, useCallback, useMemo, useRef, RefObject } from 'react';
 import { invoke } from '@tauri-apps/api/core';
 import { listen, UnlistenFn } from '@tauri-apps/api/event';
 import { useAppStore } from '@/store/useAppStore';
+import type { PasteResult } from '@/types';
 import { useDragStore } from '@/store/useDragStore';
 import { useToastStore } from '@/store/useToastStore';
 import { pushUndoAndShowToast } from '@/store/useUndoStore';
@@ -425,11 +426,7 @@ export function useFilePanelDropZone(
           const sourcePaths = event.paths.slice();
 
           try {
-            const result = await invoke<{
-              pastedPaths: string[];
-              skippedCount: number;
-              errorMessage?: string;
-            }>('paste_items_to_location', {
+            const result = await invoke<PasteResult>('paste_items_to_location', {
               destination: targetPath,
               sourcePaths,
               isCut,

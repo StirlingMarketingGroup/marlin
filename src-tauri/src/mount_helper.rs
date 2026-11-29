@@ -2,7 +2,7 @@
 
 use std::collections::btree_map::Entry;
 use std::collections::BTreeMap;
-use std::path::{Component, Path};
+use std::path::{Component, Path, PathBuf};
 
 use marlin_mount_client::protocol::{
     methods, AccountParams, DeadMount, Identified, IdentifyParams, LocateParams, MountParams,
@@ -452,6 +452,104 @@ pub fn find_mount(path: String) -> Option<MountedPath> {
     MOUNTS.lock().unwrap().holding(Path::new(&path))
 }
 
+/// The mount that holds `path`, as `MountTable::holding` gives it. When the path as given is in no mount, the folder that holds it is resolved on the disk and tried again, so a link on the way to a mount still finds it. The item itself is never followed. It never asks the helper.
+pub(crate) fn holding_on_disk(path: &Path) -> Option<MountedPath> {
+    if let Some(mounted) = MOUNTS.lock().unwrap().holding(path) {
+        return Some(mounted);
+    }
+    // The table's lock is dropped before this: `canonicalize` can touch a mount.
+    let real = std::fs::canonicalize(path.parent()?)
+        .ok()?
+        .join(path.file_name()?);
+    MOUNTS.lock().unwrap().holding(&real)
+}
+
+/// What became of a copy that the paste asked the helper for.
+pub(crate) enum MountCopy {
+    /// The remote made the copy, and the mount shows it at this path.
+    Copied(PathBuf),
+    /// The two paths are not in one mount that is up, or the copy may not use the remote's copy (decision 0009, choice 7). Nothing changed, so the caller copies through the filesystem.
+    NotEligible,
+    /// The copy failed. `partial` says it may have left part of a copy at `to`, which the caller removes.
+    Failed { error: String, partial: bool },
+}
+
+/// Copies `from` to the free path `to` with the remote's own copy when the mount table puts both in one mount that is up, so no bytes pass through this computer and a Google Doc's copy is a Google Doc (#682). Like `remote_thumbnail` it uses the open connection only and never starts a helper. It blocks until the helper answers, so call it on a blocking thread.
+#[cfg(unix)]
+pub(crate) fn copy_in_mount(from: &Path, to: &Path) -> MountCopy {
+    use marlin_mount_client::protocol::{error_codes, Copied, CopyParams};
+    use marlin_mount_client::ClientError;
+
+    let Some(from_mounted) = holding_on_disk(from) else {
+        return MountCopy::NotEligible;
+    };
+    let Some(to_mounted) = holding_on_disk(to) else {
+        return MountCopy::NotEligible;
+    };
+    if from_mounted.mount.provider != to_mounted.mount.provider
+        || from_mounted.mount.account != to_mounted.mount.account
+    {
+        return MountCopy::NotEligible;
+    }
+
+    // Both paths are in one mount, so only the helper may decide that the item copies through the filesystem. A silent filesystem copy would turn a Google Doc into a web page.
+    let Ok(runtime) = tokio::runtime::Handle::try_current() else {
+        return MountCopy::Failed {
+            error: "Marlin could not reach the mount helper to copy.".to_string(),
+            partial: false,
+        };
+    };
+    let mount_point = from_mounted.mount.mount_point;
+    let params = CopyParams {
+        provider: from_mounted.mount.provider,
+        account: from_mounted.mount.account,
+        from: from_mounted.path,
+        to: to_mounted.path,
+    };
+    runtime.block_on(async move {
+        let client = {
+            let slot = CLIENT.lock().await;
+            match slot.as_ref().filter(|client| !client.is_closed()) {
+                Some(client) => std::sync::Arc::clone(client),
+                None => {
+                    return MountCopy::Failed {
+                        error: ClientError::Closed.to_string(),
+                        partial: false,
+                    };
+                }
+            }
+        };
+        match client.call::<Copied>(methods::COPY, params).await {
+            Ok(Copied::Copied { path }) => MountCopy::Copied(Path::new(&mount_point).join(path)),
+            Ok(Copied::NotEligible) => MountCopy::NotEligible,
+            Err(ClientError::Rpc(error)) => MountCopy::Failed {
+                error: error.message,
+                partial: ![
+                    error_codes::NAME_TAKEN,
+                    error_codes::NOT_MOUNTED,
+                    error_codes::INVALID_PARAMS,
+                ]
+                .contains(&error.code),
+            },
+            // The copy goes on without its client, so a partial copy is removed only after an answer.
+            Err(ClientError::Closed) => MountCopy::Failed {
+                error: ClientError::Closed.to_string(),
+                partial: false,
+            },
+            // An answer arrived, so the copy has ended.
+            Err(error) => MountCopy::Failed {
+                error: error.to_string(),
+                partial: true,
+            },
+        }
+    })
+}
+
+#[cfg(not(unix))]
+pub(crate) fn copy_in_mount(_from: &Path, _to: &Path) -> MountCopy {
+    MountCopy::NotEligible
+}
+
 /// Asks the helper to unmount everything and exit. Never starts one.
 ///
 /// It returns once the request is sent. The helper then finishes its uploads and unmounts even when the app has gone, so a quit never waits for an upload.
@@ -477,6 +575,105 @@ fn stop(socket: &std::path::Path) {
         Ok(Ok(_)) => {}
         Ok(Err(error)) => log::warn!("The mount helper could not be stopped: {error}"),
         Err(_) => log::warn!("The mount helper did not take the request to stop in time."),
+    }
+}
+
+#[cfg(all(test, unix))]
+pub(crate) mod testing {
+    use std::path::{Path, PathBuf};
+
+    use marlin_mount_client::protocol::{MountState, MountStatus};
+
+    /// Every test that changes `MOUNTS` or `CLIENT` holds it for its whole run, because `Reset` clears both and tests run on parallel threads.
+    pub(crate) static GLOBALS: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+    /// Clears the mount table and the helper connection when a test that changed them ends.
+    pub(crate) struct Reset;
+
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            if let Ok(mut client) = super::CLIENT.try_lock() {
+                *client = None;
+            }
+            super::MOUNTS.lock().unwrap().clear();
+        }
+    }
+
+    /// Puts a mount that is up in the app's mount table, as a `mountChanged` would.
+    pub(crate) fn mounted(provider: &str, account: &str, mount_point: &Path) {
+        super::MOUNTS.lock().unwrap().changed(&MountStatus {
+            provider: provider.to_string(),
+            account: account.to_string(),
+            name: mount_point
+                .file_name()
+                .unwrap()
+                .to_str()
+                .unwrap()
+                .to_string(),
+            mount_point: mount_point.to_str().unwrap().to_string(),
+            state: MountState::Mounted,
+            error: None,
+            read_only: None,
+        });
+    }
+
+    /// A fake helper's answer to one request: `{"result": ...}` or `{"error": {"code", "message"}}`.
+    pub(crate) type Answer =
+        std::pin::Pin<Box<dyn std::future::Future<Output = serde_json::Value> + Send>>;
+
+    /// Serves a fake helper on `socket` and makes it the app's connection. `hello` gets this protocol's number. Every other request is kept in the returned list and gets `answer(params)`.
+    pub(crate) async fn connect_fake_helper(
+        socket: PathBuf,
+        answer: impl Fn(serde_json::Value) -> Answer + Send + 'static,
+    ) -> std::sync::Arc<std::sync::Mutex<Vec<serde_json::Value>>> {
+        use std::sync::{Arc, Mutex};
+
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
+        use tokio::net::UnixListener;
+
+        let listener = UnixListener::bind(&socket).unwrap();
+        let asked = Arc::new(Mutex::new(Vec::new()));
+        let asked_for_task = Arc::clone(&asked);
+        tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let (read, mut writer) = stream.into_split();
+            let mut lines = tokio::io::BufReader::new(read).lines();
+            while let Ok(Some(line)) = lines.next_line().await {
+                let request: serde_json::Value = serde_json::from_str(&line).unwrap();
+                let mut response = if request["method"] == "hello" {
+                    serde_json::json!({
+                        "result": {
+                            "protocol": marlin_mount_client::protocol::PROTOCOL_VERSION,
+                            "version": "fake",
+                        }
+                    })
+                } else {
+                    asked_for_task.lock().unwrap().push(request.clone());
+                    answer(request["params"].clone()).await
+                };
+                response["jsonrpc"] = serde_json::json!("2.0");
+                response["id"] = request["id"].clone();
+                writer
+                    .write_all(format!("{response}\n").as_bytes())
+                    .await
+                    .unwrap();
+            }
+        });
+
+        let beside = socket.parent().unwrap().to_path_buf();
+        let client = marlin_mount_client::Client::connect(
+            &marlin_mount_client::Start {
+                binary: beside.join("none"),
+                socket,
+                root: None,
+                log: beside.join("log"),
+            },
+            |_| {},
+        )
+        .await
+        .unwrap();
+        *super::CLIENT.lock().await = Some(Arc::new(client));
+        asked
     }
 }
 
@@ -649,20 +846,9 @@ mod tests {
         }
     }
 
-    /// Clears the mount table and the helper connection this test is the only one to touch.
-    struct Reset;
-
-    impl Drop for Reset {
-        fn drop(&mut self) {
-            if let Ok(mut client) = super::CLIENT.try_lock() {
-                *client = None;
-            }
-            super::MOUNTS.lock().unwrap().clear();
-        }
-    }
-
     #[tokio::test]
     async fn a_file_in_a_drive_mount_gets_drives_picture_or_its_own_thumbnail() {
+        let _globals = super::testing::GLOBALS.lock().await;
         use std::os::unix::fs::PermissionsExt;
         use std::sync::{Arc, Mutex};
 
@@ -674,7 +860,7 @@ mod tests {
 
         let within = std::time::Duration::from_secs(10);
 
-        let _reset = Reset;
+        let _reset = super::testing::Reset;
         let dir = tempfile::tempdir().unwrap();
         let mnt = dir.path().join("mnt");
         let drive = mnt.join("My Drive");
@@ -862,5 +1048,142 @@ mod tests {
             assert_eq!(request["params"]["size"], 64);
             assert!(Path::new(request["params"]["file"].as_str().unwrap()).is_absolute());
         }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[ignore = "mounts for real: run src-tauri/test-in-docker.sh"]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_paste_inside_a_real_mount_uses_the_remotes_copy() {
+        use std::sync::Arc;
+
+        use marlin_vfs::Provider;
+
+        let _globals = super::testing::GLOBALS.lock().await;
+        let _reset = super::testing::Reset;
+
+        let memory = Arc::new(marlin_vfs::MemoryProvider::new());
+        memory.add_file(&memory.root(), "a.txt", b"aaa");
+        let dir_id = memory.add_folder(&memory.root(), "dir");
+        memory.add_file(&dir_id, "b.txt", b"bbb");
+        let notes = memory.add_file(&memory.root(), "Notes.document.html", b"page");
+        memory.set_read_only(&notes, true);
+        memory.add_folder(&memory.root(), "sub");
+
+        let spool = tempfile::tempdir().unwrap();
+        let vfs = Arc::new(
+            marlin_vfs::Vfs::new(
+                memory.clone(),
+                marlin_vfs::POSIX,
+                marlin_vfs::Options::default(),
+            )
+            .take_writes(marlin_vfs::Spool {
+                folder: spool.path().to_path_buf(),
+                limit: 1024 * 1024 * 1024,
+                stays_local: marlin_fuse::stays_local,
+            })
+            .unwrap(),
+        );
+        tokio::spawn(Arc::clone(&vfs).run_uploads());
+
+        let dir = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(dir.path()).unwrap();
+        let point = root.join("mnt");
+        std::fs::create_dir(&point).unwrap();
+        let mut mount = marlin_fuse::mount(Arc::clone(&vfs), &point).await.unwrap();
+        super::testing::mounted("gdrive", "ana@example.com", &point);
+
+        let vfs_for_helper = Arc::clone(&vfs);
+        let _asked = super::testing::connect_fake_helper(root.join("h.sock"), move |params| -> super::testing::Answer {
+            let vfs = Arc::clone(&vfs_for_helper);
+            Box::pin(async move {
+                let from = params["from"].as_str().unwrap_or("").to_string();
+                let to = params["to"].as_str().unwrap_or("").to_string();
+                match vfs.copy(&from, &to).await {
+                    Ok(marlin_vfs::Copied::To(path)) => {
+                        serde_json::json!({"result": {"copy": "copied", "path": path}})
+                    }
+                    Ok(marlin_vfs::Copied::NotEligible) => {
+                        serde_json::json!({"result": {"copy": "not-eligible"}})
+                    }
+                    Err(error) => {
+                        serde_json::json!({"error": {"code": -1005, "message": error.to_string()}})
+                    }
+                }
+            })
+        })
+        .await;
+
+        let place = |source: std::path::PathBuf, to: std::path::PathBuf, kind| {
+            tokio::task::spawn_blocking(move || {
+                crate::commands::place_local_item(
+                    &source,
+                    crate::commands::Placement::TransferTo(to),
+                    kind,
+                )
+            })
+        };
+
+        let copied = place(
+            point.join("a.txt"),
+            point.join("sub/a.txt"),
+            crate::fs_utils::Transfer::Copy,
+        )
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+        assert_eq!(copied.path, point.join("sub/a.txt"));
+        assert_eq!(std::fs::read(&copied.path).unwrap(), b"aaa");
+        assert_eq!(memory.uploads(), 0);
+
+        let folder = place(
+            point.join("dir"),
+            point.join("sub/dir"),
+            crate::fs_utils::Transfer::Copy,
+        )
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+        assert_eq!(folder.path, point.join("sub/dir"));
+        assert_eq!(std::fs::read(point.join("sub/dir/b.txt")).unwrap(), b"bbb");
+        assert_eq!(memory.uploads(), 0);
+
+        std::fs::write(point.join("new.txt"), b"new").unwrap();
+        let fresh = place(
+            point.join("new.txt"),
+            point.join("sub/new.txt"),
+            crate::fs_utils::Transfer::Copy,
+        )
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+        assert_eq!(std::fs::read(fresh.path).unwrap(), b"new");
+
+        let outside = tempfile::tempdir().unwrap();
+        let moved = place(
+            point.join("Notes.document.html"),
+            outside.path().join("Notes.document.html"),
+            crate::fs_utils::Transfer::Move,
+        )
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+        assert_eq!(moved.links_kept, 1);
+        assert_eq!(std::fs::read(&moved.path).unwrap(), b"page");
+        let listed: Vec<String> = std::fs::read_dir(&point)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        assert!(
+            listed.iter().any(|name| name == "Notes.document.html"),
+            "{listed:?}"
+        );
+        let stored = memory.list(&memory.root()).await.unwrap();
+        assert!(stored.iter().any(|item| item.name == "Notes.document.html"));
+
+        mount.unmount().await.unwrap();
     }
 }
