@@ -833,7 +833,7 @@ enum Arrival {
     CopiedToMove(Copying),
 }
 
-/// Brings `from` to `to` (see `transfer`), and returns how it arrived and where: `to`, or where a mount shows a copy its remote made. On an error `from` is as it was, and nothing is left at `to` unless the error says the partial copy could not be fully removed, or the mount helper's connection closed during a copy, which may still be running.
+/// Brings `from` to `to` (see `transfer`), and returns how it arrived and where: `to`, or where a mount shows a copy its remote made. On an error `from` is as it was. A failed filesystem copy leaves nothing at `to` unless the error says so. After a failed mount copy the caller removes nothing: what is left is what the helper could not remove, which the error says, or an item whose copy got no answer. When the helper's connection closed, the copy may still be running.
 fn arrive(
     from: &Path,
     to: &Path,
@@ -860,21 +860,12 @@ fn arrive(
             MountCopy::Copied(path) => return Ok((Arrival::ProviderCopied, path)),
             MountCopy::NotEligible => {}
             MountCopy::Failed(error) => return Err(format!("Failed to copy {name}: {error}")),
-            MountCopy::FailedPartway(error) => {
-                let err = format!("Failed to copy {name}: {error}");
-                // `to` was free when the copy began, so what is there is the copy's.
-                return Err(
-                    match crate::delete_entry::delete_entry(to)
-                        .err()
-                        .filter(|err| err.kind() != io::ErrorKind::NotFound)
-                    {
-                        Some(removal_error) => format!(
-                            "{err}; the partial copy at {} could not be fully removed: {removal_error}",
-                            to.display()
-                        ),
-                        None => err,
-                    },
-                );
+            // The mount can show the partial copy under another name than `to`, as when Google Drive holds two items with one name.
+            MountCopy::PartialCopyLeft(error) => {
+                return Err(format!(
+                    "Failed to copy {name} to {}: {error}; part of the copy could not be removed",
+                    to.display()
+                ))
             }
         }
     }
@@ -1480,6 +1471,15 @@ pub(crate) fn drive_link_name<'a>(
     in_drive.then_some(parts)
 }
 
+/// Whether an item holds `path`, without following a link: a link whose target is gone holds its name. An error other than "not found" is the caller's error, never a free name.
+pub fn path_taken(path: &Path) -> Result<bool, String> {
+    match fs::symlink_metadata(path) {
+        Ok(_) => Ok(true),
+        Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(false),
+        Err(err) => Err(format!("Failed to read {}: {err}", path.display())),
+    }
+}
+
 /// Generate a unique path for a file in a directory, avoiding collisions.
 ///
 /// If the target path doesn't exist, returns it as-is.
@@ -1493,7 +1493,7 @@ pub(crate) fn drive_link_name<'a>(
 ///
 /// # Returns
 /// * `Ok(PathBuf)` - A unique path that doesn't exist
-/// * `Err(String)` - If unable to allocate a unique name after all attempts
+/// * `Err(String)` - If a name it tries cannot be read (see `path_taken`), or no name is free after all attempts
 pub fn allocate_unique_path(
     dir: &Path,
     desired_name: &str,
@@ -1508,7 +1508,7 @@ pub fn allocate_unique_path(
         .ok_or_else(|| "Invalid file name".to_string())?;
 
     let base = dir.join(desired_name);
-    if fs::symlink_metadata(&base).is_err() {
+    if !path_taken(&base)? {
         return Ok(base);
     }
 
@@ -1541,7 +1541,7 @@ pub fn allocate_unique_path(
             format!("{stem} ({i})")
         };
         let p = dir.join(candidate);
-        if fs::symlink_metadata(&p).is_err() {
+        if !path_taken(&p)? {
             return Ok(p);
         }
     }
@@ -1560,7 +1560,7 @@ pub fn allocate_unique_path(
             format!("{stem}_{nanos}_{counter}")
         };
         let p = dir.join(candidate);
-        if fs::symlink_metadata(&p).is_err() {
+        if !path_taken(&p)? {
             return Ok(p);
         }
     }
@@ -2449,6 +2449,58 @@ mod tests {
         assert_eq!(merged, ["b.txt"]);
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn a_link_whose_target_is_gone_holds_its_name() {
+        let temp = tempfile::tempdir().unwrap();
+        let missing = temp.path().join("missing");
+        assert_eq!(super::path_taken(&missing), Ok(false));
+        let file = temp.path().join("file");
+        std::fs::write(&file, b"file").unwrap();
+        assert_eq!(super::path_taken(&file), Ok(true));
+        let link = temp.path().join("link");
+        std::os::unix::fs::symlink("gone", &link).unwrap();
+        assert_eq!(super::path_taken(&link), Ok(true));
+        // A path through a file cannot be read: that is an error, never a free name.
+        assert!(super::path_taken(&file.join("inside")).is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn keep_both_fails_when_a_name_it_tries_cannot_be_read() {
+        let temp = tempfile::tempdir().unwrap();
+        // The longest name a folder takes, so its numbered form is too long to read.
+        let name = format!("{}.txt", "a".repeat(251));
+        std::fs::write(temp.path().join(&name), b"taken").unwrap();
+
+        let err = super::allocate_unique_path(temp.path(), &name, None).unwrap_err();
+
+        assert!(err.starts_with("Failed to read"), "{err}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_rename_onto_a_name_a_dangling_link_holds_is_taken() {
+        let temp = tempfile::tempdir().unwrap();
+        let source = temp.path().join("source.txt");
+        std::fs::write(&source, b"source").unwrap();
+        let dest = temp.path().join("dest");
+        std::fs::create_dir(&dest).unwrap();
+        std::os::unix::fs::symlink("gone", dest.join("taken")).unwrap();
+
+        let err = crate::commands::local_conflict_placement(
+            &crate::commands::ConflictAction::Rename,
+            Some("taken"),
+            &source,
+            &dest,
+            "source.txt",
+            Transfer::Copy,
+        )
+        .unwrap_err();
+
+        assert!(err.contains("already exists"), "{err}");
+    }
+
     #[cfg(target_os = "macos")]
     #[test]
     fn a_copied_folder_keeps_its_extended_attributes() {
@@ -2754,6 +2806,7 @@ mod tests {
         )
         .unwrap();
         std::fs::write(drive.join("broken.txt"), b"broken").unwrap();
+        std::fs::write(drive.join("stuck.txt"), b"stuck").unwrap();
         std::fs::write(drive.join("taken.txt"), b"taken").unwrap();
         std::fs::write(drive.join("taken copy.txt"), b"theirs").unwrap();
         std::fs::write(drive.join("old.txt"), b"old").unwrap();
@@ -2780,10 +2833,17 @@ mod tests {
                         }
                     }
                     "My Drive/broken.txt" => {
+                        // The folder stands for an item another program put at `to`.
                         let folder = mnt.join(&to);
                         std::fs::create_dir_all(&folder).unwrap();
                         std::fs::write(folder.join("part.txt"), b"part").unwrap();
                         serde_json::json!({"error": {"code": -1014, "message": "timed out"}})
+                    }
+                    "My Drive/stuck.txt" => {
+                        let folder = mnt.join(&to);
+                        std::fs::create_dir_all(&folder).unwrap();
+                        std::fs::write(folder.join("part.txt"), b"part").unwrap();
+                        serde_json::json!({"error": {"code": -1021, "message": "access denied"}})
                     }
                     "My Drive/taken.txt" => {
                         serde_json::json!({"error": {"code": -1020, "message": "taken"}})
@@ -2860,7 +2920,30 @@ mod tests {
         .await
         .unwrap_err();
         assert!(broken.contains("timed out"), "{broken}");
-        assert!(!drive.join("broken copy.txt").exists());
+        assert!(!broken.contains("could not be removed"), "{broken}");
+        // The folder stands for another program's item, so the paste leaves it.
+        assert_eq!(
+            std::fs::read(drive.join("broken copy.txt").join("part.txt")).unwrap(),
+            b"part"
+        );
+
+        let stuck = run(
+            drive.join("stuck.txt"),
+            drive.join("stuck copy.txt"),
+            Transfer::Copy,
+        )
+        .await
+        .unwrap_err();
+        assert!(stuck.contains("access denied"), "{stuck}");
+        assert!(stuck.contains("could not be removed"), "{stuck}");
+        assert!(
+            stuck.contains(&drive.join("stuck copy.txt").display().to_string()),
+            "{stuck}"
+        );
+        assert_eq!(
+            std::fs::read(drive.join("stuck copy.txt").join("part.txt")).unwrap(),
+            b"part"
+        );
 
         let taken = run(
             drive.join("taken.txt"),
@@ -2938,6 +3021,7 @@ mod tests {
                 "My Drive/Notes.document.html",
                 "My Drive/Notes.document.html",
                 "My Drive/broken.txt",
+                "My Drive/stuck.txt",
                 "My Drive/taken.txt",
                 "My Drive/old.txt",
                 "My Drive/Notes.document.html",
@@ -2948,25 +3032,26 @@ mod tests {
             .map(|request| request["params"]["to"].as_str().unwrap())
             .collect();
         assert_eq!(
-            &tos[..6],
+            &tos[..7],
             [
                 "My Drive/eligible copy.txt",
                 "My Drive/local copy.txt",
                 "My Drive/Notes (2).document.html",
                 "My Drive/Notes.document (2).html",
                 "My Drive/broken copy.txt",
+                "My Drive/stuck copy.txt",
                 "My Drive/taken copy.txt",
             ]
         );
         assert!(
-            tos[6].starts_with("My Drive/.marlin-replace-"),
-            "{}",
-            tos[6]
-        );
-        assert!(
-            tos[7].starts_with("My Drive/B/.marlin-replace-") && tos[7].ends_with(".document.html"),
+            tos[7].starts_with("My Drive/.marlin-replace-"),
             "{}",
             tos[7]
+        );
+        assert!(
+            tos[8].starts_with("My Drive/B/.marlin-replace-") && tos[8].ends_with(".document.html"),
+            "{}",
+            tos[8]
         );
         for request in requests.iter() {
             assert_eq!(request["method"], "copy");

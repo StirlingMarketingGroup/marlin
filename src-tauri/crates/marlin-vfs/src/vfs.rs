@@ -48,6 +48,24 @@ pub enum Copied {
     NotEligible,
 }
 
+/// Why [`Vfs::copy`] failed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CopyFailed {
+    /// The error that stopped the copy.
+    pub error: VfsError,
+    /// The copy could not remove everything it made, so part of it can be left.
+    pub left_part: bool,
+}
+
+impl From<VfsError> for CopyFailed {
+    fn from(error: VfsError) -> Self {
+        Self {
+            error,
+            left_part: false,
+        }
+    }
+}
+
 /// What [`Vfs::thumbnail`] found for the item at a path.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Thumbnailed {
@@ -1140,8 +1158,8 @@ impl Vfs {
 
     /// Copies the item at `from` to `to` with the provider's own copy, so no bytes pass through this computer. Both are paths read as [`Self::identify`] reads a path, and `to` ends with the copy's name. A folder copies as a new folder and a provider copy of each file inside it, at every depth. One place decides, before anything changes, whether the copy may use the provider's copy, and answers [`Copied::NotEligible`] when it may not: the provider has no copy, the mount takes no writes, the copy's name stays on this computer, the destination takes no new item there, or a file has bytes the remote does not have or is only in the spool. The destination is checked first, so a copy that may not go there lists nothing of the source. A new file inside a folder whose name stays on this computer is left out: it never reaches the remote, and it is gone after an unmount (decision 0005, choice 14). An item already holding the name is [`VfsError::Conflict`].
     ///
-    /// Which items are copied, and under which names, is fixed when they are listed, before anything is made, so a folder copied into itself copies what it held before. Each file copies the bytes the remote has when the provider copies it: a file edited after it was listed copies them, as a filesystem copy that read it just before the edit would. Each item is made under the changes lock, one at a time, so a long copy never holds up the mount's other changes for its whole length. A copy that fails partway leaves what it made at `to`, and the caller removes it, as it removes a partial filesystem copy.
-    pub async fn copy(&self, from: &str, to: &str) -> Result<Copied, VfsError> {
+    /// Which items are copied, and under which names, is fixed when they are listed, before anything is made, so a folder copied into itself copies what it held before. Each file copies the bytes the remote has when the provider copies it: a file edited after it was listed copies them, as a filesystem copy that read it just before the edit would. Each item is made under the changes lock, one at a time, so a long copy never holds up the mount's other changes for its whole length. A copy that fails partway removes what it made, by item ID and newest first, before it answers, so the caller removes nothing. An item already gone counts as removed. A folder that still holds an item stays, and so does a file with bytes in the spool, from an edit through the mount since the copy made it. Any other failed removal stops the removing with the older items still there: [`CopyFailed::left_part`] says so. An item whose make call got no answer stays too, because nothing tells it from another program's.
+    pub async fn copy(&self, from: &str, to: &str) -> Result<Copied, CopyFailed> {
         if !self.provider.can_copy() || !self.writable() {
             return Ok(Copied::NotEligible);
         }
@@ -1162,7 +1180,7 @@ impl Vfs {
                 let entry = self.lookup(folder_node, step).await?;
                 walked.nodes.push(entry.node);
                 if entry.attributes.kind != Kind::Folder {
-                    return Err(VfsError::NotAFolder);
+                    return Err(VfsError::NotAFolder.into());
                 }
                 folder_node = entry.node;
             }
@@ -1174,10 +1192,10 @@ impl Vfs {
             Err(VfsError::AccessDenied | VfsError::NotSupported) => {
                 return Ok(Copied::NotEligible);
             }
-            Err(error) => return Err(error),
+            Err(error) => return Err(error.into()),
         }
         if self.find(&folder, to_name).await?.1.is_some() {
-            return Err(VfsError::Conflict);
+            return Err(VfsError::Conflict.into());
         }
 
         let Some((id, kind)) = self.item_at(from).await? else {
@@ -1222,29 +1240,61 @@ impl Vfs {
         }
 
         let mut made: Vec<ItemId> = Vec::with_capacity(plan.len());
-        for planned in &plan {
-            let _changes = self.lock_changes().await?;
-            let parent = match planned.folder {
-                Some(at) => made[at].clone(),
-                // Another change can take the name while the source is listed. Under the lock the make runs in, nothing can take it after this.
-                None => {
-                    if self.find(&folder, to_name).await?.1.is_some() {
-                        return Err(VfsError::Conflict);
+        // A failure here is this copy's to undo (#795). `made` holds only items whose make call answered, so an item the remote made without an answer stays: nothing else can tell it from another program's.
+        if let Err(error) = async {
+            for planned in &plan {
+                let _changes = self.lock_changes().await?;
+                let parent = match planned.folder {
+                    Some(at) => made[at].clone(),
+                    // Another change can take the name while the source is listed. Under the lock the make runs in, nothing can take it after this.
+                    None => {
+                        if self.find(&folder, to_name).await?.1.is_some() {
+                            return Err(VfsError::Conflict);
+                        }
+                        folder.clone()
                     }
-                    folder.clone()
+                };
+                let (item, _) = match planned.kind {
+                    Kind::Folder => {
+                        self.make_item(&parent, self.provider.create_folder(&parent, &planned.name))
+                            .await?
+                    }
+                    Kind::File => {
+                        let work = self.provider.copy_file(&planned.id, &parent, &planned.name);
+                        self.make_item(&parent, work).await?
+                    }
+                };
+                made.push(item.id);
+            }
+            Ok(())
+        }
+        .await
+        {
+            // Newest first: the plan puts a folder before its items, so each folder goes after what it holds.
+            let mut left_part = false;
+            for at in (0..made.len()).rev() {
+                let parent = plan[at].folder.map_or(&folder, |index| &made[index]);
+                let Ok(_changes) = self.lock_changes().await else {
+                    left_part = true;
+                    break;
+                };
+                // A file edited through the mount since the copy made it holds bytes only this computer has. It stays.
+                if has_unsent_bytes(&self.state.lock().unwrap(), &made[at]) {
+                    left_part = true;
+                    continue;
                 }
-            };
-            let (item, _) = match planned.kind {
-                Kind::Folder => {
-                    self.make_item(&parent, self.provider.create_folder(&parent, &planned.name))
-                        .await?
+                match self.remove_item(parent, made[at].clone()).await {
+                    Ok(()) | Err(VfsError::NotFound) => {}
+                    // The folder still holds an item. It stays, and so do the folders above it.
+                    Err(VfsError::NotEmpty) => left_part = true,
+                    // The rest would most likely fail the same way, or each wait out the call limit.
+                    Err(_) => {
+                        left_part = true;
+                        break;
+                    }
                 }
-                Kind::File => {
-                    let work = self.provider.copy_file(&planned.id, &parent, &planned.name);
-                    self.make_item(&parent, work).await?
-                }
-            };
-            made.push(item.id);
+            }
+            return Err(CopyFailed { error, left_part });
         }
         let shown = self
             .held_listing(&folder)
@@ -1313,17 +1363,22 @@ impl Vfs {
             }
             Holder::Item(item) => item,
         };
+        self.remove_item(&parent_item, item.id).await
+    }
+
+    /// Removes the remote item `id` from the folder `parent`. The caller holds the changes lock. A folder that holds a new file is [`VfsError::NotEmpty`].
+    async fn remove_item(&self, parent: &ItemId, id: ItemId) -> Result<(), VfsError> {
         {
             let mut state = self.state.lock().unwrap();
             // The remote does not know the new files in a folder, so it would remove the folder and lose them.
-            if state.new_files.contains_key(&item.id) {
+            if state.new_files.contains_key(&id) {
                 return Err(VfsError::NotEmpty);
             }
             // A replace that answered after the remove would find the item gone and make it again. The file is not tried again while the remove can still be running: the call time limit bounds it.
             if let Some(spool_id) =
                 state
                     .by_item
-                    .get(&item.id)
+                    .get(&id)
                     .and_then(|node| match state.nodes[node].bytes {
                         Bytes::Spooled(spool_id) => Some(spool_id),
                         _ => None,
@@ -1340,16 +1395,15 @@ impl Vfs {
         }
         let unsettled = Unsettled {
             vfs: self,
-            folders: vec![parent_item.clone()],
+            folders: vec![parent.clone()],
             settled: false,
         };
-        self.call(self.provider.remove(&item.id, &parent_item))
-            .await?;
+        self.call(self.provider.remove(&id, parent)).await?;
         let mut state = unsettled.confirmed();
-        change_listing(&mut state, &self.rules, &parent_item, |remote| {
-            remote.retain(|listed| listed.id != item.id)
+        change_listing(&mut state, &self.rules, parent, |remote| {
+            remote.retain(|listed| listed.id != id)
         });
-        self.mark_removed(&mut state, item.id);
+        self.mark_removed(&mut state, id);
         Ok(())
     }
 

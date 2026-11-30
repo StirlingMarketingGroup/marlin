@@ -37,6 +37,11 @@ struct Inner {
     /// A byte call changes the tree, then never answers.
     lose_answers: bool,
     largest_read: u32,
+    /// [`Provider::copy_file`] of this id fails with the error. Every other call answers as usual.
+    fail_copy: Option<(ItemId, VfsError)>,
+    /// [`Provider::remove`] fails with this error. Every other call answers as usual.
+    fail_remove: Option<VfsError>,
+    removes: usize,
 }
 
 /// A provider that keeps its tree in memory, for tests.
@@ -109,6 +114,9 @@ impl MemoryProvider {
                 may_add_asks: 0,
                 lose_answers: false,
                 largest_read: 0,
+                fail_copy: None,
+                fail_remove: None,
+                removes: 0,
             }),
         }
     }
@@ -257,6 +265,21 @@ impl MemoryProvider {
     /// While set, every provider call fails with this error.
     pub fn fail_with(&self, error: Option<VfsError>) {
         self.inner.lock().unwrap().error = error;
+    }
+
+    /// While set, [`Provider::copy_file`] of the file `id` fails with this error. Every other call answers as usual.
+    pub fn fail_copies_of(&self, id: &ItemId, error: Option<VfsError>) {
+        self.inner.lock().unwrap().fail_copy = error.map(|error| (id.clone(), error));
+    }
+
+    /// While set, [`Provider::remove`] fails with this error. Every other call answers as usual.
+    pub fn fail_removes_with(&self, error: Option<VfsError>) {
+        self.inner.lock().unwrap().fail_remove = error;
+    }
+
+    /// How many [`Provider::remove`] calls reached the tree, those [`Self::fail_removes_with`] failed included.
+    pub fn removes(&self) -> usize {
+        self.inner.lock().unwrap().removes
     }
 
     /// How many provider calls are running right now.
@@ -555,6 +578,11 @@ impl Provider for MemoryProvider {
 
     async fn copy_file(&self, id: &ItemId, to: &ItemId, name: &str) -> Result<Item, VfsError> {
         self.answer(|inner| {
+            if let Some((failed, error)) = &inner.fail_copy {
+                if failed == id {
+                    return Err(error.clone());
+                }
+            }
             let contents = {
                 let source = find(&inner.stored, id)?;
                 if source.item.attributes.kind != Kind::File {
@@ -586,6 +614,10 @@ impl Provider for MemoryProvider {
 
     async fn remove(&self, id: &ItemId, parent: &ItemId) -> Result<(), VfsError> {
         self.answer(|inner| {
+            inner.removes += 1;
+            if let Some(error) = inner.fail_remove.clone() {
+                return Err(error);
+            }
             if find(&inner.stored, id)?.parent.as_ref() != Some(parent) {
                 return Err(VfsError::NotFound);
             }

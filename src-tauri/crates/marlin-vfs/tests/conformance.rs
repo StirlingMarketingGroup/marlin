@@ -4,8 +4,8 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, UNIX_EPOCH};
 
 use marlin_vfs::{
-    finder_files, Access, Attributes, Copied, IfExists, Item, ItemId, Kind, MemoryProvider, NodeId,
-    Options, Provider, Space, Spool, UnsentState, Vfs, VfsError, POSIX,
+    finder_files, Access, Attributes, Copied, CopyFailed, IfExists, Item, ItemId, Kind,
+    MemoryProvider, NodeId, Options, Provider, Space, Spool, UnsentState, Vfs, VfsError, POSIX,
 };
 
 fn never_local(_name: &str) -> bool {
@@ -134,6 +134,29 @@ fn settle() -> Duration {
 
 async fn root_items(provider: &MemoryProvider) -> Vec<Item> {
     provider.list(&provider.root()).await.unwrap()
+}
+
+/// Every remote item as `(path, bytes)`. A folder's bytes are empty. The order is sorted, so a copy that changes nothing compares equal.
+async fn remote_tree(provider: &MemoryProvider) -> Vec<(String, Vec<u8>)> {
+    let mut found = Vec::new();
+    let mut pending = vec![(provider.root(), String::new())];
+    while let Some((folder, prefix)) = pending.pop() {
+        for item in provider.list(&folder).await.unwrap() {
+            let path = if prefix.is_empty() {
+                item.name.clone()
+            } else {
+                format!("{prefix}/{}", item.name)
+            };
+            if item.attributes.kind == Kind::Folder {
+                found.push((path.clone(), Vec::new()));
+                pending.push((item.id, path));
+            } else {
+                found.push((path, provider.contents(&item.id)));
+            }
+        }
+    }
+    found.sort();
+    found
 }
 
 #[tokio::test]
@@ -5509,4 +5532,358 @@ async fn a_copy_is_of_the_remote_as_its_items_were_listed() {
         .unwrap();
     let children = provider.list(&copied.id).await.unwrap();
     assert_eq!(provider.contents(&children[0].id), b"old");
+}
+
+#[tokio::test]
+async fn a_copy_that_fails_partway_removes_what_it_made() {
+    let (provider, vfs, _dir) = spooled_mount(Options::default(), 1024 * 1024, never_local);
+    let album = provider.add_folder(&provider.root(), "Album");
+    provider.add_file(&album, "a.jpg", b"aaa");
+    let sub = provider.add_folder(&album, "Sub");
+    provider.add_file(&sub, "b.jpg", b"bbb");
+    let c_id = provider.add_file(&sub, "c.jpg", b"ccc");
+    let before = remote_tree(&provider).await;
+    provider.fail_copies_of(&c_id, Some(VfsError::AccessDenied));
+
+    assert_eq!(
+        vfs.copy("Album", "Album copy").await.unwrap_err(),
+        CopyFailed {
+            error: VfsError::AccessDenied,
+            left_part: false,
+        }
+    );
+    assert_eq!(remote_tree(&provider).await, before);
+    let calls = provider.calls();
+    assert_eq!(
+        vfs.lookup(Vfs::ROOT, "Album copy").await.unwrap_err(),
+        VfsError::NotFound
+    );
+    assert_eq!(provider.calls(), calls);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_failed_copy_keeps_an_item_another_program_gives_the_same_name() {
+    let (provider, vfs, _dir) = spooled_mount(Options::default(), 1024 * 1024, never_local);
+    let album = provider.add_folder(&provider.root(), "Album");
+    provider.add_file(&album, "a.jpg", b"aaa");
+    let b_id = provider.add_file(&album, "b.jpg", b"bbb");
+    // The copy plans from what the core holds, so its first provider call makes the new folder.
+    let entry = vfs.lookup(Vfs::ROOT, "Album").await.unwrap();
+    vfs.lookup(entry.node, "a.jpg").await.unwrap();
+    vfs.attributes(Vfs::ROOT).await.unwrap();
+    provider.fail_copies_of(&b_id, Some(VfsError::AccessDenied));
+    provider.set_delay(Duration::from_secs(1));
+    let copying = tokio::spawn({
+        let vfs = Arc::clone(&vfs);
+        async move { vfs.copy("Album", "Album copy").await }
+    });
+    until_in_flight(&provider, 1).await;
+    // Google Drive takes a second item with the copy's name.
+    provider.add_file(&provider.root(), "Album copy", b"theirs");
+
+    assert_eq!(
+        copying.await.unwrap().unwrap_err(),
+        CopyFailed {
+            error: VfsError::AccessDenied,
+            left_part: false,
+        }
+    );
+    assert_eq!(
+        remote_tree(&provider).await,
+        vec![
+            ("Album".into(), Vec::new()),
+            ("Album copy".into(), b"theirs".to_vec()),
+            ("Album/a.jpg".into(), b"aaa".to_vec()),
+            ("Album/b.jpg".into(), b"bbb".to_vec()),
+        ]
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_failed_copy_keeps_a_folder_another_program_put_an_item_in() {
+    let (provider, vfs, _dir) = spooled_mount(Options::default(), 1024 * 1024, never_local);
+    let album = provider.add_folder(&provider.root(), "Album");
+    provider.add_file(&album, "a.jpg", b"aaa");
+    let b_id = provider.add_file(&album, "b.jpg", b"bbb");
+    // The copy plans from what the core holds, so its first provider call makes the new folder.
+    let entry = vfs.lookup(Vfs::ROOT, "Album").await.unwrap();
+    vfs.lookup(entry.node, "a.jpg").await.unwrap();
+    vfs.attributes(Vfs::ROOT).await.unwrap();
+    provider.fail_copies_of(&b_id, Some(VfsError::AccessDenied));
+    provider.set_delay(Duration::from_secs(1));
+    let copying = tokio::spawn({
+        let vfs = Arc::clone(&vfs);
+        async move { vfs.copy("Album", "Album copy").await }
+    });
+    until_in_flight(&provider, 1).await;
+    let copy_folder = root_items(&provider)
+        .await
+        .into_iter()
+        .find(|item| item.name == "Album copy")
+        .expect("the copy's folder");
+    provider.add_file(&copy_folder.id, "theirs.txt", b"inside");
+
+    assert_eq!(
+        copying.await.unwrap().unwrap_err(),
+        CopyFailed {
+            error: VfsError::AccessDenied,
+            left_part: true,
+        }
+    );
+    // The copy's own `a.jpg` is gone, and the folder stays for the other program's file.
+    assert_eq!(
+        remote_tree(&provider).await,
+        vec![
+            ("Album".into(), Vec::new()),
+            ("Album copy".into(), Vec::new()),
+            ("Album copy/theirs.txt".into(), b"inside".to_vec()),
+            ("Album/a.jpg".into(), b"aaa".to_vec()),
+            ("Album/b.jpg".into(), b"bbb".to_vec()),
+        ]
+    );
+}
+
+#[tokio::test]
+async fn a_copy_that_cannot_remove_what_it_made_says_part_is_left() {
+    let (provider, vfs, _dir) = spooled_mount(Options::default(), 1024 * 1024, never_local);
+    let album = provider.add_folder(&provider.root(), "Album");
+    provider.add_file(&album, "a.jpg", b"aaa");
+    let b_id = provider.add_file(&album, "b.jpg", b"bbb");
+    provider.fail_copies_of(&b_id, Some(VfsError::AccessDenied));
+    provider.fail_removes_with(Some(VfsError::Offline));
+
+    assert_eq!(
+        vfs.copy("Album", "Album copy").await.unwrap_err(),
+        CopyFailed {
+            error: VfsError::AccessDenied,
+            left_part: true,
+        }
+    );
+    // The first failed removal stops the rest.
+    assert_eq!(provider.removes(), 1);
+    assert_eq!(
+        remote_tree(&provider).await,
+        vec![
+            ("Album".into(), Vec::new()),
+            ("Album copy".into(), Vec::new()),
+            ("Album copy/a.jpg".into(), b"aaa".to_vec()),
+            ("Album/a.jpg".into(), b"aaa".to_vec()),
+            ("Album/b.jpg".into(), b"bbb".to_vec()),
+        ]
+    );
+}
+
+#[tokio::test]
+async fn a_copy_counts_an_item_already_gone_as_removed() {
+    let (provider, vfs, _dir) = spooled_mount(Options::default(), 1024 * 1024, never_local);
+    let album = provider.add_folder(&provider.root(), "Album");
+    provider.add_file(&album, "a.jpg", b"aaa");
+    let b_id = provider.add_file(&album, "b.jpg", b"bbb");
+    provider.fail_copies_of(&b_id, Some(VfsError::AccessDenied));
+    provider.fail_removes_with(Some(VfsError::NotFound));
+
+    assert_eq!(
+        vfs.copy("Album", "Album copy").await.unwrap_err(),
+        CopyFailed {
+            error: VfsError::AccessDenied,
+            left_part: false,
+        }
+    );
+    // Both items the copy made were asked for: `NotFound` does not stop the removing.
+    assert_eq!(provider.removes(), 2);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_copy_whose_make_got_no_answer_leaves_that_item() {
+    let options = Options {
+        call_timeout: Duration::from_secs(1),
+        ..Options::default()
+    };
+    let (provider, vfs, _dir) = spooled_mount(options, 1024 * 1024, never_local);
+    provider.add_file(&provider.root(), "a.txt", b"aaa");
+    vfs.lookup(Vfs::ROOT, "a.txt").await.unwrap();
+    vfs.attributes(Vfs::ROOT).await.unwrap();
+    // The copy's only provider call is the file's copy. The provider makes it when the call starts, and answers after the core has stopped waiting.
+    provider.set_delay(Duration::from_secs(2));
+
+    assert_eq!(
+        vfs.copy("a.txt", "a copy.txt").await.unwrap_err(),
+        CopyFailed {
+            error: VfsError::TimedOut,
+            left_part: false,
+        }
+    );
+    assert_eq!(provider.removes(), 0);
+    provider.set_delay(Duration::ZERO);
+    assert_eq!(
+        remote_tree(&provider).await,
+        vec![
+            ("a copy.txt".into(), b"aaa".to_vec()),
+            ("a.txt".into(), b"aaa".to_vec()),
+        ]
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_failed_copy_keeps_a_file_edited_through_the_mount() {
+    let options = Options {
+        listing_ttl: Duration::from_secs(3600),
+        ..Options::default()
+    };
+    let (provider, vfs, _dir) = spooled_mount(options, 1024 * 1024, never_local);
+    let album = provider.add_folder(&provider.root(), "Album");
+    provider.add_file(&album, "a.jpg", b"aaa");
+    for name in ["b.jpg", "c.jpg", "d.jpg"] {
+        provider.add_file(&album, name, name.as_bytes());
+    }
+    let e_id = provider.add_file(&album, "e.jpg", b"eee");
+    // The copy plans from what the core holds, so its first provider call makes the new folder.
+    let entry = vfs.lookup(Vfs::ROOT, "Album").await.unwrap();
+    vfs.lookup(entry.node, "a.jpg").await.unwrap();
+    vfs.attributes(Vfs::ROOT).await.unwrap();
+    provider.fail_copies_of(&e_id, Some(VfsError::AccessDenied));
+    // Each call takes a second, so the copy of `e.jpg` fails five seconds in: time enough to write into the copy first.
+    provider.set_delay(Duration::from_secs(1));
+    let copying = tokio::spawn({
+        let vfs = Arc::clone(&vfs);
+        async move { vfs.copy("Album", "Album copy").await }
+    });
+    // The folder is made, and the copy of `a.jpg` has started.
+    advance(Duration::from_millis(1500)).await;
+    let folder = vfs.lookup(Vfs::ROOT, "Album copy").await.unwrap();
+    let copied = vfs.lookup(folder.node, "a.jpg").await.unwrap();
+    let handle = vfs.open(copied.node, Access::Write).await.unwrap();
+    vfs.truncate(copied.node, 0).await.unwrap();
+    vfs.write(handle, 0, b"edited".to_vec()).await.unwrap();
+    vfs.release(handle);
+
+    assert_eq!(
+        copying.await.unwrap().unwrap_err(),
+        CopyFailed {
+            error: VfsError::AccessDenied,
+            left_part: true,
+        }
+    );
+    provider.set_delay(Duration::ZERO);
+    // The copies of `b.jpg` to `d.jpg` are gone. The edited file stays, and so does the folder that holds it.
+    assert_eq!(
+        remote_tree(&provider).await,
+        vec![
+            ("Album".into(), Vec::new()),
+            ("Album copy".into(), Vec::new()),
+            ("Album copy/a.jpg".into(), b"aaa".to_vec()),
+            ("Album/a.jpg".into(), b"aaa".to_vec()),
+            ("Album/b.jpg".into(), b"b.jpg".to_vec()),
+            ("Album/c.jpg".into(), b"c.jpg".to_vec()),
+            ("Album/d.jpg".into(), b"d.jpg".to_vec()),
+            ("Album/e.jpg".into(), b"eee".to_vec()),
+        ]
+    );
+    let handle = vfs.open(copied.node, Access::Read).await.unwrap();
+    assert_eq!(vfs.read(handle, 0, 64).await.unwrap(), b"edited");
+    vfs.release(handle);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_failed_copy_keeps_a_folder_that_holds_a_new_file() {
+    let options = Options {
+        listing_ttl: Duration::from_secs(3600),
+        ..Options::default()
+    };
+    let (provider, vfs, _dir) = spooled_mount(options, 1024 * 1024, never_local);
+    let album = provider.add_folder(&provider.root(), "Album");
+    provider.add_file(&album, "a.jpg", b"aaa");
+    for name in ["b.jpg", "c.jpg", "d.jpg"] {
+        provider.add_file(&album, name, name.as_bytes());
+    }
+    let e_id = provider.add_file(&album, "e.jpg", b"eee");
+    // The copy plans from what the core holds, so its first provider call makes the new folder.
+    let entry = vfs.lookup(Vfs::ROOT, "Album").await.unwrap();
+    vfs.lookup(entry.node, "a.jpg").await.unwrap();
+    vfs.attributes(Vfs::ROOT).await.unwrap();
+    provider.fail_copies_of(&e_id, Some(VfsError::AccessDenied));
+    // Each call takes a second, so the copy of `e.jpg` fails five seconds in: time enough to write into the copy first.
+    provider.set_delay(Duration::from_secs(1));
+    let copying = tokio::spawn({
+        let vfs = Arc::clone(&vfs);
+        async move { vfs.copy("Album", "Album copy").await }
+    });
+    // The folder is made, and the copy of `a.jpg` has started.
+    advance(Duration::from_millis(1500)).await;
+    let folder = vfs.lookup(Vfs::ROOT, "Album copy").await.unwrap();
+    let (_, handle) = vfs
+        .create(folder.node, "notes.txt", Access::Write)
+        .await
+        .unwrap();
+    vfs.write(handle, 0, b"notes".to_vec()).await.unwrap();
+    vfs.release(handle);
+
+    assert_eq!(
+        copying.await.unwrap().unwrap_err(),
+        CopyFailed {
+            error: VfsError::AccessDenied,
+            left_part: true,
+        }
+    );
+    provider.set_delay(Duration::ZERO);
+    // Every copied file is gone. The folder stays: the new file is only on this computer, so the remote would remove the folder and lose it.
+    assert_eq!(
+        remote_tree(&provider).await,
+        vec![
+            ("Album".into(), Vec::new()),
+            ("Album copy".into(), Vec::new()),
+            ("Album/a.jpg".into(), b"aaa".to_vec()),
+            ("Album/b.jpg".into(), b"b.jpg".to_vec()),
+            ("Album/c.jpg".into(), b"c.jpg".to_vec()),
+            ("Album/d.jpg".into(), b"d.jpg".to_vec()),
+            ("Album/e.jpg".into(), b"eee".to_vec()),
+        ]
+    );
+    let notes = vfs.lookup(folder.node, "notes.txt").await.unwrap();
+    let handle = vfs.open(notes.node, Access::Read).await.unwrap();
+    assert_eq!(vfs.read(handle, 0, 64).await.unwrap(), b"notes");
+    vfs.release(handle);
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_unanswered_make_inside_the_copy_keeps_its_folder() {
+    let options = Options {
+        call_timeout: Duration::from_secs(1),
+        ..Options::default()
+    };
+    let (provider, vfs, _dir) = spooled_mount(options, 1024 * 1024, never_local);
+    let album = provider.add_folder(&provider.root(), "Album");
+    provider.add_file(&album, "a.jpg", b"aaa");
+    // The copy plans from what the core holds, so its first provider call makes the new folder.
+    let entry = vfs.lookup(Vfs::ROOT, "Album").await.unwrap();
+    vfs.lookup(entry.node, "a.jpg").await.unwrap();
+    vfs.attributes(Vfs::ROOT).await.unwrap();
+    provider.set_delay(Duration::from_millis(500));
+    let calls = provider.calls();
+    let copying = tokio::spawn({
+        let vfs = Arc::clone(&vfs);
+        async move { vfs.copy("Album", "Album copy").await }
+    });
+    yield_until("the copy makes its folder", || provider.calls() > calls).await;
+    // The copy of `a.jpg` is made when its call starts, and answers after the call limit.
+    provider.set_delay(Duration::from_secs(2));
+    advance(Duration::from_millis(600)).await;
+    provider.set_delay(Duration::ZERO);
+
+    assert_eq!(
+        copying.await.unwrap().unwrap_err(),
+        CopyFailed {
+            error: VfsError::TimedOut,
+            left_part: true,
+        }
+    );
+    assert_eq!(
+        remote_tree(&provider).await,
+        vec![
+            ("Album".into(), Vec::new()),
+            ("Album copy".into(), Vec::new()),
+            ("Album copy/a.jpg".into(), b"aaa".to_vec()),
+            ("Album/a.jpg".into(), b"aaa".to_vec()),
+        ]
+    );
 }

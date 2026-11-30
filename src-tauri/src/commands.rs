@@ -33,8 +33,8 @@ use walkdir::WalkDir;
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
 
 use crate::fs_utils::{
-    self, allocate_unique_path, delete_file_or_directory, expand_path, read_directory_streaming,
-    resolve_symlink_parent, DiskUsage, FileItem, SymlinkResolution,
+    self, allocate_unique_path, delete_file_or_directory, expand_path, path_taken,
+    read_directory_streaming, resolve_symlink_parent, DiskUsage, FileItem, SymlinkResolution,
 };
 use crate::fs_watcher;
 use crate::locations::gdrive::provider::{
@@ -2794,60 +2794,64 @@ pub async fn paste_items_to_location(
                         .is_some_and(|(candidate, source)| candidate == source)
                     {
                         Ok(Placement::Skip)
-                    } else if candidate.exists() {
-                        // Conflict detected — resolve it
-                        let (action, custom_name) = if let Some(ref stored) = apply_to_all_action {
-                            (stored.clone(), None)
-                        } else {
-                            conflict_index += 1;
-                            let remaining = total_items.saturating_sub(completed + 1);
-                            let source_info = build_local_conflict_info(&source_path)?;
-                            let dest_info = build_local_conflict_info(&candidate)?;
-                            match ask_user_about_conflict(
-                                &app,
-                                source_info,
-                                dest_info,
-                                conflict_index,
-                                remaining,
-                                operation_str,
-                            )
-                            .await
-                            {
-                                Ok(resolution) => {
-                                    let a = resolution.action.clone();
-                                    let cn = resolution.custom_name.clone();
-                                    if resolution.apply_to_all {
-                                        apply_to_all_action = Some(resolution.action);
-                                    }
-                                    (a, cn)
-                                }
-                                Err(e) if e == "CONFLICT_CANCELLED" => {
-                                    cancelled = true;
-                                    skipped_count += 1;
-                                    completed += 1;
-                                    emit_clipboard_progress_item(
-                                        &app,
-                                        None,
-                                        completed,
-                                        total_items,
-                                        None,
-                                    );
-                                    continue;
-                                }
-                                Err(e) => return Err(e),
-                            }
-                        };
-
-                        local_conflict_placement(
-                            &action,
-                            custom_name.as_deref(),
-                            &source_path,
-                            dest_dir,
-                            &name,
-                            kind,
-                        )
                     } else {
-                        Ok(Placement::TransferTo(candidate))
+                        match path_taken(&candidate) {
+                            Err(err) => Err(err),
+                            Ok(false) => Ok(Placement::TransferTo(candidate)),
+                            Ok(true) => {
+                                // Conflict detected — resolve it
+                                let (action, custom_name) = if let Some(ref stored) = apply_to_all_action {
+                                    (stored.clone(), None)
+                                } else {
+                                    conflict_index += 1;
+                                    let remaining = total_items.saturating_sub(completed + 1);
+                                    let source_info = build_local_conflict_info(&source_path)?;
+                                    let dest_info = build_local_conflict_info(&candidate)?;
+                                    match ask_user_about_conflict(
+                                        &app,
+                                        source_info,
+                                        dest_info,
+                                        conflict_index,
+                                        remaining,
+                                        operation_str,
+                                    )
+                                    .await
+                                    {
+                                        Ok(resolution) => {
+                                            let a = resolution.action.clone();
+                                            let cn = resolution.custom_name.clone();
+                                            if resolution.apply_to_all {
+                                                apply_to_all_action = Some(resolution.action);
+                                            }
+                                            (a, cn)
+                                        }
+                                        Err(e) if e == "CONFLICT_CANCELLED" => {
+                                            cancelled = true;
+                                            skipped_count += 1;
+                                            completed += 1;
+                                            emit_clipboard_progress_item(
+                                                &app,
+                                                None,
+                                                completed,
+                                                total_items,
+                                                None,
+                                            );
+                                            continue;
+                                        }
+                                        Err(e) => return Err(e),
+                                    }
+                                };
+
+                                local_conflict_placement(
+                                    &action,
+                                    custom_name.as_deref(),
+                                    &source_path,
+                                    dest_dir,
+                                    &name,
+                                    kind,
+                                )
+                            }
+                        }
                     };
                     match placement {
                         Ok(placement) => tokio::task::spawn_blocking(move || {
@@ -3110,39 +3114,67 @@ pub async fn paste_items_to_location(
                     let temp_path = download_file_to_temp(email, &file_id, &name).await?;
 
                     let candidate = dest_dir.join(&name);
-                    let op_result = if candidate.exists() {
-                        // Conflict
-                        let (action, custom_name) = if let Some(ref stored) = apply_to_all_action {
-                            (stored.clone(), None)
-                        } else {
-                            conflict_index += 1;
-                            let remaining = total_items.saturating_sub(completed + 1);
-                            let mut source_info = build_local_conflict_info(Path::new(&temp_path))?;
-                            // Override temp filename/path with real Google Drive name
-                            source_info.name = name.clone();
-                            source_info.path = source_location.raw().to_string();
-                            let dest_info = build_local_conflict_info(&candidate)?;
-                            match ask_user_about_conflict(
-                                &app,
-                                source_info,
-                                dest_info,
-                                conflict_index,
-                                remaining,
-                                operation_str,
-                            )
-                            .await
-                            {
-                                Ok(res) => {
-                                    let a = res.action.clone();
-                                    let cn = res.custom_name.clone();
-                                    if res.apply_to_all {
-                                        apply_to_all_action = Some(res.action);
+                    let op_result = match path_taken(&candidate) {
+                        Err(err) => Err(err),
+                        Ok(false) => crate::fs_utils::transfer(
+                            Path::new(&temp_path),
+                            &candidate,
+                            crate::fs_utils::Transfer::Copy,
+                        )
+                        .map(|_| Some(candidate.to_string_lossy().to_string())),
+                        Ok(true) => {
+                            // Conflict
+                            let (action, custom_name) = if let Some(ref stored) = apply_to_all_action {
+                                (stored.clone(), None)
+                            } else {
+                                conflict_index += 1;
+                                let remaining = total_items.saturating_sub(completed + 1);
+                                let mut source_info = build_local_conflict_info(Path::new(&temp_path))?;
+                                // Override temp filename/path with real Google Drive name
+                                source_info.name = name.clone();
+                                source_info.path = source_location.raw().to_string();
+                                let dest_info = build_local_conflict_info(&candidate)?;
+                                match ask_user_about_conflict(
+                                    &app,
+                                    source_info,
+                                    dest_info,
+                                    conflict_index,
+                                    remaining,
+                                    operation_str,
+                                )
+                                .await
+                                {
+                                    Ok(res) => {
+                                        let a = res.action.clone();
+                                        let cn = res.custom_name.clone();
+                                        if res.apply_to_all {
+                                            apply_to_all_action = Some(res.action);
+                                        }
+                                        (a, cn)
                                     }
-                                    (a, cn)
+                                    Err(e) if e == "CONFLICT_CANCELLED" => {
+                                        let _ = fs::remove_file(&temp_path);
+                                        cancelled = true;
+                                        skipped_count += 1;
+                                        completed += 1;
+                                        emit_clipboard_progress_item(
+                                            &app,
+                                            None,
+                                            completed,
+                                            total_items,
+                                            None,
+                                        );
+                                        continue;
+                                    }
+                                    Err(e) => {
+                                        let _ = fs::remove_file(&temp_path);
+                                        return Err(e);
+                                    }
                                 }
-                                Err(e) if e == "CONFLICT_CANCELLED" => {
+                            };
+                            match action {
+                                ConflictAction::Skip => {
                                     let _ = fs::remove_file(&temp_path);
-                                    cancelled = true;
                                     skipped_count += 1;
                                     completed += 1;
                                     emit_clipboard_progress_item(
@@ -3154,73 +3186,47 @@ pub async fn paste_items_to_location(
                                     );
                                     continue;
                                 }
-                                Err(e) => {
-                                    let _ = fs::remove_file(&temp_path);
-                                    return Err(e);
-                                }
-                            }
-                        };
-                        match action {
-                            ConflictAction::Skip => {
-                                let _ = fs::remove_file(&temp_path);
-                                skipped_count += 1;
-                                completed += 1;
-                                emit_clipboard_progress_item(
-                                    &app,
-                                    None,
-                                    completed,
-                                    total_items,
-                                    None,
-                                );
-                                continue;
-                            }
-                            ConflictAction::Replace => delete_file_or_directory(&candidate)
-                                .and_then(|_| {
-                                    crate::fs_utils::transfer(
-                                        Path::new(&temp_path),
-                                        &candidate,
-                                        crate::fs_utils::Transfer::Copy,
+                                ConflictAction::Replace => delete_file_or_directory(&candidate)
+                                    .and_then(|_| {
+                                        crate::fs_utils::transfer(
+                                            Path::new(&temp_path),
+                                            &candidate,
+                                            crate::fs_utils::Transfer::Copy,
+                                        )
+                                    })
+                                    .map(|_| Some(candidate.to_string_lossy().to_string())),
+                                // Merge not supported for cross-provider — use KeepBoth
+                                ConflictAction::KeepBoth | ConflictAction::Merge => {
+                                    allocate_unique_path(dest_dir.as_path(), &name, None).and_then(
+                                        |dest_path| {
+                                            crate::fs_utils::transfer(
+                                                Path::new(&temp_path),
+                                                &dest_path,
+                                                crate::fs_utils::Transfer::Copy,
+                                            )
+                                            .map(|_| Some(dest_path.to_string_lossy().to_string()))
+                                        },
                                     )
-                                })
-                                .map(|_| Some(candidate.to_string_lossy().to_string())),
-                            // Merge not supported for cross-provider — use KeepBoth
-                            ConflictAction::KeepBoth | ConflictAction::Merge => {
-                                allocate_unique_path(dest_dir.as_path(), &name, None).and_then(
-                                    |dest_path| {
-                                        crate::fs_utils::transfer(
-                                            Path::new(&temp_path),
-                                            &dest_path,
-                                            crate::fs_utils::Transfer::Copy,
-                                        )
-                                        .map(|_| Some(dest_path.to_string_lossy().to_string()))
-                                    },
-                                )
+                                }
+                                ConflictAction::Rename => custom_name
+                                    .as_deref()
+                                    .ok_or_else(|| "Rename requires a custom name".to_string())
+                                    .and_then(|raw_name| sanitize_conflict_name(raw_name))
+                                    .and_then(|safe_name| {
+                                        let dest_path = dest_dir.join(&safe_name);
+                                        if path_taken(&dest_path)? {
+                                            Err(format!("A file named '{safe_name}' already exists"))
+                                        } else {
+                                            crate::fs_utils::transfer(
+                                                Path::new(&temp_path),
+                                                &dest_path,
+                                                crate::fs_utils::Transfer::Copy,
+                                            )
+                                            .map(|_| Some(dest_path.to_string_lossy().to_string()))
+                                        }
+                                    }),
                             }
-                            ConflictAction::Rename => custom_name
-                                .as_deref()
-                                .ok_or_else(|| "Rename requires a custom name".to_string())
-                                .and_then(|raw_name| sanitize_conflict_name(raw_name))
-                                .and_then(|safe_name| {
-                                    let dest_path = dest_dir.join(&safe_name);
-                                    if dest_path.exists() {
-                                        Err(format!("A file named '{safe_name}' already exists"))
-                                    } else {
-                                        crate::fs_utils::transfer(
-                                            Path::new(&temp_path),
-                                            &dest_path,
-                                            crate::fs_utils::Transfer::Copy,
-                                        )
-                                        .map(|_| Some(dest_path.to_string_lossy().to_string()))
-                                    }
-                                }),
                         }
-                    } else {
-                        crate::fs_utils::transfer(
-                            Path::new(&temp_path),
-                            &candidate,
-                            crate::fs_utils::Transfer::Copy,
-                        )
-                        .map(|_| Some(candidate.to_string_lossy().to_string()))
                     };
 
                     // Ensure temp file is removed after copy/move logic
@@ -3255,7 +3261,7 @@ pub async fn paste_items_to_location(
                     )?;
 
                     let candidate = dest_dir.join(&name);
-                    let resolved_dest: Result<PathBuf, String> = if candidate.exists() {
+                    let resolved_dest: Result<PathBuf, String> = if path_taken(&candidate)? {
                         let (action, custom_name) = if let Some(ref stored) = apply_to_all_action {
                             (stored.clone(), None)
                         } else {
@@ -3335,7 +3341,7 @@ pub async fn paste_items_to_location(
                                     .ok_or("Rename requires a custom name")?;
                                 let safe_name = sanitize_conflict_name(raw_name)?;
                                 let dest_path = dest_dir.join(&safe_name);
-                                if dest_path.exists() {
+                                if path_taken(&dest_path)? {
                                     Err(format!("A file named '{safe_name}' already exists"))
                                 } else {
                                     Ok(dest_path)
@@ -3345,13 +3351,7 @@ pub async fn paste_items_to_location(
                     } else {
                         Ok(candidate)
                     };
-                    let dest_path = match resolved_dest {
-                        Ok(p) => p,
-                        Err(e) => {
-                            // Item-level error — record and continue
-                            Err(e)?
-                        }
-                    };
+                    let dest_path = resolved_dest?;
                     let dest_path_string = dest_path.to_string_lossy().to_string();
                     let dest_path_clone = dest_path.clone();
                     let hostname_clone = hostname.clone();
@@ -8299,7 +8299,10 @@ pub fn resolve_conflict(resolution: ConflictResolution) -> Result<(), String> {
 
 /// Build a ConflictFileInfo from local file metadata.
 fn build_local_conflict_info(path: &Path) -> Result<ConflictFileInfo, String> {
-    let meta = fs::metadata(path).map_err(|e| format!("Failed to stat {}: {e}", path.display()))?;
+    // A link whose target is gone has no followed metadata. The link itself is the item at the name.
+    let meta = fs::metadata(path)
+        .or_else(|_| fs::symlink_metadata(path))
+        .map_err(|e| format!("Failed to stat {}: {e}", path.display()))?;
     let modified = meta
         .modified()
         .map(|t| {
@@ -8427,7 +8430,7 @@ pub(crate) fn local_conflict_placement(
             let raw_name = custom_name.ok_or("Rename requires a custom name")?;
             let safe_name = sanitize_conflict_name(raw_name)?;
             let dest_path = dest_dir.join(&safe_name);
-            if dest_path.exists() {
+            if path_taken(&dest_path)? {
                 return Err(format!("A file named '{safe_name}' already exists"));
             }
             Ok(Placement::TransferTo(dest_path))
@@ -8524,11 +8527,8 @@ pub(crate) fn merge_local_directory(
         }
 
         // A folder merges only into a real folder, never through a link.
-        let dest_metadata = fs::symlink_metadata(&dest_path);
         if file_type.is_dir()
-            && dest_metadata
-                .as_ref()
-                .is_ok_and(|metadata| metadata.is_dir())
+            && fs::symlink_metadata(&dest_path).is_ok_and(|metadata| metadata.is_dir())
         {
             links_kept += merge_local_directory(&entry_path, &dest_path, kind)?;
             if kind == fs_utils::Transfer::Move {
@@ -8537,7 +8537,7 @@ pub(crate) fn merge_local_directory(
             continue;
         }
         // A taken name gets a free numbered name, as Keep Both does.
-        let target = if dest_metadata.is_ok() {
+        let target = if path_taken(&dest_path)? {
             allocate_unique_path(dest, &entry_name, Some(&entry_path))?
         } else {
             dest_path
@@ -8893,6 +8893,22 @@ mod rar_tests {
         extract_rar_contents(&copy, &output, |_| {}).unwrap();
 
         assert_eq!(fs::read(output.join("notes.txt")).unwrap(), b"top level\n");
+    }
+}
+
+#[cfg(all(test, unix))]
+mod conflict_tests {
+    use super::build_local_conflict_info;
+
+    #[test]
+    fn a_link_whose_target_is_gone_is_described_as_the_link() {
+        let temp = tempfile::tempdir().unwrap();
+        let link = temp.path().join("gone");
+        std::os::unix::fs::symlink("missing", &link).unwrap();
+
+        let info = build_local_conflict_info(&link).unwrap();
+
+        assert!(!info.is_directory);
     }
 }
 

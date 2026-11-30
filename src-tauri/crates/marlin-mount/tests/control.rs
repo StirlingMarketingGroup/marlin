@@ -2457,6 +2457,59 @@ async fn a_copy_onto_a_taken_name_changes_nothing() {
 }
 
 #[tokio::test]
+async fn a_failed_copy_removes_what_it_made_and_nothing_else() {
+    let harness = start();
+    let mut client = Client::connect(&harness.socket).await;
+    client.call("mount", mount("ana", "drive")).await;
+    let memory = provider(&harness, "ana");
+    let album = memory.add_folder(&memory.root(), "Album");
+    memory.add_file(&album, "a.jpg", b"aaa");
+    let sub = memory.add_folder(&album, "Sub");
+    let b_id = memory.add_file(&sub, "b.jpg", b"bbb");
+    let before = remote_tree(&memory).await;
+    memory.fail_copies_of(&b_id, Some(VfsError::AccessDenied));
+
+    let answer = client
+        .call("copy", copy_call("ana", "Album", "Album copy"))
+        .await;
+    assert_eq!(code(&answer), -1005);
+    assert_eq!(answer["error"]["message"], "access denied");
+    assert_eq!(remote_tree(&memory).await, before);
+}
+
+#[tokio::test]
+async fn a_copy_that_cannot_remove_what_it_made_answers_partial_copy_left() {
+    let harness = start();
+    let mut client = Client::connect(&harness.socket).await;
+    client.call("mount", mount("ana", "drive")).await;
+    let memory = provider(&harness, "ana");
+    let album = memory.add_folder(&memory.root(), "Album");
+    memory.add_file(&album, "a.jpg", b"aaa");
+    let sub = memory.add_folder(&album, "Sub");
+    let b_id = memory.add_file(&sub, "b.jpg", b"bbb");
+    memory.fail_copies_of(&b_id, Some(VfsError::AccessDenied));
+    memory.fail_removes_with(Some(VfsError::Offline));
+
+    let answer = client
+        .call("copy", copy_call("ana", "Album", "Album copy"))
+        .await;
+    assert_eq!(code(&answer), -1021);
+    assert_eq!(answer["error"]["message"], "access denied");
+    assert_eq!(
+        remote_tree(&memory).await,
+        vec![
+            ("Album".into(), Vec::new()),
+            ("Album copy".into(), Vec::new()),
+            ("Album copy/Sub".into(), Vec::new()),
+            ("Album copy/a.jpg".into(), b"aaa".to_vec()),
+            ("Album/Sub".into(), Vec::new()),
+            ("Album/Sub/b.jpg".into(), b"bbb".to_vec()),
+            ("Album/a.jpg".into(), b"aaa".to_vec()),
+        ]
+    );
+}
+
+#[tokio::test]
 async fn a_missing_copy_path_is_no_such_item() {
     let harness = start();
     let mut client = Client::connect(&harness.socket).await;

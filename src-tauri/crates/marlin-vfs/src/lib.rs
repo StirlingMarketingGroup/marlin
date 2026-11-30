@@ -17,6 +17,6 @@ pub use provider::{
 };
 pub use spool::Spool;
 pub use vfs::{
-    Access, Copied, Entry, HandleId, Identified, IfExists, NodeId, Options, Thumbnailed, Unsent,
-    UnsentState, Vfs,
+    Access, Copied, CopyFailed, Entry, HandleId, Identified, IfExists, NodeId, Options,
+    Thumbnailed, Unsent, UnsentState, Vfs,
 };

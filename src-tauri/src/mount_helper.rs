@@ -471,10 +471,10 @@ pub(crate) enum MountCopy {
     Copied(std::path::PathBuf),
     /// The two paths are not in one mount that is up, or the copy may not use the remote's copy (decision 0009, choice 7). Nothing changed, so the caller copies through the filesystem.
     NotEligible,
-    /// The copy failed, and what is at `to` is not the caller's to remove: the copy made nothing, or no answer came and the copy may still be running.
+    /// The copy failed, and nothing at `to` is the caller's to remove: the helper removed the items it knows the copy made (#795), or no answer came and the copy may still be running.
     Failed(String),
-    /// The copy failed after it may have made part of itself at `to`, which the caller removes.
-    FailedPartway(String),
+    /// The copy failed, and the helper could not remove everything the copy made.
+    PartialCopyLeft(String),
 }
 
 /// Copies `from` to the free path `to` with the remote's own copy when the mount table puts both in one mount that is up, so no bytes pass through this computer and a Google Doc's copy is a Google Doc (#682). Like `remote_thumbnail` it uses the open connection only and never starts a helper. It blocks until the helper answers, so call it on a blocking thread.
@@ -519,21 +519,11 @@ pub(crate) fn copy_in_mount(from: &Path, to: &Path) -> MountCopy {
                 MountCopy::Copied(to.with_file_name(path.rsplit('/').next().unwrap_or(&path)))
             }
             Ok(Copied::NotEligible) => MountCopy::NotEligible,
-            Err(ClientError::Rpc(error))
-                if [
-                    error_codes::NAME_TAKEN,
-                    error_codes::NOT_MOUNTED,
-                    error_codes::INVALID_PARAMS,
-                ]
-                .contains(&error.code) =>
-            {
-                MountCopy::Failed(error.message)
+            Err(ClientError::Rpc(error)) if error.code == error_codes::PARTIAL_COPY_LEFT => {
+                MountCopy::PartialCopyLeft(error.message)
             }
-            Err(ClientError::Rpc(error)) => MountCopy::FailedPartway(error.message),
-            // The copy goes on without its client, so a partial copy is removed only after an answer.
-            Err(ClientError::Closed) => MountCopy::Failed(ClientError::Closed.to_string()),
-            // An answer arrived, so the copy has ended.
-            Err(error) => MountCopy::FailedPartway(error.to_string()),
+            // A copy goes on when its connection closes, and removes what it made itself if it fails.
+            Err(error) => MountCopy::Failed(error.to_string()),
         }
     })
 }
@@ -1095,8 +1085,9 @@ mod tests {
                     Ok(marlin_vfs::Copied::NotEligible) => {
                         serde_json::json!({"result": {"copy": "not-eligible"}})
                     }
-                    Err(error) => {
-                        serde_json::json!({"error": {"code": -1005, "message": error.to_string()}})
+                    Err(failed) => {
+                        let code = if failed.left_part { -1021 } else { -1005 };
+                        serde_json::json!({"error": {"code": code, "message": failed.error.to_string()}})
                     }
                 }
             })
