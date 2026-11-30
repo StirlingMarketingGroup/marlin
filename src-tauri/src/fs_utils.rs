@@ -1433,23 +1433,15 @@ where
     Ok(())
 }
 
-/// A Google Drive link file's name split into the Doc's own name and its Google type: `("Notes", "document")` for `Notes.document.html`, and also for `Notes.document (2).html`, the name the mount shows a second Doc of that name under (decision 0003). `None` for any other name.
+/// A Google Drive link file's shown name split at its `.{type}.html` ending into the name before it and the Google type: `("Notes", "document")` for `Notes.document.html`, and `("Notes (2)", "document")` for `Notes (2).document.html`, the name the mount shows a second Doc of that name under (decisions 0003 and 0016). `None` for any other name.
 fn link_name(file_name: &str) -> Option<(&str, &str)> {
-    let mut stem = file_name.strip_suffix(".html")?;
-    if let Some(marked) = stem.strip_suffix(')') {
-        if let Some(open) = marked.rfind(" (") {
-            let digits = &marked[open + 2..];
-            if !digits.is_empty() && digits.bytes().all(|byte| byte.is_ascii_digit()) {
-                stem = &stem[..open];
-            }
-        }
-    }
+    let stem = file_name.strip_suffix(".html")?;
     // Any word: the provider takes the type from the item's MIME type, so a new Google type needs no code.
     let (name, google_type) = stem.rsplit_once('.')?;
     (!google_type.is_empty()).then_some((name, google_type))
 }
 
-/// The Doc's own name and Google type of the Google Drive link file at `path`, as `metadata` read it, or `None` when it is not one. A link file is a read-only file in a Google Drive mount with a name `link_name` reads.
+/// The shown name before the ending, and the Google type, of the Google Drive link file at `path`, as `metadata` read it, or `None` when it is not one. A link file is a read-only file in a Google Drive mount with a name `link_name` reads.
 ///
 /// Removing one trashes the Google Doc, Sheet, or shortcut it stands for, so a move keeps it (decision 0009, choice 8). Drive stores its name without the `.{type}.html` ending, so a name Marlin makes for its copy keeps that ending whole, with any mark before it (#682). A view-only `.html` file with such a name counts too, which keeps it in Drive: the safe side, and so does such a file in a FUSE mount the table does not hold.
 pub(crate) fn drive_link_name<'a>(
@@ -2670,7 +2662,7 @@ mod tests {
             std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o400)).unwrap();
         };
         read_only(&docs.join("Notes.document.html"), b"notes");
-        read_only(&docs.join("Notes.document (2).html"), b"notes2");
+        read_only(&docs.join("Notes (2).document.html"), b"notes2");
         read_only(&mount_point.join("Plan.shortcut.html"), b"plan");
         read_only(&mount_point.join("Old.spreadsheet.html"), b"old");
 
@@ -2703,7 +2695,7 @@ mod tests {
             b"notes"
         );
         assert_eq!(
-            std::fs::read(disk.path().join("Project/Docs/Notes.document (2).html")).unwrap(),
+            std::fs::read(disk.path().join("Project/Docs/Notes (2).document.html")).unwrap(),
             b"notes2"
         );
         assert_eq!(
@@ -2726,7 +2718,7 @@ mod tests {
             .join("Project/Docs/Notes.document.html")
             .is_file());
         assert!(mount_point
-            .join("Project/Docs/Notes.document (2).html")
+            .join("Project/Docs/Notes (2).document.html")
             .is_file());
         assert!(mount_point.join("Plan.shortcut.html").is_file());
         assert!(mount_point.join("Old.spreadsheet.html").is_file());
@@ -3066,14 +3058,12 @@ mod tests {
             super::allocate_unique_path(&plain_dir, "Notes.document.html", None).unwrap(),
             plain_dir.join("Notes.document (2).html")
         );
-        // The good copy took `Notes (2).document.html`. This check is the shown name on its own.
-        std::fs::remove_file(&notes_copy).unwrap();
-        let second = drive.join("Notes.document (2).html");
-        std::fs::write(&second, b"shown").unwrap();
-        std::fs::set_permissions(&second, std::fs::Permissions::from_mode(0o400)).unwrap();
+        // The good copy holds the name a second Doc of that name shows under. Read-only, as the mount shows a link file, its Keep Both keeps the mark, as `a (2).txt` gives `a (2) (2).txt`.
+        std::fs::set_permissions(&notes_copy, std::fs::Permissions::from_mode(0o400)).unwrap();
         assert_eq!(
-            super::allocate_unique_path(&drive, "Notes.document (2).html", Some(&second)).unwrap(),
-            drive.join("Notes (2).document.html")
+            super::allocate_unique_path(&drive, "Notes (2).document.html", Some(&notes_copy))
+                .unwrap(),
+            drive.join("Notes (2) (2).document.html")
         );
         // A file anyone may change is no link file, so its mark goes before its last extension.
         let page = drive.join("report.final.html");

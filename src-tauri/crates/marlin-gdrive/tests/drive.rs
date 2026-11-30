@@ -2383,14 +2383,18 @@ async fn the_folders_a_mount_makes_up_cannot_be_changed() {
 }
 
 #[tokio::test]
-async fn moving_a_duplicate_link_file_under_its_shown_name_is_not_supported() {
+async fn a_duplicate_link_file_moves_and_copies_under_its_shown_name() {
     let server = MockServer::start().await;
     let body = ok_json(folder_json("alias-root", "My Drive"));
     mount_path(&server, "/files/root", body).await;
     Mock::given(method("GET"))
         .and(query_param("q", "'root' in parents and trashed = false"))
         .respond_with(ok_json(file_page(
-            vec![folder_json("src", "Source"), folder_json("dst", "Dest")],
+            vec![
+                folder_json("src", "Source"),
+                folder_json("copies", "Copies"),
+                folder_json("moves", "Moves"),
+            ],
             None,
         )))
         .mount(&server)
@@ -2407,31 +2411,170 @@ async fn moving_a_duplicate_link_file_under_its_shown_name_is_not_supported() {
         .mount(&server)
         .await;
     Mock::given(method("GET"))
-        .and(query_param("q", "'dst' in parents and trashed = false"))
+        .and(query_param("q", "'copies' in parents and trashed = false"))
+        .respond_with(ok_json(file_page(vec![], None)))
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(query_param("q", "'moves' in parents and trashed = false"))
         .respond_with(ok_json(file_page(vec![], None)))
         .mount(&server)
         .await;
     // An empty listing is checked with `item`, which asks for the folder itself.
-    let dest = ok_json(folder_json("dst", "Dest"));
-    mount_path(&server, "/files/dst", dest).await;
+    mount_path(
+        &server,
+        "/files/copies",
+        ok_json(folder_json("copies", "Copies")),
+    )
+    .await;
+    mount_path(
+        &server,
+        "/files/moves",
+        ok_json(folder_json("moves", "Moves")),
+    )
+    .await;
+    // Both the copy and the move read the second Doc.
     mount_held(&server, "doc-2", "Notes", DOC, &["src"], None).await;
-    let drive = Arc::new(drive(&server));
-    let vfs = Vfs::new(drive, POSIX, Options::default());
+    mount_method(
+        &server,
+        "POST",
+        "/files/doc-2/copy",
+        ok_json(file_json("doc-3", "Notes (2)", DOC, "0")),
+    )
+    .await;
+    mount_method(
+        &server,
+        "PATCH",
+        "/files/doc-2",
+        ok_json(file_json("doc-2", "Notes (2)", DOC, "0")),
+    )
+    .await;
+    let dir = tempfile::tempdir().unwrap();
+    let vfs = Vfs::new(Arc::new(drive(&server)), POSIX, Options::default())
+        .take_writes(Spool {
+            folder: dir.path().to_path_buf(),
+            limit: 1024 * 1024,
+            stays_local: |_| false,
+        })
+        .unwrap();
     let my_drive = vfs.lookup(Vfs::ROOT, "My Drive").await.unwrap();
     let source = vfs.lookup(my_drive.node, "Source").await.unwrap();
-    let dest = vfs.lookup(my_drive.node, "Dest").await.unwrap();
+    let copies = vfs.lookup(my_drive.node, "Copies").await.unwrap();
+    let moves = vfs.lookup(my_drive.node, "Moves").await.unwrap();
+    let folder = vfs.open_folder(source.node).unwrap();
+    vfs.rewind_folder(folder).await.unwrap();
+    let names: Vec<_> = vfs
+        .read_folder(folder, 0, 10)
+        .unwrap()
+        .iter()
+        .map(|entry| entry.name.clone())
+        .collect();
     assert_eq!(
-        vfs.rename(
-            source.node,
-            "Notes.document (2).html",
-            dest.node,
-            "Notes.document (2).html",
-            IfExists::Refuse,
-        )
-        .await,
-        Err(VfsError::NotSupported)
+        names,
+        [
+            "Notes.document.html".to_string(),
+            "Notes (2).document.html".to_string(),
+        ]
     );
-    assert!(sent(&server, "PATCH").await.is_empty());
+    assert_eq!(
+        vfs.copy(
+            "My Drive/Source/Notes (2).document.html",
+            "My Drive/Copies/Notes (2).document.html",
+        )
+        .await
+        .unwrap(),
+        Copied::To("My Drive/Copies/Notes (2).document.html".into())
+    );
+    let posts = sent(&server, "POST").await;
+    assert_eq!(posts.len(), 1);
+    assert_eq!(posts[0].url.path(), "/files/doc-2/copy");
+    assert_eq!(
+        body_of(&posts[0]),
+        json!({"name": "Notes (2)", "parents": ["copies"]})
+    );
+    vfs.lookup(copies.node, "Notes (2).document.html")
+        .await
+        .unwrap();
+    vfs.rename(
+        source.node,
+        "Notes (2).document.html",
+        moves.node,
+        "Notes (2).document.html",
+        IfExists::Refuse,
+    )
+    .await
+    .unwrap();
+    let patches = sent(&server, "PATCH").await;
+    assert_eq!(patches.len(), 1);
+    assert_eq!(patches[0].url.path(), "/files/doc-2");
+    assert_eq!(body_of(&patches[0]), json!({"name": "Notes (2)"}));
+    let query = query_of(&patches[0]);
+    assert_eq!(query.get("addParents").unwrap(), "moves");
+    assert_eq!(query.get("removeParents").unwrap(), "src");
+    vfs.lookup(moves.node, "Notes (2).document.html")
+        .await
+        .unwrap();
+    vfs.rewind_folder(folder).await.unwrap();
+    let names: Vec<_> = vfs
+        .read_folder(folder, 0, 10)
+        .unwrap()
+        .iter()
+        .map(|entry| entry.name.clone())
+        .collect();
+    assert_eq!(names, ["Notes.document.html".to_string()]);
+}
+
+#[tokio::test]
+async fn a_doc_that_a_new_file_of_its_name_pushes_aside_keeps_its_ending() {
+    let server = MockServer::start().await;
+    let body = ok_json(folder_json("alias-root", "My Drive"));
+    mount_path(&server, "/files/root", body).await;
+    // The Doc arrives after the new file is made, as another client's change would.
+    Mock::given(method("GET"))
+        .and(query_param("q", "'root' in parents and trashed = false"))
+        .respond_with(ok_json(file_page(vec![], None)))
+        .up_to_n_times(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(query_param("q", "'root' in parents and trashed = false"))
+        .respond_with(ok_json(file_page(
+            vec![file_json("doc", "Notes", DOC, "0")],
+            None,
+        )))
+        .mount(&server)
+        .await;
+    let dir = tempfile::tempdir().unwrap();
+    let vfs = Vfs::new(Arc::new(drive(&server)), POSIX, Options::default())
+        .take_writes(Spool {
+            folder: dir.path().to_path_buf(),
+            limit: 1024 * 1024,
+            stays_local: |_| false,
+        })
+        .unwrap();
+    let my_drive = vfs.lookup(Vfs::ROOT, "My Drive").await.unwrap();
+    let (_made, handle) = vfs
+        .create(my_drive.node, "Notes.document.html", Access::Write)
+        .await
+        .unwrap();
+    vfs.release(handle);
+    vfs.refresh();
+    let folder = vfs.open_folder(my_drive.node).unwrap();
+    vfs.rewind_folder(folder).await.unwrap();
+    let mut names: Vec<_> = vfs
+        .read_folder(folder, 0, 10)
+        .unwrap()
+        .iter()
+        .map(|entry| entry.name.clone())
+        .collect();
+    names.sort();
+    assert_eq!(
+        names,
+        [
+            "Notes (2).document.html".to_string(),
+            "Notes.document.html".to_string(),
+        ]
+    );
 }
 
 #[tokio::test]

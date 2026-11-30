@@ -749,6 +749,16 @@ impl Provider for DriveProvider {
         }
     }
 
+    fn name_ending<'a>(&self, item: &'a Item) -> Option<&'a str> {
+        let Place::Link { .. } = place(&item.id) else {
+            return None;
+        };
+        // `item_from` builds the name with `link_ending`, whose type holds no dot.
+        let without_html = item.name.strip_suffix(".html")?;
+        let dot = without_html.rfind('.')?;
+        Some(&item.name[dot..])
+    }
+
     async fn thumbnail(&self, id: &ItemId, size: u32) -> Result<Option<Thumbnail>, VfsError> {
         // A link file's bytes are its small web page, so Drive's picture of the item it opens is not a picture of the file's bytes. The top and the folders the mount makes up are not Drive files.
         let Place::File { .. } = place(id) else {
@@ -807,7 +817,7 @@ impl Provider for DriveProvider {
             Place::File { file, .. } => (file, name, Some("files")),
             Place::Link { file, .. } => {
                 let found = self.file_of(id, ITEM_FIELDS).await?;
-                // Drive stores a link file's name without the ending the mount adds. A name without that ending would not show back as the name asked for, and a duplicate's `Notes.document (2).html` is such a name.
+                // Drive stores a link file's name without the ending the mount adds. A name without that ending would not show back as the name asked for.
                 let ending = link_ending(&found.mime_type).ok_or(VfsError::NotSupported)?;
                 let drive_name = name.strip_suffix(&ending).ok_or(VfsError::NotSupported)?;
                 let premade = (found.mime_type == SHORTCUT_TYPE).then_some("shortcuts");
@@ -889,7 +899,7 @@ impl Provider for DriveProvider {
         let (from_drive, from_file) = holder(from)?;
         let found = self.held(id, from).await?;
         let drive_name = match link_ending(&found.mime_type) {
-            // Drive stores a link file's name without the ending the mount adds. A name without that ending would not show back as the name asked for, and a duplicate's `Notes.document (2).html` is such a name.
+            // Drive stores a link file's name without the ending the mount adds. A name without that ending would not show back as the name asked for.
             Some(ending) => name.strip_suffix(&ending).ok_or(VfsError::NotSupported)?,
             None => name,
         };

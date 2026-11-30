@@ -1,6 +1,6 @@
 # 0003: A Google Drive mount shows Google editor files and shortcuts as link files
 
-**Status:** accepted
+**Status:** accepted; extended by [0016](0016-a-second-link-file-of-one-name-keeps-its-ending.md): a second link file of one name gets its mark before the ending, as in `Notes (2).document.html`
 **Date:** 2026-11-16
 **Issue:** #527 (epic #368)
 
