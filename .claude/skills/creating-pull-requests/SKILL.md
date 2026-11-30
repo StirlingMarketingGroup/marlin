@@ -27,13 +27,13 @@ Run ALL of these commands to understand the full scope of changes:
 
 ```bash
 # See all files that differ from the base branch
-git diff --name-status $(git merge-base HEAD master)..HEAD
+git diff --name-status $(git merge-base HEAD origin/master)..HEAD
 
 # See the full diff to understand what changed
-git diff $(git merge-base HEAD master)..HEAD
+git diff $(git merge-base HEAD origin/master)..HEAD
 
 # See all commits on this branch
-git log --oneline $(git merge-base HEAD master)..HEAD
+git log --oneline $(git merge-base HEAD origin/master)..HEAD
 
 # Check for any uncommitted changes that should be included
 git status
@@ -60,11 +60,12 @@ gh issue list --search "notification not sent" --state all
 - The problem being solved (what would someone have reported?)
 
 **If you find related issues:**
-- Note ALL issue numbers that this PR addresses
-- The PR description MUST include `Closes #XXX` or `Fixes #XXX` for each
+- Note each issue number this PR resolves
+- The PR description MUST include `Closes #XXX` or `Fixes #XXX` for each one
+- Link a related issue this PR leaves open with a plain `#XXX`
 
-**If no issues are found after searching:**
-- ASK THE USER: "I searched for related issues but didn't find any. Is there a GitHub issue this PR should close?"
+**If the search finds no issue this PR resolves:**
+- ASK THE USER: "I searched for related issues but didn't find one this PR resolves. Is there a GitHub issue this PR should close?"
 - Do NOT proceed without confirming - the user may know of an issue you missed
 
 **Common rationalization to avoid:**
@@ -118,13 +119,19 @@ List ALL changed files grouped by purpose. Example:
 ```
 
 #### Drive-by Section
-- Each defect fixed on the way (see "Fix what you find" in `AGENTS.md`): the file, what was wrong, and what changed
-- List these files here and not under Files Changed
+- Each drive-by fix (see "Fix what you find" in `AGENTS.md`): the file, what was wrong, and what changed
+- A file that also holds planned work goes under Files Changed too
 - Leave the section out when there is none
 
 #### Test Plan Section
 - How to verify the changes work
 - Any manual testing steps required
+- The platforms you tested on
+
+#### Screenshots, Not checked, and Not fixed Sections
+- Screenshots: one for each UI change
+- Not checked: each check that was out of reach (see "Fix what you find" in `AGENTS.md`), and what it would show
+- Not fixed: each defect you found and left unfixed, with its case and its issue as a plain `#XXX`, never `Closes`
 
 ### Step 6: Check Documentation for Needed Updates
 
@@ -137,7 +144,7 @@ Run these commands to find documentation files in the repo:
 git ls-files '*.md' 'CLAUDE.md' 'AGENTS.md' '**/*.md'
 
 # See which docs are near the files you changed
-git diff --name-only $(git merge-base HEAD master)..HEAD | xargs -I{} dirname {} | sort -u | while read dir; do
+git diff --name-only $(git merge-base HEAD origin/master)..HEAD | xargs -I{} dirname {} | sort -u | while read dir; do
   ls "$dir"/*.md "$dir"/README* 2>/dev/null
 done
 ```
@@ -178,9 +185,10 @@ Before creating the PR, verify:
 - [ ] The title contains searchable keywords related to the changes
 - [ ] The description explains WHY changes were made, not just WHAT changed
 - [ ] Any breaking changes or migration steps are clearly documented
-- [ ] **Drive-by fixes listed** - Each defect fixed on the way is under the "Drive-by" heading
+- [ ] **Drive-by fixes listed** - Each drive-by fix is under the "Drive-by" heading
+- [ ] **Screenshots, Not checked, Not fixed** - Each UI change, out-of-reach check, and unfixed defect is under its heading
 - [ ] **Issue search completed** - You searched GitHub issues with relevant keywords
-- [ ] **Issue linking resolved** - Either: (a) PR includes `Closes #XXX` for found issues, OR (b) You asked the user and confirmed no issue exists
+- [ ] **Issue links checked** - `Closes #XXX` for each issue this PR resolves. If it resolves none, you asked the user
 - [ ] **Documentation checked** - You reviewed README files, CLAUDE.md, AGENTS.md, and other docs near changed files for anything that needs updating based on the diff
 
 ## Common Mistakes to Avoid
@@ -207,7 +215,7 @@ Before creating the PR, verify:
 
 ### Treating Issue Links as Optional
 **Wrong**: `Fixes #1234 (if there was an issue)` or skipping the search entirely
-**Right**: Always search for issues. Most PRs have one. Include `Closes #XXX` for every related issue found.
+**Right**: Always search for issues. Most PRs have one. Include `Closes #XXX` for every related issue this PR resolves.
 
 ## PR Description Template
 
@@ -219,7 +227,7 @@ Use this template structure:
 - [Secondary changes]
 - [Any additional notable changes]
 
-Closes #XXX
+[Closes #XXX for each issue this PR resolves]
 
 ## Changes
 
@@ -235,10 +243,22 @@ Closes #XXX
 ## Test Plan
 - [ ] Step to verify change 1
 - [ ] Step to verify change 2
+- Platforms tested: [each platform you ran it on, such as macOS]
+
+## Screenshots
+[A screenshot of each UI change]
+
+## Not checked
+- [A check that was out of reach, and what it would show]
+
+## Not fixed
+- #XXX - [A decision that is not yours, or a fix out of reach] - [the defect]
 
 ## Notes
-[Any additional context, breaking changes, or follow-up work needed]
+[Any additional context or breaking changes]
 ```
+
+Leave out the Drive-by, Not checked, and Not fixed sections when they would be empty. Leave out the Screenshots section when the PR changes no UI.
 
 ## Rationalizations That Mean You're About to Skip Issue Search
 

@@ -38,6 +38,7 @@ This file holds the rules that always apply. Everything longer lives in the wiki
 3. If you changed `src/` or `e2e/`, run `npm run test:e2e`.
 4. If the change can only be seen in the running app (Rust and the frontend working together, the folder watcher, a real listing or file operation), see it work there: write or extend a test in `app-tests/` and run `npm run test:app`. CI runs the same tests on Linux. [`docs/testing.md`](docs/testing.md#real-app-tests) says how.
 5. Update the wiki page that covers what you changed (see "Keeping the wiki true").
+6. If a check above is out of reach, as "Fix what you find" defines it, list it under "Not checked" in the PR.
 
 ## Never kill the dev server
 
@@ -58,16 +59,17 @@ One branch makes one semantic change. A reviewer must be able to hold the whole 
 
 Work on this code the way a mechanic works on an airplane. A mechanic who finds a defect does not close the panel and walk away. Expect to find defects as you work.
 
-- **Every defect you find ends up fixed or tracked.**
 - **A defect is something that is wrong:** the code, a test, or a page does not do or say what it should. Code you would have written another way, a missing feature, and a rough spot that a wiki page already lists are not defects.
-- **The default is to fix it now, in the branch you are on.** This covers a bug, a wrong comment, dead code, a stale doc line, a broken link, and a failing or flaky test. Fix the cause: do not skip, delete, or loosen a test to make it pass. Test the fix like any other change (see [`docs/testing.md`](docs/testing.md)). A fix made this way is a "drive-by".
-- **An issue is not a fix. File one only when the fix cannot go in this branch.** That is true in four cases:
-  - It would push the branch past the size ceiling.
-  - It needs a decision that is not yours to make. Either it changes behavior a user sees and you cannot tell which behavior is intended, or it reopens a record in `docs/decisions/`.
-  - You cannot check it from here. For example, it needs another operating system, a real server or account, or a hand test in the desktop app that you cannot do.
-  - Nobody asked you to change code, as in a review or an investigation. Report the defect to whoever asked, or file the issue.
-- **When you file an issue,** give the evidence: file, line, and what is wrong.
-- **A defect that an open issue already tracks** follows the same default. Fix it and close that issue from the PR. If one of the four cases holds, add what you learned to the issue. Do not file a second one.
+- **Fix every defect you find, in the branch you are on.** This covers a bug, a wrong comment, dead code, a stale doc line, a broken link, and a failing or flaky test. Fix the cause: do not skip, delete, or loosen a test to make it pass. Test the fix like any other change (see [`docs/testing.md`](docs/testing.md)).
+- **The size ceiling never stops a fix in the lines this branch adds or changes, or one a review of the branch finds.** Any other fix is a "drive-by" and counts toward the ceiling (see "Branch size").
+- **Leave a defect unfixed in two cases only,** and track it in an issue:
+  - The fix needs a decision that is not yours: a behavior a user sees with no clear intent, or a record in `docs/decisions/`.
+  - Working out the fix needs another operating system you cannot run, or a real server or account you cannot reach.
+- **When only the check is out of reach, make the fix.** List the check under "Not checked" in the PR. A slow check, or one that needs a tool you can install, is not out of reach. Ask the developer for a hand test you cannot do.
+- **"Rare", "pre-existing", "Low", "P3", the size of the fix, and an open issue are never reasons to leave a defect.** When a fix resolves an open issue, close it from the PR.
+- **If this branch made the defect, ask whoever gave you the work before you leave it.**
+- **To track a defect,** add the evidence (file, line, and what is wrong) to its open issue, or file one. List the issue under "Not fixed" in the PR, with its case.
+- **A review or an investigation changes nothing.** Report each defect to whoever asked. File it only when no branch will fix it.
 - Never patch on top of a patch. If adding a feature needs contortions, redesign that piece first. Less code is better code.
 
 ## Code conventions
@@ -98,6 +100,8 @@ Work on this code the way a mechanic works on an airplane. A mechanic who finds 
 - Prefix the subject: `feat:`, `fix:`, `refactor:`, `docs:`, `chore:`. Keep it under 50 characters.
 - A PR links its issue, says which platforms you tested, and shows a screenshot for any UI change.
 - A PR lists each drive-by fix under a "Drive-by" heading.
+- A PR lists each check that was out of reach under "Not checked".
+- A PR lists each defect you found that it leaves unfixed under "Not fixed", with its issue and case.
 
 ## Keeping the wiki true
 
