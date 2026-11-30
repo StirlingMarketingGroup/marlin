@@ -2,8 +2,13 @@ import { act, renderHook } from '@testing-library/react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { Virtualizer } from '@tanstack/react-virtual';
 import { useRevealTarget } from '@/hooks/useRevealTarget';
+import { getPlatform } from '@/hooks/usePlatform';
 import { useAppStore } from '@/store/useAppStore';
 import type { FileItem } from '@/types';
+
+vi.mock('@/hooks/usePlatform', () => ({
+  getPlatform: vi.fn(() => ({ isMac: false, isWindows: false, isLinux: true })),
+}));
 
 function fileItem(path: string): FileItem {
   const name = path.split(/[/\\]/).pop() ?? path;
@@ -108,13 +113,18 @@ describe('useRevealTarget', () => {
   });
 
   it('matches a Windows path and selects the file path', () => {
-    const file = fileItem('C:\\Users\\me\\Docs');
-    useAppStore.setState({ pendingReveal: { paths: ['C:/Users/me/Docs'] } });
+    vi.mocked(getPlatform).mockReturnValue({ isMac: false, isWindows: true, isLinux: false });
+    try {
+      const file = fileItem('C:\\Users\\me\\Docs');
+      useAppStore.setState({ pendingReveal: { paths: ['C:/Users/me/Docs'] } });
 
-    render([file]);
+      render([file]);
 
-    expect(useAppStore.getState().selectedFiles).toEqual(['C:\\Users\\me\\Docs']);
-    expect(useAppStore.getState().pendingReveal).toBeUndefined();
+      expect(useAppStore.getState().selectedFiles).toEqual(['C:\\Users\\me\\Docs']);
+      expect(useAppStore.getState().pendingReveal).toBeUndefined();
+    } finally {
+      vi.mocked(getPlatform).mockReturnValue({ isMac: false, isWindows: false, isLinux: true });
+    }
   });
 
   it('scrolls the virtualizer when the row is not rendered', () => {

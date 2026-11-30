@@ -4,7 +4,7 @@ import { useUndoStore } from '../../../store/useUndoStore';
 import { useToastStore } from '../../../store/useToastStore';
 import { invoke } from '@tauri-apps/api/core';
 import { emit } from '@tauri-apps/api/event';
-import { ask, message } from '@tauri-apps/plugin-dialog';
+import { ask, message, open as openDialog } from '@tauri-apps/plugin-dialog';
 import { open as openShell } from '@tauri-apps/plugin-shell';
 import { getPlatform } from '@/hooks/usePlatform';
 import { CutItem, FileItem, NoTrash } from '@/types';
@@ -19,7 +19,6 @@ vi.mock('@tauri-apps/plugin-dialog');
 vi.mock('@tauri-apps/plugin-shell', () => ({
   open: vi.fn(),
 }));
-// jsdom's user agent on a Mac holds "darwin", which `getPlatform` reads as Windows.
 vi.mock('@/hooks/usePlatform', () => ({
   getPlatform: vi.fn(() => ({ isMac: false, isWindows: false, isLinux: true })),
 }));
@@ -879,19 +878,19 @@ describe('useAppStore', () => {
     });
 
     it('opens a Windows share path as an smb address', () => {
-      useAppStore.getState().navigateTo('\\\\server\\share\\folder one');
+      useAppStore.getState().navigateTo('\\\\server\\share\\folder one', { typed: true });
 
       expect(useAppStore.getState().currentPath).toBe('smb://server/share/folder one');
     });
 
     it('turns backslashes in an smb address into slashes', () => {
-      useAppStore.getState().navigateTo('smb://server\\share\\folder\\');
+      useAppStore.getState().navigateTo('smb://server\\share\\folder\\', { typed: true });
 
       expect(useAppStore.getState().currentPath).toBe('smb://server/share/folder');
     });
 
     it('accepts an smb address written with a backslash authority', () => {
-      useAppStore.getState().navigateTo('smb:\\\\server\\share');
+      useAppStore.getState().navigateTo('smb:\\\\server\\share', { typed: true });
 
       expect(useAppStore.getState().currentPath).toBe('smb://server/share');
     });
@@ -899,41 +898,56 @@ describe('useAppStore', () => {
     it('expands ~ to the home folder', () => {
       useAppStore.setState({ homeDir: '/Users/me' });
 
-      useAppStore.getState().navigateTo('~');
+      useAppStore.getState().navigateTo('~', { typed: true });
       expect(useAppStore.getState().currentPath).toBe('/Users/me');
 
-      useAppStore.getState().navigateTo('~/Documents');
+      useAppStore.getState().navigateTo('~/Documents', { typed: true });
       expect(useAppStore.getState().currentPath).toBe('/Users/me/Documents');
     });
 
     it('leaves ~other alone', () => {
       useAppStore.setState({ homeDir: '/Users/me' });
 
-      useAppStore.getState().navigateTo('~other/x');
+      useAppStore.getState().navigateTo('~other/x', { typed: true });
 
       expect(useAppStore.getState().currentPath).toBe('~other/x');
     });
 
     it('keeps a share path native on Windows', () => {
-      vi.mocked(getPlatform).mockReturnValueOnce({ isMac: false, isWindows: true, isLinux: false });
+      vi.mocked(getPlatform).mockReturnValue({ isMac: false, isWindows: true, isLinux: false });
+      try {
+        useAppStore.getState().navigateTo('\\\\server\\share', { typed: true });
 
-      useAppStore.getState().navigateTo('\\\\server\\share');
-
-      expect(useAppStore.getState().currentPath).toBe('//server/share');
+        expect(useAppStore.getState().currentPath).toBe('//server/share');
+      } finally {
+        vi.mocked(getPlatform).mockReturnValue({ isMac: false, isWindows: false, isLinux: true });
+      }
     });
 
     it('drops the password and keeps the user name of a typed sftp address', () => {
-      useAppStore.getState().navigateTo('sftp://alice:secret@host/home');
+      useAppStore.getState().navigateTo('sftp://alice:secret@host/home', { typed: true });
       expect(useAppStore.getState().currentPath).toBe('sftp://alice@host/home');
 
-      useAppStore.getState().navigateTo('sftp://me@corp.com:p@ss@host:2222/x');
+      useAppStore.getState().navigateTo('sftp://me@corp.com:p@ss@host:2222/x', { typed: true });
       expect(useAppStore.getState().currentPath).toBe('sftp://me@corp.com@host:2222/x');
     });
 
     it('drops a user name and password from a typed smb address', () => {
-      useAppStore.getState().navigateTo('smb://user:secret@server/share');
+      useAppStore.getState().navigateTo('smb://user:secret@server/share', { typed: true });
 
       expect(useAppStore.getState().currentPath).toBe('smb://server/share');
+    });
+
+    it('keeps a final space in a listed address', () => {
+      useAppStore.getState().navigateTo('/test/Proofs ');
+
+      expect(useAppStore.getState().currentPath).toBe('/test/Proofs ');
+    });
+
+    it('keeps a backslash in a name', () => {
+      useAppStore.getState().navigateTo('/test/ACME\\Proofs');
+
+      expect(useAppStore.getState().currentPath).toBe('/test/ACME\\Proofs');
     });
 
     it('clears a pending reveal target', () => {
@@ -1148,16 +1162,13 @@ describe('useAppStore', () => {
       expect(useAppStore.getState().currentPath).toBe('/elsewhere');
     });
 
-    it('a typed Google Drive link that cannot be opened goes back to the path bar, and an untyped one shows a dialog', async () => {
+    it('a Google Drive link that cannot be opened goes back to the path bar', async () => {
       const link = 'https://drive.google.com/drive/folders/1Buzv1qFiKf79xF_RE91MfAcMxPnu6CWS';
       useAppStore.setState({ googleAccounts: [] });
 
       await useAppStore.getState().navigateTo(link, { typed: true });
       expect(useAppStore.getState().failedAddress?.reason).toContain('No Google Drive accounts');
       expect(mockMessage).not.toHaveBeenCalled();
-
-      await useAppStore.getState().navigateTo(link);
-      expect(mockMessage).toHaveBeenCalledTimes(1);
     });
 
     it('clears a pending reveal target when going back or forward', () => {
@@ -2599,11 +2610,46 @@ describe('useAppStore', () => {
     });
 
     it('matches a Windows path', () => {
-      useAppStore.setState({ currentPath: 'C:/Users/me' });
+      vi.mocked(getPlatform).mockReturnValue({ isMac: false, isWindows: true, isLinux: false });
+      try {
+        useAppStore.setState({ currentPath: 'C:/Users/me' });
 
-      useAppStore.getState().revealInOpenFolder(['C:\\Users\\me\\a.txt']);
+        useAppStore.getState().revealInOpenFolder(['C:\\Users\\me\\a.txt']);
 
-      expect(useAppStore.getState().pendingReveal).toEqual({ paths: ['C:\\Users\\me\\a.txt'] });
+        expect(useAppStore.getState().pendingReveal).toEqual({ paths: ['C:\\Users\\me\\a.txt'] });
+      } finally {
+        vi.mocked(getPlatform).mockReturnValue({ isMac: false, isWindows: false, isLinux: true });
+      }
+    });
+
+    it('keeps a backslash that is part of a name', () => {
+      useAppStore.setState({ currentPath: '/work' });
+
+      useAppStore.getState().revealInOpenFolder(['/work/Q1\\final.pdf']);
+
+      expect(useAppStore.getState().pendingReveal).toEqual({ paths: ['/work/Q1\\final.pdf'] });
+    });
+  });
+
+  describe('openFile', () => {
+    it('opens the next app picker at the root of the drive the last app came from', async () => {
+      vi.mocked(getPlatform).mockReturnValue({ isMac: false, isWindows: true, isLinux: false });
+      try {
+        vi.mocked(openShell).mockRejectedValue(new Error('no default app'));
+        const fallback = mockInvoke.getMockImplementation()!;
+        mockInvoke.mockImplementation((cmd, payload) =>
+          cmd === 'open_path' ? Promise.reject(new Error('no default app')) : fallback(cmd, payload)
+        );
+        vi.mocked(openDialog).mockResolvedValue('E:\\Viewer.exe');
+        const proof = fileItem({ name: 'proof.pdf', path: 'C:\\jobs\\proof.pdf' });
+
+        await useAppStore.getState().openFile(proof);
+        await useAppStore.getState().openFile(proof);
+
+        expect(vi.mocked(openDialog).mock.calls[1][0]).toMatchObject({ defaultPath: 'E:\\' });
+      } finally {
+        vi.mocked(getPlatform).mockReturnValue({ isMac: false, isWindows: false, isLinux: true });
+      }
     });
   });
 
@@ -2623,6 +2669,223 @@ describe('useAppStore', () => {
         toPath: '/test/new.txt',
       });
       expect(useAppStore.getState().pendingReveal).toEqual({ paths: ['/test/new.txt'] });
+    });
+
+    it('keeps a backslash that is part of a folder name', async () => {
+      useAppStore.setState({
+        currentPath: '/jobs/ACME\\Proofs',
+        renameTargetPath: '/jobs/ACME\\Proofs/draft.pdf',
+        files: [fileItem({ name: 'draft.pdf', path: '/jobs/ACME\\Proofs/draft.pdf' })],
+        selectedFiles: ['/jobs/ACME\\Proofs/draft.pdf'],
+      });
+
+      await useAppStore.getState().renameFile('final.pdf');
+
+      expect(mockInvoke).toHaveBeenCalledWith('rename_file', {
+        fromPath: '/jobs/ACME\\Proofs/draft.pdf',
+        toPath: '/jobs/ACME\\Proofs/final.pdf',
+      });
+    });
+
+    it('keeps a backslash in the new name as part of the name', async () => {
+      useAppStore.setState({
+        currentPath: '/test',
+        renameTargetPath: '/test/old.txt',
+        files: [fileItem({ name: 'old.txt', path: '/test/old.txt' })],
+        selectedFiles: ['/test/old.txt'],
+      });
+
+      await useAppStore.getState().renameFile('a\\b.txt');
+
+      expect(mockInvoke).toHaveBeenCalledWith('rename_file', {
+        fromPath: '/test/old.txt',
+        toPath: '/test/a\\b.txt',
+      });
+      expect(mockInvoke).not.toHaveBeenCalledWith('create_nested_folders', expect.anything());
+    });
+
+    it('a backslash in the new name makes folders on Windows', async () => {
+      vi.mocked(getPlatform).mockReturnValue({ isMac: false, isWindows: true, isLinux: false });
+      try {
+        useAppStore.setState({
+          currentPath: 'C:\\test',
+          renameTargetPath: 'C:\\test\\old.txt',
+          files: [fileItem({ name: 'old.txt', path: 'C:\\test\\old.txt' })],
+          selectedFiles: ['C:\\test\\old.txt'],
+        });
+        answerCommands({ create_nested_folders: 'C:\\test\\sub' });
+
+        await useAppStore.getState().renameFile('sub\\new.txt');
+
+        expect(mockInvoke).toHaveBeenCalledWith('create_nested_folders', {
+          baseDir: 'C:\\test\\',
+          nestedPath: 'sub',
+        });
+        expect(mockInvoke).toHaveBeenCalledWith('rename_file', {
+          fromPath: 'C:\\test\\old.txt',
+          toPath: 'C:\\test\\sub\\new.txt',
+        });
+      } finally {
+        vi.mocked(getPlatform).mockReturnValue({ isMac: false, isWindows: false, isLinux: true });
+      }
+    });
+
+    it('accepting the listed name renames nothing and keeps a final space', async () => {
+      useUndoStore.setState({ stack: [] });
+      useAppStore.setState({
+        files: [fileItem({ name: 'proof.pdf ', path: '/test/proof.pdf ' })],
+        renameTargetPath: '/test/proof.pdf ',
+        justCreatedPath: '/test/proof.pdf ',
+      });
+
+      await useAppStore.getState().renameFile('proof.pdf ');
+
+      expect(mockInvoke).not.toHaveBeenCalledWith('rename_file', expect.anything());
+      expect(useAppStore.getState().renameTargetPath).toBeUndefined();
+      expect(useAppStore.getState().justCreatedPath).toBeUndefined();
+      expect(useUndoStore.getState().stack).toEqual([]);
+    });
+
+    it('renames to a name that starts with a letter and a colon outside Windows', async () => {
+      useAppStore.setState({
+        currentPath: '/jobs',
+        files: [fileItem({ name: 'notes.txt', path: '/jobs/notes.txt' })],
+        renameTargetPath: '/jobs/notes.txt',
+      });
+
+      await useAppStore.getState().renameFile('Q: notes.txt');
+
+      expect(mockInvoke).toHaveBeenCalledWith('rename_file', {
+        fromPath: '/jobs/notes.txt',
+        toPath: '/jobs/Q: notes.txt',
+      });
+    });
+
+    it('sends a blank folder part to be refused, and renames nothing', async () => {
+      useAppStore.setState({
+        currentPath: '/jobs',
+        files: [fileItem({ name: 'draft.pdf', path: '/jobs/draft.pdf' })],
+        renameTargetPath: '/jobs/draft.pdf',
+      });
+      const fallback = mockInvoke.getMockImplementation()!;
+      mockInvoke.mockImplementation((cmd, payload) =>
+        cmd === 'create_nested_folders'
+          ? Promise.reject(new Error('Folder name cannot be empty'))
+          : fallback(cmd, payload)
+      );
+
+      await useAppStore.getState().renameFile('Proofs/ /final.pdf');
+
+      expect(mockInvoke).toHaveBeenCalledWith('create_nested_folders', {
+        baseDir: '/jobs/',
+        nestedPath: 'Proofs/ ',
+      });
+      expect(mockInvoke).not.toHaveBeenCalledWith('rename_file', expect.anything());
+    });
+
+    it('refuses a . or .. part before it makes any folder', async () => {
+      useAppStore.setState({
+        currentPath: '/jobs',
+        files: [fileItem({ name: 'proof.pdf', path: '/jobs/proof.pdf' })],
+        renameTargetPath: '/jobs/proof.pdf',
+      });
+
+      await useAppStore.getState().renameFile('Approved/..');
+
+      expect(mockMessage).toHaveBeenCalledWith(
+        'A name cannot be . or ..',
+        expect.objectContaining({ title: 'Invalid Name' })
+      );
+      expect(mockInvoke).not.toHaveBeenCalledWith('create_nested_folders', expect.anything());
+      expect(mockInvoke).not.toHaveBeenCalledWith('rename_file', expect.anything());
+    });
+
+    it('refuses a full path and keeps the rename box open', async () => {
+      useAppStore.setState({
+        currentPath: '/jobs',
+        files: [fileItem({ name: 'draft.pdf', path: '/jobs/draft.pdf' })],
+        renameTargetPath: '/jobs/draft.pdf',
+      });
+
+      await useAppStore.getState().renameFile('/Users/alice/Desktop/proof.pdf');
+
+      expect(mockMessage).toHaveBeenCalledWith(
+        'A new name cannot be a full path.',
+        expect.objectContaining({ title: 'Invalid Name' })
+      );
+      expect(mockInvoke).not.toHaveBeenCalledWith('create_nested_folders', expect.anything());
+      expect(mockInvoke).not.toHaveBeenCalledWith('rename_file', expect.anything());
+      expect(useAppStore.getState().renameTargetPath).toBe('/jobs/draft.pdf');
+    });
+
+    it('a blank draft renames nothing and ends the naming of a new item', async () => {
+      useAppStore.setState({
+        files: [fileItem({ name: 'Untitled', path: '/test/Untitled' })],
+        renameTargetPath: '/test/Untitled',
+        justCreatedPath: '/test/Untitled',
+      });
+
+      await useAppStore.getState().renameFile('  ');
+
+      expect(mockInvoke).not.toHaveBeenCalledWith('rename_file', expect.anything());
+      expect(useAppStore.getState().renameTargetPath).toBeUndefined();
+      expect(useAppStore.getState().justCreatedPath).toBeUndefined();
+    });
+
+    it('a space typed around the listed name renames nothing', async () => {
+      useUndoStore.setState({ stack: [] });
+      useAppStore.setState({
+        files: [fileItem({ name: 'proof.pdf', path: '/test/proof.pdf' })],
+        renameTargetPath: '/test/proof.pdf',
+      });
+
+      await useAppStore.getState().renameFile('proof.pdf ');
+
+      expect(mockInvoke).not.toHaveBeenCalledWith('rename_file', expect.anything());
+      expect(useAppStore.getState().renameTargetPath).toBeUndefined();
+      expect(useUndoStore.getState().stack).toEqual([]);
+    });
+
+    it('renames an item in the root folder to a path in the root', async () => {
+      useAppStore.setState({
+        currentPath: '/',
+        renameTargetPath: '/proof.pdf',
+        files: [fileItem({ name: 'proof.pdf', path: '/proof.pdf' })],
+        selectedFiles: ['/proof.pdf'],
+      });
+
+      await useAppStore.getState().renameFile('final.pdf');
+
+      expect(mockInvoke).toHaveBeenCalledWith('rename_file', {
+        fromPath: '/proof.pdf',
+        toPath: '/final.pdf',
+      });
+    });
+
+    it('a nested rename at a Windows drive root starts from the root', async () => {
+      vi.mocked(getPlatform).mockReturnValue({ isMac: false, isWindows: true, isLinux: false });
+      try {
+        useAppStore.setState({
+          currentPath: 'E:\\',
+          renameTargetPath: 'E:\\proof.pdf',
+          files: [fileItem({ name: 'proof.pdf', path: 'E:\\proof.pdf' })],
+          selectedFiles: ['E:\\proof.pdf'],
+        });
+        answerCommands({ create_nested_folders: 'E:\\Approved' });
+
+        await useAppStore.getState().renameFile('Approved\\proof.pdf');
+
+        expect(mockInvoke).toHaveBeenCalledWith('create_nested_folders', {
+          baseDir: 'E:\\',
+          nestedPath: 'Approved',
+        });
+        expect(mockInvoke).toHaveBeenCalledWith('rename_file', {
+          fromPath: 'E:\\proof.pdf',
+          toPath: 'E:\\Approved\\proof.pdf',
+        });
+      } finally {
+        vi.mocked(getPlatform).mockReturnValue({ isMac: false, isWindows: false, isLinux: true });
+      }
     });
   });
 

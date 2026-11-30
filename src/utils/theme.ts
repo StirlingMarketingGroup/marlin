@@ -1,6 +1,7 @@
 import { readDir, readTextFile } from '@tauri-apps/plugin-fs';
 import { BaseDirectory } from '@tauri-apps/api/path';
 import { normalizeHexColor } from '@/utils/accent';
+import { basename } from '@/utils/pathUtils';
 import { defaultDarkTheme, defaultLightTheme } from '@/themes/default';
 import type { ThemeColorScheme, ThemeDefinition } from '@/types';
 
@@ -59,7 +60,7 @@ const slugify = (value: string) =>
     .replace(/(^-|-$)+/g, '');
 
 const extractBasename = (filePath: string | undefined, extension: RegExp): string | undefined =>
-  filePath?.split(/[\\/]/).pop()?.replace(extension, '');
+  filePath === undefined ? undefined : basename(filePath).replace(extension, '');
 
 const inferScheme = (background: string): ThemeColorScheme =>
   luminance(background) < 0.5 ? 'dark' : 'light';

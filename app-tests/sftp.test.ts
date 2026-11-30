@@ -372,6 +372,43 @@ test(
     expect(await fs.readFile(path.join(pasted, '.env'), 'utf8')).toBe('one\n');
     expect(await fs.readFile(path.join(pasted, 'notes: draft.txt'), 'utf8')).toBe('draft\n');
 
+    // A final space is part of the name, so the copy and the paste keep it (#720).
+    const spacedName = 'report.txt ';
+    const spacedBytes = 'ends with a space\n';
+    await fs.writeFile(path.join(served, spacedName), spacedBytes);
+    await runCommand(browser, 'download_and_copy_to_clipboard', {
+      paths: [`${remote}/${spacedName}`],
+      isCut: false,
+    });
+    let spacedCopy = '';
+    await browser.waitUntil(
+      async () => {
+        const contents = (await runCommand(browser, 'clipboard_get_contents')) as {
+          filePaths?: string[];
+        };
+        const file = contents?.filePaths?.[0];
+        if (contents?.filePaths?.length !== 1 || file === undefined) return false;
+        if (path.basename(file) !== spacedName) return false;
+        spacedCopy = file;
+        return true;
+      },
+      { timeout: 10_000, timeoutMsg: 'the copy of report.txt  never reached the clipboard' }
+    );
+    const spacedPaste = await runCommand(browser, 'paste_items_to_location', {
+      destination: pasted,
+      sourcePaths: [spacedCopy],
+      isCut: false,
+    });
+    expect(spacedPaste).toEqual({
+      pastedPaths: [path.join(pasted, spacedName)],
+      keptPaths: [],
+      linksKept: 0,
+      skippedCount: 0,
+      errorMessage: null,
+      cancelled: false,
+    });
+    expect(await fs.readFile(path.join(pasted, spacedName), 'utf8')).toBe(spacedBytes);
+
     // A paste of the same local file twice: the second takes the next free name (#671).
     const notes = path.join(files, 'notes.txt');
     await fs.writeFile(notes, 'notes from this computer\n');
@@ -467,10 +504,14 @@ test.skipIf(process.platform === 'linux')(
     try {
       await fs.writeFile(path.join(served, 'moving.txt'), 'moving\n');
       await fs.writeFile(path.join(served, 'changed.txt'), 'before\n');
+      await fs.writeFile(path.join(served, 'proof.pdf'), 'keep me\n');
+      await fs.writeFile(path.join(served, 'proof.pdf '), 'move me\n');
       // A cut within the second of the write is racy, so both times are one minute in the past.
       const past = new Date(Date.now() - 60_000);
       await fs.utimes(path.join(served, 'moving.txt'), past, past);
       await fs.utimes(path.join(served, 'changed.txt'), past, past);
+      await fs.utimes(path.join(served, 'proof.pdf'), past, past);
+      await fs.utimes(path.join(served, 'proof.pdf '), past, past);
 
       // A remote folder never reports a watch, so this types the address instead of openFolder.
       const pathInput = browser.$('[data-testid="path-input"]');
@@ -542,6 +583,36 @@ test.skipIf(process.platform === 'linux')(
       await browser.waitUntil(async () => !(await rowNames(browser)).includes('moving.txt'), {
         timeout: 10_000,
         timeoutMsg: 'the first window still lists moving.txt',
+      });
+
+      // The name with a final space is a different file from the one without it (#810).
+      await fileRow(browser, 'proof.pdf ').click();
+      await browser.keys([commandOrControl, 'x']);
+      await waitForCut(browser, `${remote}/proof.pdf `);
+      await browser.switchWindow(newHandle);
+      await browser.keys([commandOrControl, 'v']);
+      const movedProof = path.join(dest, 'proof.pdf ');
+      await browser.waitUntil(
+        async () =>
+          fs.readFile(movedProof, 'utf8').then(
+            (text) => text === 'move me\n',
+            () => false
+          ),
+        { timeout: 10_000, timeoutMsg: 'the paste never wrote proof.pdf ' }
+      );
+      await browser.waitUntil(
+        async () =>
+          fs.access(path.join(served, 'proof.pdf ')).then(
+            () => false,
+            () => true
+          ),
+        { timeout: 10_000, timeoutMsg: 'proof.pdf  stayed on the server' }
+      );
+      expect(await fs.readFile(path.join(served, 'proof.pdf'), 'utf8')).toBe('keep me\n');
+      await browser.switchWindow('main');
+      await browser.waitUntil(async () => !(await rowNames(browser)).includes('proof.pdf '), {
+        timeout: 10_000,
+        timeoutMsg: 'the first window still lists proof.pdf ',
       });
 
       await fileRow(browser, 'changed.txt').waitForExist({

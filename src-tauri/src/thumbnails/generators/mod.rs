@@ -75,7 +75,7 @@ impl ThumbnailGenerator {
         }
 
         if request.path.starts_with("gdrive://") {
-            let (email, path) = parse_gdrive_path(&request.path)?;
+            let (email, path) = crate::locations::gdrive::parse_gdrive_uri(&request.path)?;
             let file_name = path.rsplit('/').next().unwrap_or_default();
 
             let file_id =
@@ -397,52 +397,9 @@ impl ThumbnailGenerator {
     }
 }
 
-/// Parse a `gdrive://user@domain/path` URI into (email, decoded_path).
-fn parse_gdrive_path(raw: &str) -> Result<(String, String), String> {
-    crate::locations::gdrive::parse_gdrive_uri(raw)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn test_parse_gdrive_path_basic() {
-        let (email, path) = parse_gdrive_path("gdrive://brian@smg.gg/My Drive/file.zpl").unwrap();
-        assert_eq!(email, "brian@smg.gg");
-        assert_eq!(path, "/My Drive/file.zpl");
-    }
-
-    #[test]
-    fn test_parse_gdrive_path_spaces() {
-        let (email, path) =
-            parse_gdrive_path("gdrive://brian@smg.gg/My Drive/shipping-label-fedex real test.zpl")
-                .unwrap();
-        assert_eq!(email, "brian@smg.gg");
-        assert_eq!(path, "/My Drive/shipping-label-fedex real test.zpl");
-    }
-
-    #[test]
-    fn test_parse_gdrive_path_shared() {
-        let (email, path) =
-            parse_gdrive_path("gdrive://user@example.com/Shared with me/doc.pdf").unwrap();
-        assert_eq!(email, "user@example.com");
-        assert_eq!(path, "/Shared with me/doc.pdf");
-    }
-
-    #[test]
-    fn test_parse_gdrive_path_nested() {
-        let (email, path) =
-            parse_gdrive_path("gdrive://a@b.co/My Drive/folder/sub folder/file name.png").unwrap();
-        assert_eq!(email, "a@b.co");
-        assert_eq!(path, "/My Drive/folder/sub folder/file name.png");
-    }
-
-    #[test]
-    fn test_parse_gdrive_path_invalid() {
-        assert!(parse_gdrive_path("not-a-url").is_err());
-        assert!(parse_gdrive_path("gdrive:///no-host").is_err());
-    }
 
     #[test]
     fn pdf_and_ai_go_to_the_pdf_generator() {

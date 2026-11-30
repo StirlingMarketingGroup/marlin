@@ -263,7 +263,6 @@ export default function FileGrid({ files, preferences }: FileGridProps) {
   const {
     renameTargetPath,
     renameLoading,
-    setRenameTarget,
     renameFile,
     cancelRename: cancelRenameAction,
     justCreatedPath,
@@ -624,12 +623,7 @@ export default function FileGrid({ files, preferences }: FileGridProps) {
   }, [renameTargetPath, renameText, tile]);
 
   const commitRename = async () => {
-    const name = (renameText || '').trim();
-    if (!name) {
-      setRenameTarget(undefined);
-      return;
-    }
-    await renameFile(name);
+    await renameFile(renameText);
     // A refused rename leaves the box open with the name still in it. Clear the box only once it
     // closed, so the next rename does not flash this name.
     if (!useAppStore.getState().renameTargetPath) setRenameText('');

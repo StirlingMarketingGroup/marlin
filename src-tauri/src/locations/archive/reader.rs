@@ -145,13 +145,12 @@ fn normalize_entry_path(raw: &str) -> Result<String, String> {
         return Err("Archive entry contains NUL byte".to_string());
     }
 
-    let trimmed = raw.trim();
-    if trimmed.is_empty() {
+    if raw.trim().is_empty() {
         return Ok(String::new());
     }
 
-    let mut value = trimmed.replace('\\', "/");
-    if value.starts_with('/') || value.starts_with("//") {
+    let mut value = raw.replace('\\', "/");
+    if value.starts_with('/') {
         return Err(format!("Refusing absolute archive entry path: {raw}"));
     }
     if value.len() >= 2 {
@@ -180,15 +179,14 @@ fn normalize_entry_path(raw: &str) -> Result<String, String> {
 }
 
 pub fn normalize_internal_path(raw: &str) -> Result<String, String> {
-    let trimmed = raw.trim();
-    if trimmed.is_empty() {
+    if raw.trim().is_empty() {
         return Ok("/".to_string());
     }
-    if trimmed.contains('\0') {
+    if raw.contains('\0') {
         return Err("Archive path contains NUL byte".to_string());
     }
 
-    let value = trimmed.replace('\\', "/");
+    let value = raw.replace('\\', "/");
     if value.len() >= 2 {
         let bytes = value.as_bytes();
         if bytes[1] == b':' && bytes[0].is_ascii_alphabetic() {
@@ -983,6 +981,12 @@ mod tests {
     use std::io::Write;
     use zip::write::SimpleFileOptions;
     use zip::ZipWriter;
+
+    #[test]
+    fn an_entry_name_keeps_its_spaces() {
+        assert_eq!(normalize_entry_path(" proof.pdf ").unwrap(), " proof.pdf ");
+        assert_eq!(normalize_internal_path(" proof.pdf ").unwrap(), "/ proof.pdf ");
+    }
 
     fn write_test_zip(path: &Path, entries: &[(&str, &[u8])]) {
         let mut writer = ZipWriter::new(File::create(path).unwrap());

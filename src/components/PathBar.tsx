@@ -33,7 +33,13 @@ import GitRepoBadge from '@/components/GitRepoBadge';
 import SymlinkBadge from '@/components/SymlinkBadge';
 import { useDragStore } from '@/store/useDragStore';
 import { formatArchivePathForDisplay, isArchiveUri } from '@/utils/archiveUri';
-import { parentPath, resolveTypedPath } from '@/utils/pathUtils';
+import {
+  folderKey,
+  isNativeWindowsPath,
+  parentPath,
+  resolveTypedPath,
+  storedPath,
+} from '@/utils/pathUtils';
 
 const MAX_SUGGESTIONS = 50;
 
@@ -41,13 +47,6 @@ interface PathSuggestion {
   value: string;
   display: string;
 }
-
-const normalizeForCompare = (value: string): string => {
-  if (!value) return '/';
-  const replaced = value.replace(/\\/g, '/');
-  const trimmed = replaced.length > 1 && replaced.endsWith('/') ? replaced.slice(0, -1) : replaced;
-  return trimmed || '/';
-};
 
 export default function PathBar() {
   const {
@@ -69,17 +68,19 @@ export default function PathBar() {
   const [activeSuggestion, setActiveSuggestion] = useState(-1);
   const [isFocused, setIsFocused] = useState(false);
   // The typed text split at its last separator: the folder to list and the start of a name in it.
-  // `folder` is that folder as a location, in the form `normalizeForCompare` gives.
+  // `folder` is that folder as a location, in the form `folderKey` gives.
   const [query, setQuery] = useState<{
     folderText: string;
     typedName: string;
     folder: string;
   } | null>(null);
-  // The folder listed for suggestions when it is not the current folder.
-  // `entries` is null while the request is out. A failed request leaves it empty.
-  const [listing, setListing] = useState<{ folder: string; entries: FileItem[] | null } | null>(
-    null
-  );
+  // The folder listed for suggestions when it is not the current folder. `result` is its entries
+  // and the address the store keeps for it, once the read succeeds. A failed read leaves `result`
+  // null, so the folder lists nothing and is not read again until the bar is focused again.
+  const [listing, setListing] = useState<{
+    folder: string;
+    result: { entries: FileItem[]; stored: string } | null;
+  } | null>(null);
   const [isMaximized, setIsMaximized] = useState(false);
   const [remoteDragGhost, setRemoteDragGhost] = useState<{
     x: number;
@@ -136,21 +137,23 @@ export default function PathBar() {
   const suggestions = useMemo<PathSuggestion[]>(() => {
     if (!query) return [];
     const { folderText, typedName, folder } = query;
-    // While the current folder loads, `files` can still hold the folder before it.
-    const entries =
-      folder === normalizeForCompare(currentPath)
+    // The folder's entries, and the address its preferences are saved under. While the current
+    // folder loads, `files` can still hold the folder before it.
+    const listed =
+      folder === folderKey(currentPath)
         ? loading
-          ? []
-          : files
+          ? null
+          : { entries: files, stored: currentPath }
         : listing?.folder === folder
-          ? (listing.entries ?? [])
-          : [];
+          ? listing.result
+          : null;
+    if (!listed) return [];
     const separator = folderText.slice(-1);
     const typedLower = typedName.toLocaleLowerCase();
     const showHidden =
       typedName.startsWith('.') ||
-      (directoryPreferences[folder]?.showHidden ?? globalPreferences.showHidden);
-    return entries
+      (directoryPreferences[listed.stored]?.showHidden ?? globalPreferences.showHidden);
+    return listed.entries
       .filter(
         (entry) =>
           entry.is_directory &&
@@ -188,7 +191,14 @@ export default function PathBar() {
   // The one place that turns text into a query. The caret is at the end of `text`.
   const suggestFor = (text: string) => {
     setActiveSuggestion(-1);
-    const lastSlash = Math.max(text.lastIndexOf('/'), text.lastIndexOf('\\'));
+    // A typed share uses backslashes on every platform (`\\server\share`, `smb:\\`). A backslash separates a local name only on Windows, and never in any other provider address.
+    const trimmed = text.trim();
+    const backslashSeparates =
+      isNativeWindowsPath(trimmed) || trimmed.startsWith('\\\\') || /^smb:/i.test(trimmed);
+    const lastSlash = Math.max(
+      text.lastIndexOf('/'),
+      backslashSeparates ? text.lastIndexOf('\\') : -1
+    );
     // An archive address keeps its inner path in a query parameter, so its text has no folder to list.
     if (lastSlash < 0 || isArchiveUri(text)) {
       setQuery(null);
@@ -197,20 +207,25 @@ export default function PathBar() {
     const folderText = text.slice(0, lastSlash + 1);
     // The folder is listed as the location Enter would open, so `~/` and a Windows share path list too.
     const folderLocation = resolveTypedPath(folderText, homeDir);
-    const folder = normalizeForCompare(folderLocation);
-    setQuery({ folderText, typedName: text.slice(lastSlash + 1), folder });
+    const folder = folderKey(folderLocation);
+    setQuery({
+      folderText,
+      typedName: text.slice(lastSlash + 1),
+      folder,
+    });
 
-    if (folder === normalizeForCompare(currentPath) || folder === listing?.folder) return;
+    if (folder === folderKey(currentPath) || folder === listing?.folder) return;
     // One listing per folder: later edits in the same folder wait on the same request.
-    setListing({ folder, entries: null });
-    void invoke<DirectoryListingResponse>('read_directory', { path: folderLocation })
-      .catch((error) => {
-        console.warn('Failed to fetch path suggestions:', error);
-        return { entries: [] };
-      })
-      .then(({ entries }) =>
-        setListing((current) => (current?.folder === folder ? { folder, entries } : current))
-      );
+    setListing({ folder, result: null });
+    void invoke<DirectoryListingResponse>('read_directory', { path: folderLocation }).then(
+      ({ entries, location }) =>
+        setListing((current) =>
+          current?.folder === folder
+            ? { folder, result: { entries, stored: storedPath(location) } }
+            : current
+        ),
+      (error) => console.warn('Failed to fetch path suggestions:', error)
+    );
   };
 
   const completeWith = (suggestion: PathSuggestion) => {
@@ -306,6 +321,12 @@ export default function PathBar() {
       // The files the person asked for take the focus. The blur closes the list and drops the
       // draft, so it goes first: a failure puts the text back.
       inputRef.current?.blur();
+      // Enter on the open folder's own address reads it again, as the refresh button does.
+      // Typed text is trimmed, and this address may end in a space.
+      if (target === currentPath) {
+        void useAppStore.getState().refreshCurrentDirectory();
+        return;
+      }
       navigateTo(target, { typed: true });
     } else if (e.key === 'Escape') {
       setEditPath(currentPath);

@@ -27,7 +27,16 @@ import { open as openShell } from '@tauri-apps/plugin-shell';
 import { ask, message, open as openDialog } from '@tauri-apps/plugin-dialog';
 import { getPlatform } from '@/hooks/usePlatform';
 import { getExtractableArchiveFormat, isArchiveFile, isMacOSBundle } from '@/utils/fileTypes';
-import { basename, isInFolder, parentPath, resolveTypedPath } from '@/utils/pathUtils';
+import {
+  basename,
+  folderPrefix,
+  isInFolder,
+  isNativeWindowsPath,
+  normalizePath,
+  parentPath,
+  resolveTypedPath,
+  storedPath,
+} from '@/utils/pathUtils';
 import { useToastStore } from './useToastStore';
 import {
   useUndoStore,
@@ -111,92 +120,6 @@ interface GitStatusCacheEntry {
   status: GitStatus | null;
   timestamp: number;
 }
-
-const normalizePath = (input: string): string => {
-  const raw = (input ?? '').trim();
-  if (!raw) return '/';
-
-  // Check for URI scheme (e.g., gdrive://, smb://, s3://)
-  // URI format: scheme://authority/path
-  const uriMatch = raw.match(/^([a-zA-Z][a-zA-Z0-9+.-]*):\/\//);
-  if (uriMatch) {
-    // For URIs, preserve scheme and authority, only normalize path portion
-    const scheme = uriMatch[1];
-    const afterScheme = raw.slice(uriMatch[0].length);
-    const slashIdx = afterScheme.indexOf('/');
-    if (slashIdx === -1) {
-      // Just scheme://authority with no path
-      return raw;
-    }
-    const authority = afterScheme.slice(0, slashIdx);
-    const pathPart = afterScheme.slice(slashIdx);
-    // Clean up the path part (remove double slashes, etc.) but keep it simple
-    const cleanPath = pathPart.replace(/\/+/g, '/').replace(/\/$/, '') || '/';
-    return `${scheme}://${authority}${cleanPath}`;
-  }
-
-  let path = raw.replace(/\\/g, '/');
-  let drivePrefix = '';
-
-  if (/^[A-Za-z]:/.test(path)) {
-    drivePrefix = path.slice(0, 2);
-    path = path.slice(2);
-  }
-
-  let rootPrefix = '';
-  if (!drivePrefix && path.startsWith('//')) {
-    rootPrefix = '//';
-    path = path.slice(2);
-  }
-
-  if (drivePrefix) {
-    // Ensure we treat drive paths as absolute
-    path = path.replace(/^\/+/, '');
-    rootPrefix = '/';
-  } else if (path.startsWith('/')) {
-    rootPrefix = '/';
-  }
-
-  path = path.replace(/^\/+/, '');
-
-  const segments: string[] = [];
-  for (const segment of path.split('/')) {
-    if (!segment || segment === '.') continue;
-    if (segment === '..') {
-      if (segments.length > 0) {
-        segments.pop();
-      } else if (!drivePrefix && !rootPrefix) {
-        segments.push(segment);
-      }
-      continue;
-    }
-    segments.push(segment);
-  }
-
-  let normalized = segments.join('/');
-
-  if (drivePrefix) {
-    normalized = `${drivePrefix}/${normalized}`;
-    if (!segments.length) normalized = `${drivePrefix}/`;
-  } else if (rootPrefix) {
-    normalized = `${rootPrefix}${normalized}`;
-    if (!segments.length) normalized = rootPrefix || '/';
-  } else if (!normalized) {
-    normalized = '.';
-  }
-
-  const driveRoot = drivePrefix ? `${drivePrefix}/` : null;
-  if (driveRoot && normalized === driveRoot) {
-    return driveRoot;
-  }
-
-  if (normalized.length > 1 && normalized.endsWith('/')) {
-    normalized = normalized.slice(0, -1);
-  }
-
-  if (!normalized) return '/';
-  return normalized;
-};
 
 const getUriScheme = (value: string): string | null => {
   const match = value.match(/^([a-zA-Z][a-zA-Z0-9+.-]*):\/\//);
@@ -780,25 +703,20 @@ export const useAppStore = create<AppState>((set, get) => ({
 
     // A Google Drive folder link opens the folder it names.
     let location: string;
-    const gdriveId = parseGoogleDriveUrl(path.trim());
+    const gdriveId = options?.typed ? parseGoogleDriveUrl(path.trim()) : null;
     if (gdriveId) {
-      // A typed link that cannot be opened goes back to the path bar with the reason.
-      // Any other gets a dialog.
-      const cannotOpen = async (reason: string) => {
-        if (options?.typed) {
-          set({ failedAddress: { text: path, reason } });
-        } else {
-          await message(reason, { title: 'Cannot Open Folder', kind: 'error' });
-        }
-      };
-
       // Resolve the folder ID to a path
       const accountEmails = get().googleAccounts.map((a) => a.email);
       if (accountEmails.length === 0) {
         console.error('No Google accounts connected');
-        await cannotOpen(
-          'No Google Drive accounts are connected. Please add an account in the sidebar first.'
-        );
+        // A link that cannot be opened goes back to the path bar with the reason.
+        set({
+          failedAddress: {
+            text: path,
+            reason:
+              'No Google Drive accounts are connected. Please add an account in the sidebar first.',
+          },
+        });
         return;
       }
 
@@ -813,9 +731,13 @@ export const useAppStore = create<AppState>((set, get) => ({
       // The link resolves over the network. A folder the user opened meanwhile wins.
       if (get().currentPath !== startPath) return;
       if (!resolved) {
-        await cannotOpen(
-          'Could not access this Google Drive folder. Make sure the folder exists and you have access with one of your connected accounts.'
-        );
+        set({
+          failedAddress: {
+            text: path,
+            reason:
+              'Could not access this Google Drive folder. Make sure the folder exists and you have access with one of your connected accounts.',
+          },
+        });
         return;
       }
       const [email, resolvedPath, folderName] = resolved;
@@ -823,8 +745,8 @@ export const useAppStore = create<AppState>((set, get) => ({
       location = `gdrive://${email}${resolvedPath}`;
       console.info('[navigateTo] Resolved Google Drive URL to:', location);
     } else {
-      // Normalize path (handles URIs like gdrive://, smb://, etc.)
-      location = normalizePath(resolveTypedPath(path, get().homeDir));
+      // Text a person typed is resolved. A listed address is already a path, spaces included.
+      location = normalizePath(options?.typed ? resolveTypedPath(path, get().homeDir) : path);
     }
     // For URIs, use the URI as locationRaw; for file paths, convert to file:// URI
     const isUri = /^[a-zA-Z][a-zA-Z0-9+.-]*:\/\//.test(location);
@@ -1130,11 +1052,7 @@ export const useAppStore = create<AppState>((set, get) => ({
       // The user opened another folder while this one was being read.
       if (get().currentPath !== currentPath) return { outcome: 'superseded' };
 
-      // For non-file schemes (gdrive://, smb://, archive://), keep the raw URI directly.
-      const useRawPath = listing.location.scheme !== 'file';
-      const normalized = useRawPath
-        ? listing.location.raw
-        : normalizePath(listing.location.displayPath || listing.location.path);
+      const normalized = storedPath(listing.location);
 
       const mergedEntries = uniqueFilesByPath(listing.entries, get().files);
 
@@ -1216,11 +1134,7 @@ export const useAppStore = create<AppState>((set, get) => ({
       // The user opened another folder while this one was being read.
       if (get().currentPath !== currentPath) return { outcome: 'superseded' };
 
-      // For non-file schemes, keep raw URI directly (streaming is typically local only).
-      const useRawPath = response.location.scheme !== 'file';
-      const normalized = useRawPath
-        ? response.location.raw
-        : normalizePath(response.location.displayPath || response.location.path);
+      const normalized = storedPath(response.location);
       const locationRaw = response.location.raw;
 
       set((state) => {
@@ -1390,7 +1304,7 @@ export const useAppStore = create<AppState>((set, get) => ({
           : `${trashedCount} items moved to Trash.`;
 
       const undoToken = response.undoToken;
-      const isMacPlatform = typeof navigator !== 'undefined' && /mac/i.test(navigator.userAgent);
+      const isMacPlatform = getPlatform().isMac;
       const infoMessage =
         undoToken || !isMacPlatform ? messageText : `${messageText} Restore via Finder if needed.`;
 
@@ -1585,9 +1499,7 @@ export const useAppStore = create<AppState>((set, get) => ({
       console.warn('Fallback open_path failed:', fallbackError);
     }
 
-    const platform = typeof navigator !== 'undefined' ? navigator.platform.toLowerCase() : '';
-    const isMac = platform.includes('mac');
-    const isWindows = platform.includes('win');
+    const { isMac, isWindows } = getPlatform();
 
     let applicationPath: string | undefined;
     try {
@@ -1631,16 +1543,9 @@ export const useAppStore = create<AppState>((set, get) => ({
         applicationPath,
       });
 
-      if (isMac) {
-        lastOpenWithDefaultPath = applicationPath;
-      } else {
-        const slashIndex = Math.max(
-          applicationPath.lastIndexOf('/'),
-          applicationPath.lastIndexOf('\\')
-        );
-        lastOpenWithDefaultPath =
-          slashIndex >= 0 ? applicationPath.slice(0, slashIndex) : applicationPath;
-      }
+      lastOpenWithDefaultPath = isMac
+        ? applicationPath
+        : folderPrefix(applicationPath) || applicationPath;
     } catch (error) {
       console.error('Open with application failed:', error);
       const messageText = error instanceof Error ? error.message : String(error);
@@ -2940,26 +2845,42 @@ export const useAppStore = create<AppState>((set, get) => ({
     const state = get();
     const target = state.renameTargetPath;
     if (!target) return;
+    const listed = state.files.find((file) => file.path === target)?.name;
     const trimmed = (newName || '').trim();
-    if (!trimmed) {
-      set({ renameTargetPath: undefined });
+    // A blank draft, or the listed name unchanged, renames nothing. The listed name is not typed
+    // text, so it keeps its spaces. Either way the naming of a new item is over.
+    if (!trimmed || newName === listed || trimmed === listed) {
+      set({
+        renameTargetPath: undefined,
+        justCreatedPath: state.justCreatedPath === target ? undefined : state.justCreatedPath,
+      });
       return;
     }
 
-    const sep = target.includes('\\') ? '\\' : '/';
-    const lastSep = Math.max(target.lastIndexOf('/'), target.lastIndexOf('\\'));
-    const parent = lastSep >= 0 ? target.slice(0, lastSep) : state.currentPath;
-    const hasSlash = /[\\/]/.test(trimmed);
+    // An address is its folder, separator included, then its name. A rename keeps the folder.
+    const folder = folderPrefix(target);
+    const sep = folder.slice(-1);
+    const windows = isNativeWindowsPath(target);
+    const typedName = windows ? trimmed.replace(/\\/g, '/') : trimmed;
+    const hasSlash = typedName.includes('/');
+    // The parts of the new name. A blank part stays, so `create_nested_folders` refuses it rather
+    // than skipping it.
+    const segments = typedName.split('/').filter((part) => part.length > 0);
     const isJustCreated = state.justCreatedPath === target;
 
-    // For remote paths, don't allow slashes (nested creation not supported)
+    let refusal: string | undefined;
     if (hasSlash && state.currentPath?.includes('://')) {
+      refusal = 'Nested folder creation is not supported for remote paths.';
+    } else if (typedName.startsWith('/') || (windows && /^[A-Za-z]:/.test(typedName))) {
+      // A pasted full path would lose its root and land inside this folder.
+      refusal = 'A new name cannot be a full path.';
+    } else if (segments.some((part) => part === '.' || part === '..')) {
+      // Checked here, so no folder is made before the rename would fail.
+      refusal = 'A name cannot be . or ..';
+    }
+    if (refusal) {
       try {
-        await message('Nested folder creation is not supported for remote paths.', {
-          title: 'Invalid Name',
-          kind: 'warning',
-          okLabel: 'OK',
-        });
+        await message(refusal, { title: 'Invalid Name', kind: 'warning', okLabel: 'OK' });
       } catch (error) {
         console.warn('Failed to show invalid-name warning:', error);
       }
@@ -2970,40 +2891,27 @@ export const useAppStore = create<AppState>((set, get) => ({
     set({ renameLoading: true });
 
     try {
-      let finalPath: string;
+      let finalPath = `${folder}${typedName}`;
 
       if (hasSlash) {
         // VSCode-style: create nested directories
-        // Normalize to forward slashes and split
-        const normalized = trimmed.replace(/\\/g, '/');
-        const segments = normalized.split('/').filter((s) => s.trim());
-
-        if (segments.length === 0) {
-          set({ renameLoading: false });
-          return;
-        }
-
         // The nested path is: parentSegments/finalName
         const parentSegments = segments.slice(0, -1);
         const finalName = segments[segments.length - 1];
 
-        // Create intermediate directories if any
-        let moveToParent = parent;
+        // Create intermediate directories if any. The answer has no final separator.
+        let moveToParent = folder;
         if (parentSegments.length > 0) {
-          moveToParent = await invoke<string>('create_nested_folders', {
-            baseDir: parent,
+          const created = await invoke<string>('create_nested_folders', {
+            baseDir: folder,
             nestedPath: parentSegments.join('/'),
           });
+          moveToParent = `${created}${sep}`;
         }
-
-        // Now rename/move the file to the new location
-        finalPath = moveToParent ? `${moveToParent}${sep}${finalName}` : finalName;
-        await invoke('rename_file', { fromPath: target, toPath: finalPath });
-      } else {
-        // Simple rename without slashes
-        finalPath = parent ? `${parent}${sep}${trimmed}` : trimmed;
-        await invoke('rename_file', { fromPath: target, toPath: finalPath });
+        finalPath = `${moveToParent}${finalName}`;
       }
+
+      await invoke('rename_file', { fromPath: target, toPath: finalPath });
 
       set({
         renameTargetPath: undefined,

@@ -200,9 +200,7 @@ export default function ContextMenu({ x, y, isFileContext, onRequestClose }: Con
             <button
               className="w-full text-left px-3 py-2 hover:bg-app-light"
               onClick={() => {
-                const first = selectedFiles[0];
-                const name = first?.split(/[\\/]/).pop() || '';
-                void copyToClipboard(name);
+                void copyToClipboard(selectedFileItems[0]?.name ?? '');
                 onRequestClose();
               }}
             >

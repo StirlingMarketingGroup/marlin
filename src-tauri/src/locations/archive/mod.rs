@@ -116,9 +116,7 @@ async fn resolve_non_archive_source(src: &str) -> Result<PathBuf, String> {
             }
         }
         "gdrive" => {
-            let email = location
-                .authority()
-                .ok_or_else(|| "Google Drive path missing account".to_string())?;
+            let email = crate::locations::gdrive::account(&location)?;
             let path = location.path().to_string();
             let file_id = get_file_id_by_path(email, &path).await?;
             let file_name = path.rsplit('/').next().unwrap_or_default();

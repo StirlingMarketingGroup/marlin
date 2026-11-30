@@ -147,7 +147,6 @@ pub struct Location {
 
 impl Location {
     /// Parse a raw URI string into a Location
-    #[allow(dead_code)] // Useful utility for future providers and tests
     pub fn parse(raw: &str) -> Result<Location, String> {
         parse_raw_location(raw.to_string())
     }
@@ -160,12 +159,10 @@ impl Location {
         self.authority.as_deref()
     }
 
-    #[allow(dead_code)] // Used in tests and by future providers
     pub fn path(&self) -> &str {
         &self.path
     }
 
-    #[allow(dead_code)] // Used in tests and by future providers
     pub fn raw(&self) -> &str {
         &self.raw
     }
@@ -222,9 +219,8 @@ impl LocationInput {
 }
 
 fn parse_raw_location(value: String) -> Result<Location, String> {
-    let kept = kept_address(value.trim());
-    let trimmed = kept.as_str();
-    if trimmed.is_empty() {
+    // A blank address is the root.
+    if value.trim().is_empty() {
         return Ok(Location {
             scheme: "file".to_string(),
             authority: None,
@@ -233,9 +229,12 @@ fn parse_raw_location(value: String) -> Result<Location, String> {
         });
     }
 
-    if let Some(idx) = trimmed.find("://") {
-        let scheme = trimmed[..idx].to_ascii_lowercase();
-        let remainder = &trimmed[idx + 3..];
+    let kept = kept_address(&value);
+    let address = kept.as_str();
+
+    if let Some(idx) = address.find("://") {
+        let scheme = address[..idx].to_ascii_lowercase();
+        let remainder = &address[idx + 3..];
 
         let (authority, path_part) = if remainder.starts_with('/') {
             (None, remainder)
@@ -255,7 +254,7 @@ fn parse_raw_location(value: String) -> Result<Location, String> {
             raw,
         })
     } else {
-        let path = sanitize_path(trimmed);
+        let path = sanitize_path(address);
         let raw = compose_raw_uri("file", None, &path);
         Ok(Location {
             scheme: "file".to_string(),
@@ -612,6 +611,24 @@ mod tests {
         assert_eq!(loc.authority(), Some("bucket"));
         assert_eq!(loc.path(), "/path");
         assert_eq!(loc.raw(), "s3://bucket/path");
+    }
+
+    #[test]
+    fn parse_keeps_spaces_in_a_name() {
+        for (raw, path) in [
+            ("/tmp/dir/report.txt ", "/tmp/dir/report.txt "),
+            ("/tmp/dir/ leading.txt", "/tmp/dir/ leading.txt"),
+            ("sftp://user@host:22/dir/proof.pdf ", "/dir/proof.pdf "),
+        ] {
+            let location = LocationInput::Raw(raw.to_string()).into_location().unwrap();
+            assert_eq!(location.path(), path, "{raw:?}");
+        }
+
+        for raw in ["", "   "] {
+            let location = LocationInput::Raw(raw.to_string()).into_location().unwrap();
+            assert_eq!(location.scheme(), "file", "{raw:?}");
+            assert_eq!(location.path(), "/", "{raw:?}");
+        }
     }
 
     #[test]
