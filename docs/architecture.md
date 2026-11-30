@@ -21,7 +21,7 @@ The workspace has ten library-only crates under `src-tauri/crates/`, and `marlin
 
 ## How the frontend and backend talk
 
-- **Commands.** The frontend calls `invoke('command_name', args)`. The backend registers about 130 commands in the `generate_handler!` list in `lib.rs`. Almost all of them live in `commands.rs`, which is 8,600 lines and the first place to look for any backend behavior.
+- **Commands.** The frontend calls `invoke('command_name', args)`. The backend registers about 130 commands in the `generate_handler!` list in `lib.rs`. Almost all of them live in `commands.rs`, which is about 9,300 lines and the first place to look for any backend behavior.
 - **Events.** The backend pushes data with `emit`. Three matter most. `directory-batch` sends the names in a local folder, and `metadata-batch` then sends their sizes and dates. `directory-changed` reports a change on disk from the file watcher.
 - **Types.** Shared shapes are hand-written twice: Rust structs with `serde(rename_all = "camelCase")`, and TypeScript types in `src/types/index.ts`. Nothing generates one from the other, so change both.
 
@@ -98,6 +98,8 @@ The workspace has ten library-only crates under `src-tauri/crates/`, and `marlin
 - `folderPrefix` is the folder of a path as the path writes it: its text up to and including its last separator (`/`, `E:\`, `/test/`). A rename keeps the folder prefix and replaces the name (`renameFile` in `useAppStore`). A blank draft, or one equal to the listed name, renames nothing. A draft that is a full path (it starts with `/`, or with a drive letter in a native Windows path), or that has a `.` or `..` part, is refused, and the rename box stays open. For a local rename, `/` separates folder names on every platform, and `\` also separates them in a native Windows path.
 - Open With remembers the chosen application on macOS, and its folder prefix on Windows and Linux, for the next picker.
 - `create_nested_folders` makes those folders. It checks each part that already exists against the base folder before it makes anything, so a link out of the base is refused and nothing outside is touched.
+- A folder made by a nested rename follows the naming rules of the computer it is made on. On Windows, `< > : " | ? *`, a final space or period, and device names such as `CON` are refused. Elsewhere only a blank name, `.`, `..`, and control characters are (`validate_path_segment` in `commands.rs`).
+- `is_one_name` in `commands.rs` says whether a name, joined to a folder, adds exactly one part on this computer: not empty, `.`, or `..`, no `/`, and on Windows no `\` and no drive prefix such as `D:`. The conflict window's Rename names one item as typed (`checked_conflict_name`): it must be one name with no control character, and Continue stays off until it is. A paste uses a listed name whole. A source whose name is not one name on this computer, such as `..\proof.pdf` on Windows, is skipped, and the progress says why.
 
 **Path bar.** `src/components/PathBar.tsx` is a text field that holds a draft of the path. Enter sends the draft to `navigateTo` and gives the focus to the files. When that address cannot be opened, the typed text comes back into the field with the reason under it, and the window stays on the folder it was showing. Cmd/Ctrl+L or the first click focuses the field and selects the whole path; a later click places the caret. Clicking away drops the draft; switching to another app keeps it.
 

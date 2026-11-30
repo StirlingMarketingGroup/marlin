@@ -219,26 +219,35 @@ export default function ConflictWindow() {
     }
   }, [selectedAction]);
 
-  const handleContinue = useCallback(() => {
-    if (!conflict || !selectedAction) return;
+  const { isWindows } = usePlatform();
+  // A rename names one item, as typed. The backend refuses a name that is not one name on this
+  // computer, or that has a control character (`checked_conflict_name`), so Continue stays off for
+  // the same names: blank, `.`, `..`, a `/`, and on Windows a `\` or a drive prefix such as `D:`.
+  const trimmedName = customName.trim();
+  const canContinue =
+    !!selectedAction &&
+    (selectedAction !== 'rename' ||
+      (trimmedName.length > 0 &&
+        trimmedName !== '.' &&
+        trimmedName !== '..' &&
+        !trimmedName.includes('/') &&
+        !(isWindows && (trimmedName.includes('\\') || /^[A-Za-z]:/.test(trimmedName))) &&
+        !/\p{Cc}/u.test(trimmedName)));
 
-    // Validate rename has a non-empty name
-    if (selectedAction === 'rename') {
-      const trimmed = customName.trim();
-      if (!trimmed || trimmed.includes('/') || trimmed.includes('\\')) return;
-    }
+  const handleContinue = useCallback(() => {
+    if (!conflict || !selectedAction || !canContinue) return;
 
     const resolution: ConflictResolution = {
       conflictId: conflict.conflictId,
       action: selectedAction,
-      customName: selectedAction === 'rename' ? customName.trim() : null,
+      customName: selectedAction === 'rename' ? trimmedName : null,
       applyToAll,
     };
 
     invoke('resolve_conflict', { resolution }).catch((e) => {
       console.warn('Failed to resolve conflict:', e);
     });
-  }, [conflict, selectedAction, customName, applyToAll]);
+  }, [conflict, selectedAction, applyToAll, canContinue, trimmedName]);
 
   const handleCancel = useCallback(() => {
     void windowRef.close().catch((e) => {
@@ -249,17 +258,8 @@ export default function ConflictWindow() {
   // Keyboard shortcuts
   useEffect(() => {
     const handler = (e: KeyboardEvent) => {
-      if (e.key === 'Enter' && selectedAction) {
-        // Don't submit on Enter while typing in the rename input
-        if (selectedAction === 'rename' && document.activeElement === renameInputRef.current) {
-          // Only submit on Enter if the name is valid
-          const trimmed = customName.trim();
-          if (trimmed && !trimmed.includes('/') && !trimmed.includes('\\')) {
-            e.preventDefault();
-            handleContinue();
-          }
-          return;
-        }
+      // Enter on a focused button presses that button, so Cancel All never continues.
+      if (e.key === 'Enter' && canContinue && !(e.target instanceof HTMLButtonElement)) {
         e.preventDefault();
         handleContinue();
       } else if (e.key === 'Escape') {
@@ -269,7 +269,7 @@ export default function ConflictWindow() {
     };
     window.addEventListener('keydown', handler);
     return () => window.removeEventListener('keydown', handler);
-  }, [handleContinue, handleCancel, selectedAction, customName]);
+  }, [handleContinue, handleCancel, canContinue]);
 
   if (!conflict) {
     return (
@@ -367,6 +367,13 @@ export default function ConflictWindow() {
                       placeholder="Enter new name..."
                     />
                   )}
+                  {isRename && selectedAction === 'rename' && trimmedName && !canContinue && (
+                    <div className="mt-1 text-xs text-app-muted">
+                      {isWindows
+                        ? 'A name cannot be . or .., contain / or \\, start with a drive letter such as D:, or contain a character that does not show.'
+                        : 'A name cannot be . or .., or contain / or a character that does not show.'}
+                    </div>
+                  )}
                 </div>
               </label>
             );
@@ -394,7 +401,7 @@ export default function ConflictWindow() {
           </button>
           <button
             onClick={handleContinue}
-            disabled={!selectedAction}
+            disabled={!canContinue}
             className="rounded-md bg-[var(--accent)] px-5 py-1.5 text-sm font-medium text-white disabled:opacity-40 disabled:cursor-not-allowed hover:brightness-110 transition-all"
           >
             Continue
