@@ -5,7 +5,7 @@ use std::os::unix::fs::PermissionsExt;
 use std::os::unix::io::AsRawFd;
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -42,6 +42,9 @@ struct Fake {
 
     /// While true, every unmount call fails.
     fail_unmount: AtomicBool,
+
+    /// Sessions that have been dropped.
+    dropped: AtomicUsize,
 
     /// Mount points the fake treats as dead mounts.
     dead: Mutex<HashSet<PathBuf>>,
@@ -111,6 +114,12 @@ impl Session for FakeSession {
             return Err(MountError::Unmount("files are open".into()));
         }
         Ok(())
+    }
+}
+
+impl Drop for FakeSession {
+    fn drop(&mut self) {
+        self.0.dropped.fetch_add(1, Ordering::SeqCst);
     }
 }
 
@@ -597,6 +606,25 @@ async fn a_signal_stops_the_helper_even_when_an_unmount_fails() {
     harness.run.await.unwrap();
     assert_eq!(*harness.fake.unmounts.borrow(), 1);
     assert!(!harness.socket.exists());
+}
+
+// The adapters unmount by force on drop, so a mount the signal could not unmount does not outlive the helper (#729).
+#[test]
+fn a_mount_the_signal_could_not_unmount_is_dropped_when_the_helper_exits() {
+    // The helper's own runtime. `main` ends it when `run` returns, and so does this test.
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    // The client stays connected: its connection task holds the mounts, so they drop only as the runtime ends.
+    let (fake, _client, _dir) = runtime.block_on(async {
+        let harness = start();
+        let mut client = Client::connect(&harness.socket).await;
+        client.call("mount", mount("ana", "drive")).await;
+        harness.fake.fail_unmount.store(true, Ordering::SeqCst);
+        harness.signal.send(()).unwrap();
+        harness.run.await.unwrap();
+        (harness.fake, client, harness.dir)
+    });
+    drop(runtime);
+    assert_eq!(fake.dropped.load(Ordering::SeqCst), 1);
 }
 
 #[tokio::test]

@@ -913,6 +913,33 @@ async fn dropping_a_mount_during_a_read_does_not_crash() {
     }
 }
 
+// A helper that a signal stops drops each mount it could not unmount as its runtime ends: a client's connection, a task older than any read, holds the mounts until then. A forced unmount waits for a read the mount has not answered, and the task that would answer it is being dropped too. The runtime's other threads drop that task, so the unmount returns and the mount is gone.
+#[ignore = "mounts for real: run crates/marlin-fuse/test-in-docker.sh on Linux, crates/marlin-fuse/test-on-mac.sh on a Mac"]
+#[test]
+fn a_mount_dropped_as_its_runtime_ends_is_removed() {
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    let (gate, _release, entered) = HeldRead::new(b"kept".to_vec());
+    let (_dir, point) = empty_dir();
+    let reading = runtime.block_on(async {
+        let mount = marlin_fuse::mount(vfs(Arc::new(gate)), &point)
+            .await
+            .unwrap();
+        let (hand_over, held) = tokio::sync::oneshot::channel();
+        tokio::spawn(async move {
+            let _mount: marlin_fuse::Mount = held.await.unwrap();
+            std::future::pending::<()>().await
+        });
+        let path = point.join("note.txt");
+        let reading = std::thread::spawn(move || std::fs::read(path));
+        entered.await.unwrap();
+        let _ = hand_over.send(mount);
+        reading
+    });
+    drop(runtime);
+    assert!(mount_line(&point).is_none());
+    read_settled(reading.join().unwrap());
+}
+
 #[ignore = "mounts for real: run crates/marlin-fuse/test-in-docker.sh on Linux, crates/marlin-fuse/test-on-mac.sh on a Mac"]
 #[tokio::test(flavor = "multi_thread")]
 async fn dropping_the_first_mount_leaves_a_second_mount_at_the_same_path() {
@@ -2071,4 +2098,201 @@ async fn a_cocoa_safe_save_keeps_the_item() {
     assert_eq!(provider.contents(&id), b"saved");
 
     mount.unmount().await.unwrap();
+}
+
+/// A 16-by-16 picture, so Finder's icon view shows a Quick Look preview of it.
+#[cfg(target_os = "macos")]
+const PNG: &[u8] = &[
+    0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0d, 0x49, 0x48, 0x44, 0x52,
+    0x00, 0x00, 0x00, 0x10, 0x00, 0x00, 0x00, 0x10, 0x08, 0x02, 0x00, 0x00, 0x00, 0x90, 0x91, 0x68,
+    0x36, 0x00, 0x00, 0x00, 0x09, 0x70, 0x48, 0x59, 0x73, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00,
+    0x01, 0x00, 0x4f, 0x25, 0xc4, 0xd6, 0x00, 0x00, 0x00, 0x1a, 0x49, 0x44, 0x41, 0x54, 0x78, 0xda,
+    0x63, 0xd4, 0xaa, 0xda, 0xc8, 0x40, 0x0a, 0x60, 0x61, 0x20, 0x11, 0x8c, 0x6a, 0x18, 0xd5, 0x30,
+    0x74, 0x34, 0x00, 0x00, 0x73, 0x5b, 0x01, 0x93, 0x74, 0xf6, 0x5b, 0xb2, 0x00, 0x00, 0x00, 0x00,
+    0x49, 0x45, 0x4e, 0x44, 0xae, 0x42, 0x60, 0x82,
+];
+
+/// A mount point in the home folder, and a provider with a folder two levels down, `Public/Photos`, that holds a picture and a text file.
+#[cfg(target_os = "macos")]
+fn finder_mount_point() -> (tempfile::TempDir, PathBuf, Arc<MemoryProvider>) {
+    let home = std::env::var_os("HOME").expect("HOME");
+    // Not the temporary folder: Finder treats `/private/tmp` as a system folder and asks for an admin password there (#750).
+    let dir = tempfile::Builder::new()
+        .prefix("marlin-finder-")
+        .tempdir_in(home)
+        .unwrap();
+    let point = dir.path().join("mnt");
+    std::fs::create_dir(&point).unwrap();
+    let provider = Arc::new(MemoryProvider::new());
+    let public = provider.add_folder(&provider.root(), "Public");
+    let photos = provider.add_folder(&public, "Photos");
+    provider.add_file(&photos, "still.png", PNG);
+    provider.add_file(&photos, "notes.txt", b"notes\n");
+    (dir, point, provider)
+}
+
+/// Runs one AppleScript line and returns what it printed.
+#[cfg(target_os = "macos")]
+async fn finder(script: &str) -> String {
+    let script = script.to_owned();
+    let output = tokio::task::spawn_blocking(move || {
+        std::process::Command::new("osascript")
+            .arg("-e")
+            .arg(script)
+            .output()
+            .unwrap()
+    })
+    .await
+    .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    String::from_utf8_lossy(&output.stdout).trim().to_string()
+}
+
+/// A Finder window a test opened, by Finder's id for it, and the folder it showed. Finder keeps a window open when the volume it shows goes away, so dropping this closes the window: a test leaves none on the screen, also when it fails.
+#[cfg(target_os = "macos")]
+struct FinderWindow {
+    id: String,
+    folder: String,
+}
+
+#[cfg(target_os = "macos")]
+impl FinderWindow {
+    /// Whether the window still shows the folder it was opened on. Finder names a window after its folder, and a closed window has no name.
+    async fn shows_its_folder(&self) -> bool {
+        finder(&format!(
+            "tell application \"Finder\" to if exists Finder window id {0} then get name of Finder window id {0}",
+            self.id
+        ))
+        .await
+            == self.folder
+    }
+}
+
+#[cfg(target_os = "macos")]
+impl Drop for FinderWindow {
+    fn drop(&mut self) {
+        let _ = std::process::Command::new("osascript")
+            .arg("-e")
+            .arg(format!(
+                "tell application \"Finder\" to if exists Finder window id {0} then close Finder window id {0}",
+                self.id
+            ))
+            .output();
+    }
+}
+
+/// Opens a Finder window on `folder` in icon view, as a user who browses there and leaves the window open. Returns once Finder and Quick Look have stopped calling the provider for 2 seconds, or after 30 seconds.
+#[cfg(target_os = "macos")]
+async fn open_in_finder(folder: &Path, provider: &MemoryProvider) -> FinderWindow {
+    let window = FinderWindow {
+        id: finder(&format!(
+            "tell application \"Finder\" to get id of (make new Finder window to (POSIX file \"{}\" as alias))",
+            folder.display()
+        ))
+        .await,
+        folder: folder.file_name().unwrap().to_str().unwrap().to_string(),
+    };
+    finder(&format!(
+        "tell application \"Finder\" to set current view of Finder window id {} to icon view",
+        window.id
+    ))
+    .await;
+    // The check that Finder left the folder compares names, so it must see this one first.
+    assert!(
+        window.shows_its_folder().await,
+        "Finder does not name the window {}",
+        window.folder
+    );
+    // The previews are drawn after the window shows. An unmount while Quick Look has a file open would fail for that file, which is not what these tests check.
+    let started = Instant::now();
+    while started.elapsed() < Duration::from_secs(30) {
+        let calls = provider.calls();
+        tokio::time::sleep(Duration::from_secs(2)).await;
+        if provider.calls() == calls && provider.in_flight() == 0 {
+            break;
+        }
+    }
+    window
+}
+
+/// Waits until `window` no longer shows its folder. When a volume goes away, Finder shows the computer's top level in each window that showed it.
+#[cfg(target_os = "macos")]
+async fn wait_until_finder_leaves(window: &FinderWindow) {
+    let started = Instant::now();
+    while window.shows_its_folder().await {
+        assert!(
+            started.elapsed() < Duration::from_secs(10),
+            "Finder still shows {} 10 seconds after the unmount",
+            window.folder
+        );
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+}
+
+// The first run asks to let the terminal control Finder.
+#[cfg(target_os = "macos")]
+#[ignore = "mounts for real: run crates/marlin-fuse/test-in-docker.sh on Linux, crates/marlin-fuse/test-on-mac.sh on a Mac"]
+#[tokio::test(flavor = "multi_thread")]
+async fn finder_window_does_not_block_an_unmount() {
+    let (_dir, point, provider) = finder_mount_point();
+    let (vfs, _spool) = spooled_vfs(
+        Arc::clone(&provider),
+        1024 * 1024 * 1024,
+        Options::default(),
+    );
+    let mut mount = marlin_fuse::mount(vfs, &point).await.unwrap();
+    let window = open_in_finder(&point.join("Public/Photos"), &provider).await;
+    tokio::time::timeout(Duration::from_secs(30), mount.unmount())
+        .await
+        .expect("the unmount did not return in 30 seconds")
+        .unwrap();
+    assert!(mount_line(&point).is_none());
+    wait_until_finder_leaves(&window).await;
+}
+
+// A file that is really open keeps the mount, and the drop the helper does as it exits still removes it.
+#[cfg(target_os = "macos")]
+#[ignore = "mounts for real: run crates/marlin-fuse/test-in-docker.sh on Linux, crates/marlin-fuse/test-on-mac.sh on a Mac"]
+#[tokio::test(flavor = "multi_thread")]
+async fn finder_window_and_an_open_file_keep_the_mount_until_it_is_dropped() {
+    let (_dir, point, provider) = finder_mount_point();
+    let (vfs, _spool) = spooled_vfs(
+        Arc::clone(&provider),
+        1024 * 1024 * 1024,
+        Options::default(),
+    );
+    let mut mount = marlin_fuse::mount(vfs, &point).await.unwrap();
+
+    let note = point.join("Public/Photos/notes.txt");
+    let file = tokio::task::spawn_blocking(move || std::fs::File::open(note).unwrap())
+        .await
+        .unwrap();
+    let window = open_in_finder(&point.join("Public/Photos"), &provider).await;
+    assert!(matches!(
+        mount.unmount().await,
+        Err(marlin_fuse::Error::Unmount(_))
+    ));
+    assert!(mount_line(&point).is_some());
+    // Finder may have written its own files beside it.
+    assert!(names(&point).await.unwrap().contains(&"Public".to_string()));
+
+    let (file, bytes) = tokio::task::spawn_blocking(move || {
+        let mut file = file;
+        let mut buf = Vec::new();
+        file.read_to_end(&mut buf).unwrap();
+        (file, buf)
+    })
+    .await
+    .unwrap();
+    assert_eq!(bytes, b"notes\n");
+
+    // The helper drops a mount it could not unmount when it exits. The drop waits for the forced unmount.
+    drop(mount);
+    assert!(mount_line(&point).is_none());
+    drop(file);
+    wait_until_finder_leaves(&window).await;
 }
