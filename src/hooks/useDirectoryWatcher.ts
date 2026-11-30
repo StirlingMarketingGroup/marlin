@@ -4,14 +4,13 @@ import { listen, type UnlistenFn } from '@tauri-apps/api/event';
 import { useAppStore } from '@/store/useAppStore';
 import { invalidateThumbnailsForPaths } from '@/hooks/useThumbnail';
 import type { DirectoryChangeEventPayload, DirectoryListingResponse } from '@/types';
+import { folderKey } from '@/utils/pathUtils';
 
 const RECONCILE_DELAY_MS = 400;
 // Linux reports every write, so a file that is still downloading sends an event
 // about every 300 ms and the quiet period above never comes. Read anyway after this long.
 const RECONCILE_MAX_WAIT_MS = 2000;
 const STREAMING_RETRY_MS = 200;
-
-const comparablePath = (path: string) => path.replace(/[\\/]+$/, '');
 
 /**
  * Treat filesystem notifications only as invalidation signals. The directory
@@ -29,7 +28,7 @@ export function useDirectoryWatcher(currentPath: string) {
     let reconcileInFlight = false;
     let reconcileAgain = false;
 
-    const watchedPath = comparablePath(currentPath);
+    const watchedPath = folderKey(currentPath);
 
     const scheduleReconciliation = (delay = RECONCILE_DELAY_MS) => {
       if (cancelled) return;
@@ -68,7 +67,7 @@ export function useDirectoryWatcher(currentPath: string) {
           if (cancelled) return;
 
           const state = useAppStore.getState();
-          if (comparablePath(state.currentPath) !== watchedPath) return;
+          if (folderKey(state.currentPath) !== watchedPath) return;
 
           // This is an authoritative snapshot. setFiles preserves computed metadata
           // while enforcing exactly one item for each filesystem path.
@@ -96,7 +95,7 @@ export function useDirectoryWatcher(currentPath: string) {
         const stopListening = await listen<DirectoryChangeEventPayload>(
           'directory-changed',
           (event) => {
-            if (cancelled || comparablePath(event.payload.path) !== watchedPath) return;
+            if (cancelled || folderKey(event.payload.path) !== watchedPath) return;
 
             const changeType = event.payload.changeType.toLowerCase();
             if (

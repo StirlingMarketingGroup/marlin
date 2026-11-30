@@ -47,6 +47,29 @@ describe('parseGoogleDriveUrl', () => {
     expect(parseGoogleDriveUrl('https://drive.google.com/drive/folders/')).toBeNull();
     expect(parseGoogleDriveUrl('https://drive.google.com/open')).toBeNull();
   });
+
+  it('rejects local paths, non-HTTP(S) schemes, and lookalike hosts', () => {
+    expect(parseGoogleDriveUrl('/exports/drive.google.com/drive/folders/artwork')).toBeNull();
+    expect(parseGoogleDriveUrl('/exports/docs.google.com/document/d/artwork')).toBeNull();
+    expect(
+      parseGoogleDriveUrl('ftp://drive.google.com/drive/folders/1Buzv1qFiKf79xF_RE91MfAcMxPnu6CWS')
+    ).toBeNull();
+    expect(
+      parseGoogleDriveUrl(
+        'https://drive.google.com.evil.example/drive/folders/1Buzv1qFiKf79xF_RE91MfAcMxPnu6CWS'
+      )
+    ).toBeNull();
+  });
+
+  it('reads an http link on drive.google.com', () => {
+    expect(parseGoogleDriveUrl('http://drive.google.com/drive/folders/artwork')).toBe('artwork');
+  });
+
+  it('reads a link typed without its scheme', () => {
+    expect(parseGoogleDriveUrl('drive.google.com/drive/folders/artwork')).toBe('artwork');
+    expect(parseGoogleDriveUrl('/drive.google.com/drive/folders/artwork')).toBeNull();
+    expect(parseGoogleDriveUrl('//drive.google.com/drive/folders/artwork')).toBeNull();
+  });
 });
 
 describe('isGoogleDrivePath', () => {

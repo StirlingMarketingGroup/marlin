@@ -52,6 +52,8 @@ export const MOCK_ARTWORK_DIR = `${MOCK_HOME_DIR}/Artwork`;
 export const MOCK_PERCENT_DIR = `${MOCK_HOME_DIR}/100% & more`;
 // Not listed in the home folder: a spec sets its files and changes them while the folder is open.
 export const MOCK_CHANGING_DIR = `${MOCK_HOME_DIR}/Changing`;
+// Not listed in the home folder: a spec opens it to tell two folders apart by a final space.
+export const MOCK_SPACED_DIR = `${MOCK_HOME_DIR}/SpacedNames`;
 export const MOCK_LONG_NAME =
   '0-coin-stands-7-resize.f55c86b289eb233728c5c475eac70d1e3a9b64f07c2d85e1b3a6f9d4c7e2b1a0-preview.png';
 
@@ -138,6 +140,7 @@ export function getTauriMockScript(viewMode: 'list' | 'grid' = 'list'): string {
       const mockArtworkDir = '${MOCK_ARTWORK_DIR}';
       const mockPercentDir = '${MOCK_PERCENT_DIR}';
       const mockChangingDir = '${MOCK_CHANGING_DIR}';
+      const mockSpacedDir = '${MOCK_SPACED_DIR}';
       const mockBigDir = '${MOCK_BIG_DIR}';
       const mockBigFolders = Array.from({ length: ${MOCK_BIG_COUNT} }, (_, index) => {
         const name = 'dir-' + String(index).padStart(3, '0');
@@ -350,6 +353,20 @@ export function getTauriMockScript(viewMode: 'list' | 'grid' = 'list'): string {
         },
       ];
 
+      const mockSpacedFiles = ['Proofs', 'Proofs '].map((name) => ({
+        name,
+        path: mockSpacedDir + '/' + name,
+        is_directory: true,
+        is_hidden: false,
+        is_symlink: false,
+        is_git_repo: false,
+        size: 0,
+        modified: new Date().toISOString(),
+        created: new Date().toISOString(),
+        extension: null,
+        permissions: { read: true, write: true, execute: true },
+      }));
+
       // A missing folder and a down host fail before any listing, as the backend does.
       // Tauri rejects with the error's text, so these throw strings.
       function throwIfUnreadable(path) {
@@ -381,6 +398,8 @@ export function getTauriMockScript(viewMode: 'list' | 'grid' = 'list'): string {
           files = mockArtworkFiles;
         } else if (normalizedPath === mockPercentDir) {
           files = mockPercentFiles;
+        } else if (normalizedPath === mockSpacedDir) {
+          files = mockSpacedFiles;
         } else if (normalizedPath === mockChangingDir) {
           files = (window.__MOCK_CHANGING_NAMES__ || []).map((name) => ({
             name,

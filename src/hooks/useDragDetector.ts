@@ -6,6 +6,7 @@ import type { PasteResult } from '@/types';
 import { useDragStore } from '@/store/useDragStore';
 import { useToastStore } from '@/store/useToastStore';
 import { pushUndoAndShowToast, showLinksKeptToast } from '@/store/useUndoStore';
+import { folderKey, isInFolder } from '@/utils/pathUtils';
 
 export interface DragModifiers {
   optionAlt: boolean;
@@ -14,24 +15,11 @@ export interface DragModifiers {
 
 const SAME_LOCATION_DROP_REASON = 'NO_OP_SAME_LOCATION';
 
-const normalizeLocalPathForDrop = (path: string) =>
-  path.replace(/\\/g, '/').replace(/\/+$/, '') || '/';
-
-const localDirnameForDrop = (path: string) => {
-  const normalized = normalizeLocalPathForDrop(path);
-  const lastSlash = normalized.lastIndexOf('/');
-  if (lastSlash <= 0) return '/';
-  return normalized.slice(0, lastSlash);
-};
-
 const isSameLocationDrop = (paths: string[], targetPath: string) => {
-  const normalizedTarget = normalizeLocalPathForDrop(targetPath);
+  const normalizedTarget = folderKey(targetPath);
   return (
     paths.length > 0 &&
-    paths.every((path) => {
-      const normalizedPath = normalizeLocalPathForDrop(path);
-      return normalizedPath === normalizedTarget || localDirnameForDrop(path) === normalizedTarget;
-    })
+    paths.every((path) => folderKey(path) === normalizedTarget || isInFolder(path, targetPath))
   );
 };
 

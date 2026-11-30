@@ -205,7 +205,6 @@ export default function FileList({ files, preferences }: FileListProps) {
   const {
     renameTargetPath,
     renameLoading,
-    setRenameTarget,
     renameFile,
     cancelRename: cancelRenameAction,
     justCreatedPath,
@@ -323,12 +322,7 @@ export default function FileList({ files, preferences }: FileListProps) {
   }, [renameTargetPath, renameTargetName, renameTargetIsDirectory]);
 
   const commitRename = async () => {
-    const name = (renameText || '').trim();
-    if (!name) {
-      setRenameTarget(undefined);
-      return;
-    }
-    await renameFile(name);
+    await renameFile(renameText);
     // A refused rename leaves the box open with the name still in it. Clear the box only once it
     // closed, so the next rename does not flash this name.
     if (!useAppStore.getState().renameTargetPath) setRenameText('');

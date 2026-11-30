@@ -2,7 +2,7 @@ import { useEffect, type RefObject } from 'react';
 import type { Virtualizer } from '@tanstack/react-virtual';
 import type { FileItem } from '@/types';
 import { useAppStore } from '@/store/useAppStore';
-import { isInFolder } from '@/utils/pathUtils';
+import { isInFolder, withSlashes } from '@/utils/pathUtils';
 
 export function useRevealTarget(
   filteredFiles: FileItem[],
@@ -41,15 +41,15 @@ export function useRevealTarget(
     if (!isMetadataComplete) return;
 
     // On Windows, currentPath uses `/` and a listed path uses `\`.
-    const targets = new Set(pendingReveal.paths.map((path) => path.replace(/\\/g, '/')));
+    const targets = new Set(pendingReveal.paths.map((path) => withSlashes(path)));
     // The folder watcher can list a drop's items over two reads. Wait for all of them, or only the
     // first would be selected.
-    const listed = files.filter((file) => targets.has(file.path.replace(/\\/g, '/')));
+    const listed = files.filter((file) => targets.has(withSlashes(file.path)));
     if (listed.length < targets.size) return;
 
     // The view leaves out hidden files and what the filter does not match. While it shows none of
     // the targets they stay, so turning hidden files on still selects them.
-    const shown = filteredFiles.filter((file) => targets.has(file.path.replace(/\\/g, '/')));
+    const shown = filteredFiles.filter((file) => targets.has(withSlashes(file.path)));
     if (shown.length === 0) return;
 
     const first = shown[0];

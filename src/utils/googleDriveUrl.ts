@@ -43,25 +43,35 @@ export function parseGoogleDrivePathEmail(path: string): string | null {
  * @returns The extracted ID or null if not a valid Google Drive URL
  */
 export function parseGoogleDriveUrl(url: string): string | null {
-  // Must be a Google URL (drive.google.com or docs.google.com)
-  if (!url.includes('drive.google.com') && !url.includes('docs.google.com')) {
+  // A folder on disk can be named drive.google.com. Only an http(s) URL on Google's own host is a link.
+  // A link typed without its scheme starts with Google's host and is read as https.
+  let parsed: URL;
+  try {
+    parsed = new URL(/^(drive|docs)\.google\.com\//i.test(url) ? `https://${url}` : url);
+  } catch {
+    return null;
+  }
+  if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return null;
+  if (parsed.hostname !== 'drive.google.com' && parsed.hostname !== 'docs.google.com') {
     return null;
   }
 
   // Try /drive/folders/ID or /drive/u/N/folders/ID
-  const foldersMatch = url.match(/\/folders\/([a-zA-Z0-9_-]+)/);
+  const foldersMatch = parsed.pathname.match(/\/folders\/([a-zA-Z0-9_-]+)/);
   if (foldersMatch?.[1]) {
     return foldersMatch[1];
   }
 
   // Try /file/d/ID or /document/d/ID (for docs.google.com)
-  const fileMatch = url.match(/\/(?:file|document|spreadsheets|presentation)\/d\/([a-zA-Z0-9_-]+)/);
+  const fileMatch = parsed.pathname.match(
+    /\/(?:file|document|spreadsheets|presentation)\/d\/([a-zA-Z0-9_-]+)/
+  );
   if (fileMatch?.[1]) {
     return fileMatch[1];
   }
 
   // Try ?id=ID
-  const idMatch = url.match(/[?&]id=([a-zA-Z0-9_-]+)/);
+  const idMatch = parsed.search.match(/[?&]id=([a-zA-Z0-9_-]+)/);
   if (idMatch?.[1]) {
     return idMatch[1];
   }

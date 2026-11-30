@@ -16,7 +16,7 @@ import { ask, message, open as openDialog } from '@tauri-apps/plugin-dialog';
 import { getCurrentWindow } from '@tauri-apps/api/window';
 import { platform } from '@tauri-apps/plugin-os';
 import { getEffectiveExtension, isArchiveFile } from './utils/fileTypes';
-import { basename, dirname, isInFolder, parentPath } from './utils/pathUtils';
+import { basename, hasUriScheme, isInFolder, parentPath } from './utils/pathUtils';
 import { applyAccentVariables, DEFAULT_ACCENT, normalizeHexColor } from '@/utils/accent';
 import { getSuggestedZipName } from './utils/zipNaming';
 import { matchesFilter } from '@/utils/filterMatch';
@@ -51,10 +51,6 @@ function parseErrorCode(error: unknown): string | null {
   return match ? match[1] : null;
 }
 
-function hasUriScheme(path: string): boolean {
-  return /^[a-zA-Z][a-zA-Z0-9+.-]*:\/\//.test(path);
-}
-
 const ACCENT_POLL_INTERVAL_MS = 5000;
 
 function isPermissionErrorMessage(errorCode: string | null, errorMessage: string) {
@@ -70,7 +66,7 @@ async function requestFolderAccessForPath(path: string): Promise<boolean> {
 
   const requestsTrashAccess = isMacTrashPath(path);
   const folderName = requestsTrashAccess ? 'Trash' : basename(path) || path;
-  const folderToSelect = requestsTrashAccess ? dirname(path) : path;
+  const folderToSelect = requestsTrashAccess ? (parentPath(path) ?? '/') : path;
   const folderToSelectLabel = requestsTrashAccess
     ? basename(folderToSelect) || folderToSelect
     : folderName;
@@ -202,8 +198,7 @@ function App() {
         return;
       }
 
-      const normalized = path.replace(/\\/g, '/').replace(/\/+$/g, '') || '/';
-      const base = normalized.split('/').pop()?.toLowerCase() ?? '';
+      const base = basename(path).toLowerCase();
 
       // Smart defaults based on folder name
       const folderDefaults: Record<string, Partial<ViewPreferences>> = {

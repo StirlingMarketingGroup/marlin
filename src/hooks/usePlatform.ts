@@ -16,7 +16,7 @@ function detectPlatform(): PlatformInfo {
 
   // Use both userAgent and platform for reliability
   const isMac = ua.includes('mac') || platform.includes('mac');
-  const isWindows = ua.includes('win') || platform.includes('win');
+  const isWindows = ua.includes('windows') || platform.startsWith('win');
   const isLinux = ua.includes('linux') || platform.includes('linux');
 
   return { isMac, isWindows, isLinux };

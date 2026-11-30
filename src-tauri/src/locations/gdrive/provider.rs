@@ -68,6 +68,11 @@ impl Default for GoogleDriveProvider {
     }
 }
 
+/// A name as a Drive query string literal's content: a backslash and a quote each get a backslash.
+fn query_name(name: &str) -> String {
+    name.replace('\\', "\\\\").replace('\'', "\\'")
+}
+
 impl GoogleDriveProvider {
     /// Create a Drive hub for the given account
     async fn create_hub(&self, email: &str) -> Result<DriveHubType, String> {
@@ -93,14 +98,6 @@ impl GoogleDriveProvider {
             .map_err(|e| format!("Failed to create authenticator: {}", e))?;
 
         Ok(DriveHub::new(client, auth))
-    }
-
-    /// Parse the account email from the location authority
-    fn get_account_email(&self, location: &Location) -> Result<String, String> {
-        location
-            .authority()
-            .map(|s| s.to_string())
-            .ok_or_else(|| "Google Drive location requires an account email".to_string())
     }
 
     /// Parse the virtual path components
@@ -557,7 +554,7 @@ impl GoogleDriveProvider {
         for part in path_parts {
             let query = format!(
                 "name = '{}' and '{}' in parents and trashed = false",
-                part.replace("'", "\\'"),
+                query_name(part),
                 current_parent
             );
 
@@ -613,7 +610,7 @@ impl GoogleDriveProvider {
             let query = format!(
                 "'{}' in parents and name = '{}' and trashed = false",
                 current_parent,
-                part.replace("'", "\\'")
+                query_name(part)
             );
 
             let result = hub
@@ -658,7 +655,7 @@ impl GoogleDriveProvider {
         let first_name = path_parts[0];
         let query = format!(
             "sharedWithMe = true and name = '{}' and trashed = false",
-            first_name.replace("'", "\\'")
+            query_name(first_name)
         );
         log::debug!("  -> searching for shared item with query: {}", query);
 
@@ -876,7 +873,7 @@ impl LocationProvider for GoogleDriveProvider {
         &self,
         location: &Location,
     ) -> Result<ProviderDirectoryEntries, String> {
-        let email = self.get_account_email(location)?;
+        let email = super::account(location)?.to_string();
         let path = location.path();
 
         log::debug!("read_directory: email={}, path={}", email, path);
@@ -994,7 +991,7 @@ impl LocationProvider for GoogleDriveProvider {
     }
 
     async fn get_file_metadata(&self, location: &Location) -> Result<FileItem, String> {
-        let email = self.get_account_email(location)?;
+        let email = super::account(location)?;
         let path = location.path();
 
         let (root_folder, subpath) = self.parse_virtual_path(path);
@@ -1023,7 +1020,7 @@ impl LocationProvider for GoogleDriveProvider {
         } else {
             // Root of account
             return Ok(FileItem {
-                name: email.clone(),
+                name: email.to_string(),
                 path: format!("gdrive://{}/", email),
                 size: 0,
                 modified: Utc::now(),
@@ -1041,7 +1038,7 @@ impl LocationProvider for GoogleDriveProvider {
             });
         }
 
-        let hub = self.create_hub(&email).await?;
+        let hub = self.create_hub(email).await?;
 
         // Find the file by path
         let file_id = self
@@ -1052,13 +1049,13 @@ impl LocationProvider for GoogleDriveProvider {
         let file = self.get_file_by_id(&hub, &file_id).await?;
         // `path` is the address the caller asked about. The path built from the parent and the
         // name is a different address for a by-ID path.
-        let mut item = self.drive_file_to_file_item(&file, &email, "");
+        let mut item = self.drive_file_to_file_item(&file, email, "");
         item.path = format!("gdrive://{}{}", email, path);
         Ok(item)
     }
 
     async fn create_directory(&self, location: &Location) -> Result<(), String> {
-        let email = self.get_account_email(location)?;
+        let email = super::account(location)?;
         let path = location.path();
 
         let (root_folder, subpath) = self.parse_virtual_path(path);
@@ -1071,7 +1068,7 @@ impl LocationProvider for GoogleDriveProvider {
             return Err("Cannot create folder at root".to_string());
         }
 
-        let hub = self.create_hub(&email).await?;
+        let hub = self.create_hub(email).await?;
 
         // Find parent folder
         let parent_path = &subpath[..subpath.len() - 1];
@@ -1105,7 +1102,7 @@ impl LocationProvider for GoogleDriveProvider {
     }
 
     async fn delete(&self, location: &Location) -> Result<(), String> {
-        let email = self.get_account_email(location)?;
+        let email = super::account(location)?;
         let path = location.path();
 
         let (root_folder, subpath) = self.parse_virtual_path(path);
@@ -1114,7 +1111,7 @@ impl LocationProvider for GoogleDriveProvider {
             return Err("Cannot delete virtual root folders".to_string());
         }
 
-        let hub = self.create_hub(&email).await?;
+        let hub = self.create_hub(email).await?;
 
         let file_id = self
             .resolve_file_id(&hub, path)
@@ -1139,8 +1136,8 @@ impl LocationProvider for GoogleDriveProvider {
     }
 
     async fn rename(&self, from: &Location, to: &Location) -> Result<(), String> {
-        let from_email = self.get_account_email(from)?;
-        let to_email = self.get_account_email(to)?;
+        let from_email = super::account(from)?;
+        let to_email = super::account(to)?;
 
         if from_email != to_email {
             return Err("Cannot rename across accounts".to_string());
@@ -1156,7 +1153,7 @@ impl LocationProvider for GoogleDriveProvider {
             return Err("Cannot rename virtual root folders".to_string());
         }
 
-        let hub = self.create_hub(&from_email).await?;
+        let hub = self.create_hub(from_email).await?;
 
         let file_id = self
             .find_file_by_path(&hub, &from_subpath)
@@ -1183,8 +1180,8 @@ impl LocationProvider for GoogleDriveProvider {
     }
 
     async fn copy(&self, from: &Location, to: &Location) -> Result<(), String> {
-        let from_email = self.get_account_email(from)?;
-        let to_email = self.get_account_email(to)?;
+        let from_email = super::account(from)?;
+        let to_email = super::account(to)?;
 
         if from_email != to_email {
             return Err("Cannot copy across accounts".to_string());
@@ -1204,7 +1201,7 @@ impl LocationProvider for GoogleDriveProvider {
             return Err("Can only copy to My Drive".to_string());
         }
 
-        let hub = self.create_hub(&from_email).await?;
+        let hub = self.create_hub(from_email).await?;
 
         let file_id = self
             .find_file_by_path(&hub, &from_subpath)
@@ -1242,8 +1239,8 @@ impl LocationProvider for GoogleDriveProvider {
     }
 
     async fn move_item(&self, from: &Location, to: &Location) -> Result<(), String> {
-        let from_email = self.get_account_email(from)?;
-        let to_email = self.get_account_email(to)?;
+        let from_email = super::account(from)?;
+        let to_email = super::account(to)?;
 
         if from_email != to_email {
             return Err("Cannot move across accounts".to_string());
@@ -1263,7 +1260,7 @@ impl LocationProvider for GoogleDriveProvider {
             return Err("Can only move to My Drive".to_string());
         }
 
-        let hub = self.create_hub(&from_email).await?;
+        let hub = self.create_hub(from_email).await?;
 
         let file_id = self
             .find_file_by_path(&hub, &from_subpath)
@@ -2179,7 +2176,7 @@ pub async fn name_exists_in_folder(
     let query = format!(
         "'{}' in parents and name = '{}' and trashed = false",
         parent_folder_id,
-        name.replace("'", "\\'")
+        query_name(name)
     );
 
     let result = hub
@@ -2204,4 +2201,16 @@ fn _use_caches() {
     let _ = &*DIR_CACHE;
     let _ = &*PATH_CACHE;
     let _ = CACHE_TTL;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn query_name_escapes_a_backslash_and_a_quote() {
+        assert_eq!(query_name("a\\b"), "a\\\\b");
+        assert_eq!(query_name("it's"), "it\\'s");
+        assert_eq!(query_name("a\\'b"), "a\\\\\\'b");
+    }
 }

@@ -3,8 +3,8 @@ export const ARCHIVE_SCHEME = 'archive';
 const normalizeSlashes = (value: string) => value.replace(/\\/g, '/').replace(/\/+/g, '/');
 
 export const normalizeArchiveInternalPath = (input?: string | null): string => {
-  const raw = (input ?? '').trim();
-  if (!raw) return '/';
+  const raw = input ?? '';
+  if (!raw.trim()) return '/';
 
   const replaced = normalizeSlashes(raw);
   const withLeading = replaced.startsWith('/') ? replaced : `/${replaced}`;

@@ -342,9 +342,19 @@ fn emit_compress_progress_update(app: &AppHandle, payload: CompressProgressPaylo
     }
 }
 
+/// A local path with `/` between its parts. A backslash separates only on Windows; elsewhere it
+/// is part of a name.
+fn with_slashes(path: &str) -> String {
+    if cfg!(windows) {
+        path.replace('\\', "/")
+    } else {
+        path.to_string()
+    }
+}
+
 #[cfg_attr(not(any(target_os = "windows", target_os = "linux")), allow(dead_code))]
 fn normalize_path_for_compare(path: &Path) -> String {
-    let mut value = path.to_string_lossy().replace('\\', "/");
+    let mut value = with_slashes(&path.to_string_lossy());
     while value.ends_with('/') && value.len() > 1 {
         value.pop();
     }
@@ -1802,35 +1812,33 @@ pub async fn get_file_metadata(path: LocationInput) -> Result<FileItem, String> 
     provider.get_file_metadata(&location).await
 }
 
-/// Validate a single path segment (folder name without slashes)
+/// Validate a single path segment (folder name without slashes). The folder is made with the
+/// name as given, so every rule reads it as given.
 fn validate_path_segment(name: &str) -> Result<(), String> {
-    let trimmed = name.trim();
-    if trimmed.is_empty() {
+    if name.trim().is_empty() {
         return Err("Folder name cannot be empty".to_string());
     }
-    if trimmed == "." || trimmed == ".." {
+    if name == "." || name == ".." {
         return Err("Folder name cannot be '.' or '..'".to_string());
     }
 
     const INVALID_CHARS: [char; 7] = ['<', '>', ':', '"', '|', '?', '*'];
-    if trimmed
+    if name
         .chars()
         .any(|ch| ch.is_control() || INVALID_CHARS.contains(&ch))
     {
-        return Err(format!(
-            "Folder name '{}' contains invalid characters",
-            trimmed
-        ));
+        return Err(format!("Folder name '{}' contains invalid characters", name));
     }
 
-    if trimmed.ends_with(' ') || trimmed.ends_with('.') {
+    // Windows drops a final space or period when it makes a folder. Elsewhere both are part of the name.
+    if cfg!(windows) && name.ends_with([' ', '.']) {
         return Err(format!(
             "Folder name '{}' cannot end with a space or period",
-            trimmed
+            name
         ));
     }
 
-    let normalized = trimmed.trim_end_matches([' ', '.']);
+    let normalized = name.trim_end_matches([' ', '.']);
     let base = normalized.split('.').next().unwrap_or(normalized);
     let upper = base.to_ascii_uppercase();
     let is_reserved = matches!(
@@ -1861,7 +1869,7 @@ fn validate_path_segment(name: &str) -> Result<(), String> {
     if is_reserved {
         return Err(format!(
             "Folder name '{}' is reserved by the operating system",
-            trimmed
+            name
         ));
     }
 
@@ -1903,15 +1911,14 @@ pub fn resolve_symlink_parent_command(path: String) -> Result<SymlinkResolution,
 
 #[command]
 pub fn create_folder(base_dir: String, name: Option<String>) -> Result<String, String> {
-    let base_dir = base_dir.trim();
-    if base_dir.is_empty() {
+    if base_dir.trim().is_empty() {
         return Err("Base directory is required".to_string());
     }
     if base_dir.contains("://") {
         return Err("New folder creation is only supported for local paths".to_string());
     }
 
-    let base_path = expand_path(base_dir)?;
+    let base_path = expand_path(&base_dir)?;
     if !base_path.exists() {
         return Err(format!("Base directory does not exist: {}", base_dir));
     }
@@ -1965,15 +1972,14 @@ pub fn create_folder(base_dir: String, name: Option<String>) -> Result<String, S
 
 #[command]
 pub fn create_file(base_dir: String, name: Option<String>) -> Result<String, String> {
-    let base_dir = base_dir.trim();
-    if base_dir.is_empty() {
+    if base_dir.trim().is_empty() {
         return Err("Base directory is required".to_string());
     }
     if base_dir.contains("://") {
         return Err("New file creation is only supported for local paths".to_string());
     }
 
-    let base_path = expand_path(base_dir)?;
+    let base_path = expand_path(&base_dir)?;
     if !base_path.exists() {
         return Err(format!("Base directory does not exist: {}", base_dir));
     }
@@ -2034,15 +2040,14 @@ pub fn create_file(base_dir: String, name: Option<String>) -> Result<String, Str
 /// Returns the full path to the deepest created directory.
 #[command]
 pub fn create_nested_folders(base_dir: String, nested_path: String) -> Result<String, String> {
-    let base_dir = base_dir.trim();
-    if base_dir.is_empty() {
+    if base_dir.trim().is_empty() {
         return Err("Base directory is required".to_string());
     }
     if base_dir.contains("://") {
         return Err("Nested folder creation is only supported for local paths".to_string());
     }
 
-    let base_path = expand_path(base_dir)?;
+    let base_path = expand_path(&base_dir)?;
     if !base_path.exists() {
         return Err(format!("Base directory does not exist: {}", base_dir));
     }
@@ -2056,9 +2061,8 @@ pub fn create_nested_folders(base_dir: String, nested_path: String) -> Result<St
     #[cfg(target_os = "macos")]
     let _scope_guard = macos_security::retain_access(&base_canon)?;
 
-    // Normalize the path: replace backslashes with forward slashes and split
-    let normalized = nested_path.trim().replace('\\', "/");
-    if normalized.is_empty() {
+    let normalized = with_slashes(&nested_path);
+    if normalized.trim().is_empty() {
         return Err("Nested path cannot be empty".to_string());
     }
 
@@ -2078,24 +2082,20 @@ pub fn create_nested_folders(base_dir: String, nested_path: String) -> Result<St
         validate_path_segment(segment)?;
     }
 
-    // Build the full target path
+    // A link inside the base folder can lead outside it. Each part that already exists is
+    // checked before anything is made, so nothing is created outside the base.
     let mut target_path = base_path.clone();
     for segment in &segments {
-        target_path = target_path.join(segment.trim());
+        target_path = target_path.join(segment);
+        if let Ok(existing) = fs::canonicalize(&target_path) {
+            if !existing.starts_with(&base_canon) {
+                return Err("Folder creation escaped the base directory".to_string());
+            }
+        }
     }
 
-    // Create all directories
     fs::create_dir_all(&target_path)
         .map_err(|e| format!("Failed to create nested folders: {}", e))?;
-
-    // Verify the created path is still within base_dir (prevents symlink escapes)
-    let created_canon = fs::canonicalize(&target_path)
-        .map_err(|e| format!("Failed to resolve created folder: {}", e))?;
-    if !created_canon.starts_with(&base_canon) {
-        // Attempt cleanup - remove created directories in reverse order
-        let _ = fs::remove_dir_all(&target_path);
-        return Err("Folder creation escaped the base directory".to_string());
-    }
 
     #[cfg(target_os = "macos")]
     macos_security::persist_bookmark(&target_path, "creating nested directories");
@@ -3105,9 +3105,7 @@ pub async fn paste_items_to_location(
                     })
                 }
                 ("file", "gdrive") => {
-                    let email = dest_location
-                        .authority()
-                        .ok_or_else(|| "Google Drive destination missing account".to_string())?;
+                    let email = crate::locations::gdrive::account(&dest_location)?;
                     let folder_id = get_folder_id_by_path(email, dest_location.path()).await?;
                     let local_path = PathBuf::from(source_location.to_path_string());
                     upload_file_to_gdrive(email, &local_path, &folder_id, &name).await?;
@@ -3128,9 +3126,7 @@ pub async fn paste_items_to_location(
                     let Some(dest_dir) = dest_dir_path.as_ref() else {
                         return Err("Local destination directory is required".to_string());
                     };
-                    let email = source_location
-                        .authority()
-                        .ok_or_else(|| "Google Drive source missing account".to_string())?;
+                    let email = crate::locations::gdrive::account(&source_location)?;
                     let file_id = get_file_id_by_path(email, source_location.path()).await?;
                     let temp_path = download_file_to_temp(email, &file_id, &name).await?;
 
@@ -3441,9 +3437,7 @@ pub async fn paste_items_to_location(
                 ("gdrive", "smb") => {
                     // Download from Google Drive to temp, then upload to SMB
                     log::debug!("gdrive→smb: starting for name={}", name);
-                    let email = source_location
-                        .authority()
-                        .ok_or_else(|| "Google Drive source missing account".to_string())?;
+                    let email = crate::locations::gdrive::account(&source_location)?;
                     let file_id = get_file_id_by_path(email, source_location.path()).await?;
                     let temp_path = download_file_to_temp(email, &file_id, &name).await?;
                     log::debug!("gdrive→smb: downloaded to temp_path={}", temp_path);
@@ -3537,9 +3531,7 @@ pub async fn paste_items_to_location(
                     Ok(Some(dest_raw))
                 }
                 ("gdrive", "sftp") => {
-                    let email = source_location
-                        .authority()
-                        .ok_or_else(|| "Google Drive source missing account".to_string())?;
+                    let email = crate::locations::gdrive::account(&source_location)?;
                     let file_id = get_file_id_by_path(email, source_location.path()).await?;
                     let temp_path_str = download_file_to_temp(email, &file_id, &name).await?;
                     let local_path = PathBuf::from(&temp_path_str);
@@ -3583,9 +3575,7 @@ pub async fn paste_items_to_location(
                     )
                     .await?;
 
-                    let email = dest_location
-                        .authority()
-                        .ok_or_else(|| "Google Drive destination missing account".to_string())?;
+                    let email = crate::locations::gdrive::account(&dest_location)?;
                     let folder_id = get_folder_id_by_path(email, dest_location.path()).await?;
                     let upload_result =
                         upload_file_to_gdrive(email, &temp_path, &folder_id, &name).await;
@@ -3803,9 +3793,7 @@ pub async fn clipboard_paste_image_to_location(
     }
 
     if dest_scheme == "gdrive" {
-        let email = dest_location
-            .authority()
-            .ok_or_else(|| "Google Drive destination missing account".to_string())?;
+        let email = crate::locations::gdrive::account(&dest_location)?;
         let folder_id = get_folder_id_by_path(email, dest_location.path()).await?;
 
         // Ensure a unique name within the folder (Drive allows duplicates; we avoid them).
@@ -5352,9 +5340,7 @@ pub async fn compress_to_zip(
                 return Err("No files to compress".to_string());
             }
 
-            let email = dest_location
-                .authority()
-                .ok_or_else(|| "Google Drive destination missing account".to_string())?;
+            let email = crate::locations::gdrive::account(&dest_location)?;
             let folder_id = get_folder_id_by_path(email, dest_location.path()).await?;
 
             let mut final_name: Option<String> = None;
@@ -7309,10 +7295,15 @@ fn normalize_path(s: String) -> String {
         return crate::locations::kept_address(&s);
     }
 
-    // A local path: forward slashes, no doubled or trailing slash, and a drive root keeps its slash.
-    let mut result = s.replace('\\', "/");
+    // A local path: no doubled or trailing slash, and a drive root keeps its slash.
+    let mut result = with_slashes(&s);
+    // A share path (`//server/share`) keeps its two leading slashes, as the frontend's key does.
+    let share = result.starts_with("//");
     while result.contains("//") {
         result = result.replace("//", "/");
+    }
+    if share {
+        result.insert(0, '/');
     }
     if result.len() > 1 && result.ends_with('/') {
         result.pop();
@@ -7658,12 +7649,11 @@ pub async fn add_pinned_directory(
     path: String,
     name: Option<String>,
 ) -> Result<PinnedDirectory, String> {
-    let trimmed = path.trim();
-    if trimmed.is_empty() {
+    if path.trim().is_empty() {
         return Err("Path is required".to_string());
     }
 
-    let input = LocationInput::Raw(trimmed.to_string());
+    let input = LocationInput::Raw(path);
     let parsed = input
         .clone()
         .into_location()
@@ -8731,9 +8721,9 @@ async fn download_single_to_temp(path: &str) -> Result<std::path::PathBuf, Strin
     use std::path::PathBuf;
 
     if path.starts_with("gdrive://") {
-        let (email, decoded_path) = crate::locations::gdrive::parse_gdrive_uri(path)?;
-        let file_name = decoded_path.rsplit('/').next().unwrap_or_default();
-        let file_id = get_file_id_by_path(&email, &decoded_path).await?;
+        let (email, drive_path) = crate::locations::gdrive::parse_gdrive_uri(path)?;
+        let file_name = drive_path.rsplit('/').next().unwrap_or_default();
+        let file_id = get_file_id_by_path(&email, &drive_path).await?;
         let temp_str = download_file_to_temp(&email, &file_id, file_name).await?;
         Ok(PathBuf::from(temp_str))
     } else if path.starts_with("smb://") {
@@ -9245,6 +9235,118 @@ mod pinned_directory_tests {
                 },
             ]),
             vec![pin("share", "smb://nas/share")]
+        );
+    }
+}
+
+#[cfg(all(test, unix))]
+mod local_path_tests {
+    #[test]
+    fn a_backslash_in_a_nested_name_is_part_of_the_name() {
+        let dir = tempfile::tempdir().unwrap();
+        let created = super::create_nested_folders(
+            dir.path().to_string_lossy().to_string(),
+            "ACME\\Proofs/2026".to_string(),
+        );
+
+        assert!(created.is_ok());
+        assert!(dir.path().join("ACME\\Proofs").join("2026").is_dir());
+        assert!(!dir.path().join("ACME").exists());
+    }
+
+    #[test]
+    fn a_link_out_of_the_base_is_refused_before_anything_is_made() {
+        let base = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        let year = outside.path().join("2026");
+        std::fs::create_dir(&year).unwrap();
+        std::fs::write(year.join("keep.txt"), b"keep").unwrap();
+        std::os::unix::fs::symlink(outside.path(), base.path().join("Projects")).unwrap();
+
+        let created = super::create_nested_folders(
+            base.path().to_string_lossy().to_string(),
+            "Projects/2026".to_string(),
+        );
+        assert!(created.is_err());
+        assert!(outside.path().join("2026/keep.txt").exists());
+
+        let created = super::create_nested_folders(
+            base.path().to_string_lossy().to_string(),
+            "Projects/new".to_string(),
+        );
+        assert!(created.is_err());
+        assert!(!outside.path().join("new").exists());
+    }
+
+    #[test]
+    fn a_preference_key_keeps_a_backslash() {
+        assert_eq!(
+            super::normalize_path("/jobs/ACME\\Proofs".to_string()),
+            "/jobs/ACME\\Proofs"
+        );
+        assert_eq!(
+            super::normalize_path("/jobs/ACME/Proofs/".to_string()),
+            "/jobs/ACME/Proofs"
+        );
+    }
+
+    #[test]
+    fn a_tab_at_the_end_of_a_nested_name_is_refused_before_anything_is_made() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir(dir.path().join("Proofs")).unwrap();
+
+        let created = super::create_nested_folders(
+            dir.path().to_string_lossy().to_string(),
+            "Proofs\t".to_string(),
+        );
+
+        assert!(created.is_err());
+        assert!(!dir.path().join("Proofs\t").exists());
+    }
+
+    #[test]
+    fn a_nested_name_that_ends_in_a_period_or_a_space_is_kept() {
+        let dir = tempfile::tempdir().unwrap();
+
+        for name in ["Acme Inc.", "Acme Inc. "] {
+            let created = super::create_nested_folders(
+                dir.path().to_string_lossy().to_string(),
+                name.to_string(),
+            );
+
+            assert_eq!(
+                created,
+                Ok(dir.path().join(name).to_string_lossy().to_string())
+            );
+        }
+    }
+
+    #[test]
+    fn a_share_key_keeps_its_leading_slashes() {
+        assert_eq!(
+            super::normalize_path("//fileserver/artwork/".to_string()),
+            "//fileserver/artwork"
+        );
+        assert_eq!(
+            super::normalize_path("///fileserver//artwork".to_string()),
+            "//fileserver/artwork"
+        );
+    }
+
+    #[test]
+    fn a_nested_name_keeps_a_final_space() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir(dir.path().join("Proofs")).unwrap();
+        std::fs::create_dir(dir.path().join("Proofs ")).unwrap();
+
+        let created = super::create_nested_folders(
+            dir.path().to_string_lossy().to_string(),
+            "Proofs ".to_string(),
+        );
+
+        assert_eq!(
+            created,
+            Ok(dir.path().join("Proofs ").to_string_lossy().to_string())
         );
     }
 }

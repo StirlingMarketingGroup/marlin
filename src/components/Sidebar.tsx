@@ -41,6 +41,7 @@ import { followMounts } from '../store/useMountStore';
 import { useDragStore } from '../store/useDragStore';
 import { useSidebarDropZone } from '../hooks/useDragDetector';
 import { usePlatform } from '@/hooks/usePlatform';
+import { basename } from '@/utils/pathUtils';
 import QuickTooltip from './QuickTooltip';
 
 type SidebarLink = {
@@ -141,15 +142,10 @@ export default function Sidebar() {
         const skippedFiles: string[] = [];
         const otherErrors: { name: string; message: string }[] = [];
 
-        const getName = (path: string) => {
-          const parts = path.split(/[/\\\\]+/).filter(Boolean);
-          return parts[parts.length - 1] || path;
-        };
-
         for (const path of uniquePaths) {
           try {
             const pin = await addPinnedDirectory(path);
-            pinnedNames.push(pin.name || getName(path));
+            pinnedNames.push(pin.name || basename(path));
           } catch (error) {
             const message = error instanceof Error ? error.message : String(error);
             const normalizedMessage = message.toLowerCase();
@@ -160,12 +156,12 @@ export default function Sidebar() {
               normalizedMessage.includes('not a directory') ||
               normalizedMessage.includes('is not a directory')
             ) {
-              skippedFiles.push(getName(path));
+              skippedFiles.push(basename(path));
               continue;
             }
 
             console.error('Failed to pin directory:', error);
-            otherErrors.push({ name: getName(path), message });
+            otherErrors.push({ name: basename(path), message });
           }
         }
 
@@ -452,12 +448,7 @@ export default function Sidebar() {
   };
 
   const home = homeDir;
-  const userLabel = (() => {
-    if (!home) return 'Home';
-    // Cross-platform basename: split on both / and \\
-    const parts = home.split(/[/\\\\]+/).filter(Boolean);
-    return parts[parts.length - 1] || 'Home';
-  })();
+  const userLabel = home ? basename(home) || 'Home' : 'Home';
   const createIcon = (
     IconComponent: React.ComponentType<IconProps>,
     weight: 'fill' | 'regular' = 'fill',

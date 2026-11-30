@@ -738,16 +738,15 @@ mod linux {
                 if output.status.success() {
                     let content = String::from_utf8_lossy(&output.stdout);
                     for line in content.lines() {
-                        let trimmed = line.trim();
                         // Check if it's a file:// URI
-                        if let Some(path) = trimmed.strip_prefix("file://") {
+                        if let Some(path) = line.strip_prefix("file://") {
                             if let Ok(decoded) = urlencoding::decode(path) {
                                 file_paths.push(decoded.into_owned());
                                 has_files = true;
                             }
-                        } else if trimmed.starts_with('/') {
+                        } else if line.starts_with('/') {
                             // Plain absolute path
-                            file_paths.push(trimmed.to_string());
+                            file_paths.push(line.to_string());
                             has_files = true;
                         }
                     }

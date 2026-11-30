@@ -7,7 +7,7 @@ import { mountKey, retryOrDiscardUnsent, useMountStore } from '@/store/useMountS
 import { useToastStore } from '@/store/useToastStore';
 import type { MountCommandError, UnsentFile } from '@/types';
 import { formatBytes } from '@/utils/formatBytes';
-import { dirname } from '@/utils/pathUtils';
+import { parentPath } from '@/utils/pathUtils';
 
 function folderOf(path: string): string {
   return path.includes('/') ? path.slice(0, path.lastIndexOf('/')) : '';
@@ -304,7 +304,9 @@ export default function UnsentFiles({
                           type="button"
                           className="px-2 py-0.5 rounded border border-app-border text-xs hover:bg-app-light"
                           onClick={() => {
-                            void useAppStore.getState().navigateTo(dirname(path), { reveal: path });
+                            void useAppStore
+                              .getState()
+                              .navigateTo(parentPath(path) ?? '/', { reveal: path });
                             setPlace(null);
                           }}
                         >
