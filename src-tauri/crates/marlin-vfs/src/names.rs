@@ -1,6 +1,6 @@
 use std::collections::{HashMap, HashSet};
 
-use crate::Item;
+use crate::{Item, ItemId};
 
 /// How one operating system judges file names.
 #[derive(Clone, Copy)]
@@ -130,8 +130,13 @@ pub(crate) fn split_extension(name: &str) -> (&str, &str) {
     }
 }
 
-/// Rewrites `item.name` so one folder can be shown on this OS. `held` are names, as the OS shows them, that other entries in the folder hold: an item with one of them gets a suffix. The result depends only on the set of ids and names, and on `held`. Nothing is stored, so adding or removing a duplicate can change another item's suffix.
-pub fn unique_names(items: &mut [Item], rules: &NameRules, held: &[&str]) {
+/// Rewrites `item.name` so one folder can be shown on this OS. `held` are names, as the OS shows them, that other entries in the folder hold: an item with one of them gets a suffix. `endings` are, by item id, the ending [`crate::Provider::name_ending`] gave for that item: a suffix goes before that ending instead of before the extension. The result depends only on the set of ids and names, on `held`, and on `endings`. Nothing is stored, so adding or removing a duplicate can change another item's suffix.
+pub fn unique_names(
+    items: &mut [Item],
+    rules: &NameRules,
+    held: &[&str],
+    endings: &HashMap<ItemId, String>,
+) {
     for item in items.iter_mut() {
         item.name = escape(&item.name, rules);
     }
@@ -153,7 +158,14 @@ pub fn unique_names(items: &mut [Item], rules: &NameRules, held: &[&str]) {
     pending.sort_by(|&left, &right| items[left].id.cmp(&items[right].id));
     for index in pending {
         let original = items[index].name.clone();
-        let (stem, extension) = split_extension(&original);
+        let (stem, extension) = match endings.get(&items[index].id).and_then(|ending| {
+            original
+                .strip_suffix(ending.as_str())
+                .map(|stem| (stem, ending.as_str()))
+        }) {
+            Some(split) => split,
+            None => split_extension(&original),
+        };
         let mut candidate = original.clone();
         let mut number = 2u64;
         while !taken.insert((rules.key)(&candidate)) {
@@ -168,6 +180,7 @@ pub fn unique_names(items: &mut [Item], rules: &NameRules, held: &[&str]) {
 mod tests {
     use super::{escape, unescape, unique_names, NameRules, POSIX};
     use crate::{Attributes, Item, ItemId, Kind};
+    use std::collections::HashMap;
     use std::time::UNIX_EPOCH;
 
     fn forbid_snowman(character: char) -> bool {
@@ -207,7 +220,7 @@ mod tests {
 
     fn mapped(pairs: &[(&str, &str)], rules: &NameRules) -> Vec<(String, String)> {
         let mut items = sample(pairs);
-        unique_names(&mut items, rules, &[]);
+        unique_names(&mut items, rules, &[], &HashMap::new());
         let mut names: Vec<_> = items
             .into_iter()
             .map(|item| (item.id.0, item.name))
@@ -362,7 +375,7 @@ mod tests {
             ("item-2", "b.txt"),
             ("item-3", "b.txt"),
         ]);
-        unique_names(&mut items, &POSIX, &["a.txt", "b (2).txt"]);
+        unique_names(&mut items, &POSIX, &["a.txt", "b (2).txt"], &HashMap::new());
         let mut names: Vec<_> = items
             .into_iter()
             .map(|item| (item.id.0, item.name))
@@ -375,6 +388,61 @@ mod tests {
                 ("item-2", "b.txt"),
                 ("item-3", "b (3).txt")
             ])
+        );
+    }
+
+    #[test]
+    fn a_provider_ending_keeps_the_suffix_before_it() {
+        // Each id in `docs` gets the ending of a Google Doc's link file. The others are plain files.
+        let shown = |pairs: &[(&str, &str)], docs: &[&str]| {
+            let mut items = sample(pairs);
+            let endings = docs
+                .iter()
+                .map(|id| (ItemId((*id).to_string()), ".document.html".to_string()))
+                .collect();
+            unique_names(&mut items, &POSIX, &[], &endings);
+            let mut names: Vec<_> = items
+                .into_iter()
+                .map(|item| (item.id.0, item.name))
+                .collect();
+            names.sort();
+            names
+        };
+        assert_eq!(
+            shown(
+                &[
+                    ("a", "Notes.document.html"),
+                    ("b", "Notes.document.html"),
+                    ("c", "Notes (2).document.html"),
+                    ("d", "Notes.document.html"),
+                    ("e", "Notes.document.html"),
+                ],
+                &["a", "b", "c", "e"],
+            ),
+            expect(&[
+                ("a", "Notes.document.html"),
+                ("b", "Notes (3).document.html"),
+                ("c", "Notes (2).document.html"),
+                ("d", "Notes.document (2).html"),
+                ("e", "Notes (4).document.html"),
+            ])
+        );
+        assert_eq!(
+            shown(
+                &[("p", "Notes.document.html"), ("q", "Notes.document.html")],
+                &["q"],
+            ),
+            expect(&[
+                ("p", "Notes.document.html"),
+                ("q", "Notes (2).document.html"),
+            ])
+        );
+        assert_eq!(
+            shown(
+                &[("x", ".document.html"), ("y", ".document.html")],
+                &["x", "y"],
+            ),
+            expect(&[("x", ".document.html"), ("y", " (2).document.html")])
         );
     }
 

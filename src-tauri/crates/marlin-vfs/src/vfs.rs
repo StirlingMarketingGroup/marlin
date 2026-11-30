@@ -342,6 +342,9 @@ struct Listing {
     /// The items with the names the remote uses. This mount's own changes edit this list.
     remote: Arc<Vec<Item>>,
 
+    /// The ending the provider adds to the name of each item in `remote` that has one ([`Provider::name_ending`]), by id. A suffix goes before it.
+    endings: Arc<HashMap<ItemId, String>>,
+
     /// `remote` after `unique_names`: what a lookup and an open folder read, before new files are laid over it.
     shown: Arc<Vec<Item>>,
 
@@ -351,9 +354,22 @@ struct Listing {
 
 impl Listing {
     /// A listing of `remote`, with the names the mount shows and the index that finds them.
-    fn new(asked: Asked, remote: Arc<Vec<Item>>, rules: &NameRules) -> Self {
+    fn new(
+        asked: Asked,
+        remote: Arc<Vec<Item>>,
+        rules: &NameRules,
+        provider: &dyn Provider,
+    ) -> Self {
+        let endings = remote
+            .iter()
+            .filter_map(|item| {
+                provider
+                    .name_ending(item)
+                    .map(|ending| (item.id.clone(), ending.to_string()))
+            })
+            .collect();
         let mut shown = remote.to_vec();
-        unique_names(&mut shown, rules, &[]);
+        unique_names(&mut shown, rules, &[], &endings);
         let index = shown
             .iter()
             .enumerate()
@@ -362,6 +378,7 @@ impl Listing {
         Self {
             asked,
             remote,
+            endings: Arc::new(endings),
             shown: Arc::new(shown),
             index: Arc::new(index),
         }
@@ -1400,7 +1417,7 @@ impl Vfs {
         };
         self.call(self.provider.remove(&id, parent)).await?;
         let mut state = unsettled.confirmed();
-        change_listing(&mut state, &self.rules, parent, |remote| {
+        self.change_listing(&mut state, parent, |remote| {
             remote.retain(|listed| listed.id != id)
         });
         self.mark_removed(&mut state, id);
@@ -1500,11 +1517,11 @@ impl Vfs {
         };
         let mut state = unsettled.confirmed();
         if from != to {
-            change_listing(&mut state, &self.rules, &from, |remote| {
+            self.change_listing(&mut state, &from, |remote| {
                 remote.retain(|item| item.id != source.id)
             });
         }
-        change_listing(&mut state, &self.rules, &to, |remote| {
+        self.change_listing(&mut state, &to, |remote| {
             remote.retain(|item| {
                 item.id != source.id && item.id != moved.id && replace.as_ref() != Some(&item.id)
             });
@@ -1588,7 +1605,7 @@ impl Vfs {
             answered: Instant::now(),
         };
         let mut state = unsettled.confirmed();
-        change_listing(&mut state, &self.rules, folder, |remote| {
+        self.change_listing(&mut state, folder, |remote| {
             remote.retain(|item| item.id != created.id);
             remote.push(created.clone());
         });
@@ -1642,7 +1659,7 @@ impl Vfs {
             generation,
             answered: Instant::now(),
         };
-        let listing = Listing::new(asked, Arc::new(remote), &self.rules);
+        let listing = Listing::new(asked, Arc::new(remote), &self.rules, self.provider.as_ref());
         let mut state = self.state.lock().unwrap();
         let later = state
             .listings
@@ -2051,6 +2068,25 @@ impl Vfs {
         Ok(())
     }
 
+    /// Edits the cached listing of `folder`, if one is held, so this mount's own change shows without asking the provider.
+    fn change_listing(
+        &self,
+        state: &mut State,
+        folder: &ItemId,
+        edit: impl FnOnce(&mut Vec<Item>),
+    ) {
+        let Some(listing) = state.listings.get_mut(folder) else {
+            return;
+        };
+        edit(Arc::make_mut(&mut listing.remote));
+        *listing = Listing::new(
+            listing.asked,
+            Arc::clone(&listing.remote),
+            &self.rules,
+            self.provider.as_ref(),
+        );
+    }
+
     /// This mount removed `id`, or replaced it by a rename. The node that held it is retired: it keeps the id for its open handles on a provider whose ids stay with their items, and keeps none on a provider whose ids are paths, where the listings at and under `id` are dropped too. Its bytes go nowhere.
     fn mark_removed(&self, state: &mut State, id: ItemId) {
         if let Some(node) = state.by_item.remove(&id) {
@@ -2320,7 +2356,7 @@ fn renamed_items(
         .collect();
     let names: Vec<&str> = names.iter().map(String::as_str).collect();
     let mut remote = listing.remote.to_vec();
-    unique_names(&mut remote, rules, &names);
+    unique_names(&mut remote, rules, &names, &listing.endings);
     Some(remote)
 }
 
@@ -2617,20 +2653,6 @@ fn note_changed(state: &mut State, call_timeout: Duration, folder: &ItemId) {
         .changed
         .retain(|_, at| now.saturating_duration_since(*at) < call_timeout);
     state.changed.insert(folder.clone(), now);
-}
-
-/// Edits the cached listing of `folder`, if one is held, so this mount's own change shows without asking the provider.
-fn change_listing(
-    state: &mut State,
-    rules: &NameRules,
-    folder: &ItemId,
-    edit: impl FnOnce(&mut Vec<Item>),
-) {
-    let Some(listing) = state.listings.get_mut(folder) else {
-        return;
-    };
-    edit(Arc::make_mut(&mut listing.remote));
-    *listing = Listing::new(listing.asked, Arc::clone(&listing.remote), rules);
 }
 
 fn node_for(state: &mut State, item: ItemId) -> NodeId {

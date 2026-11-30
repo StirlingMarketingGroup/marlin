@@ -1,6 +1,6 @@
 # 0009: Marlin's window works on mount paths and stores provider addresses
 
-**Status:** accepted
+**Status:** accepted; [0016](0016-a-second-link-file-of-one-name-keeps-its-ending.md) settles the duplicate link file in "Not settled here": the second Doc of one name shows as `Notes (2).document.html`, which moves as a Doc and copies as one through Marlin's paste
 **Date:** 2026-11-24
 **Issue:** #377 (epic #368), recorded in #676
 

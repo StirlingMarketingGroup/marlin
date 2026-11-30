@@ -202,7 +202,7 @@ A new file inside a copied folder whose name stays on this computer, such as `.D
 
 **A copy runs to its end.** Nothing cancels it: it goes on when its client has gone, and when the mount is unmounted meanwhile, through the remote. A copy that fails removes what it made even when no client hears the answer. Only an exit of the helper stops it partway, and then the items it made can stay.
 
-**A Google Drive link file** copies only under a name that keeps its ending, as for a rename: `Notes copy.document.html`, not `Notes copy.html` or `Notes.document (2).html`. Any other name fails with -1005 "not supported" and changes nothing. It is not "not eligible": a filesystem copy would turn the Google Doc into a plain web page.
+**A Google Drive link file** copies only under a name that keeps its ending, as for a rename: `Notes copy.document.html`, not `Notes copy.html`. Any other name fails with -1005 "not supported" and changes nothing. It is not "not eligible": a filesystem copy would turn the Google Doc into a plain web page.
 
 **Errors.** -1018 when the mount is not up. -1019 when `from` or the folder of `to` is not in the mount, when a path goes through a file, or when an item to copy is gone partway. -1020 when `to` is taken. -1021 when the copy failed and the helper could not remove all it made, with the copy's own error as the message. A provider call that fails answers as a first call does: -1013, -1014, or -1005 with the error's text. So a file the account may not copy is -1005 "access denied". The calls count toward the mount's [health](#health).
 

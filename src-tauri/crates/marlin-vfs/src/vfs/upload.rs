@@ -9,8 +9,8 @@ use crate::{escape, spool, Item, ItemId, NameRules, Revision, VfsError};
 
 use super::record::save_record;
 use super::{
-    change_listing, discard, drop_unreferenced, moved_path, note_changed, remember, unlist, unname,
-    Access, Asked, Bytes, Identity, NodeId, Opened, Place, Sent, SpoolId, State, Vfs, PIECE,
+    discard, drop_unreferenced, moved_path, note_changed, remember, unlist, unname, Access, Asked,
+    Bytes, Identity, NodeId, Opened, Place, Sent, SpoolId, State, Vfs, PIECE,
 };
 
 /// How long the first retry waits. Each later wait is twice the one before, up to [`RETRY_MAX`].
@@ -726,7 +726,7 @@ impl Vfs {
                 // The copy is on the remote whatever happened to the file since.
                 (Landed::Copied { folder, remote }, current) => {
                     // A listing asked for after the create may hold the copy already.
-                    change_listing(&mut state, &self.rules, &folder, |listed| {
+                    self.change_listing(&mut state, &folder, |listed| {
                         listed.retain(|entry| entry.id != item.id);
                         listed.push(item.clone());
                     });
@@ -735,7 +735,7 @@ impl Vfs {
                     if let (Some((asked, remote)), Some(place)) = (remote, current) {
                         let found = state.nodes.get_mut(&job.node).unwrap();
                         remember(&mut found.attributes, asked, remote.attributes.clone());
-                        change_listing(&mut state, &self.rules, &place.folder, |listed| {
+                        self.change_listing(&mut state, &place.folder, |listed| {
                             if let Some(entry) =
                                 listed.iter_mut().find(|entry| entry.id == remote.id)
                             {
@@ -769,7 +769,7 @@ impl Vfs {
                             place: Some(place.clone()),
                         };
                         // A listing asked for after the create may hold the item already.
-                        change_listing(&mut state, &self.rules, &place.folder, |remote| {
+                        self.change_listing(&mut state, &place.folder, |remote| {
                             remote.retain(|listed| {
                                 listed.id != item.id && Some(&listed.id) != gone.as_ref()
                             });
@@ -777,7 +777,7 @@ impl Vfs {
                         });
                     } else {
                         // Another client may have moved the item since this mount listed it, so only an entry still there is updated.
-                        change_listing(&mut state, &self.rules, &place.folder, |remote| {
+                        self.change_listing(&mut state, &place.folder, |remote| {
                             if let Some(listed) =
                                 remote.iter_mut().find(|listed| listed.id == item.id)
                             {
@@ -819,7 +819,7 @@ impl Vfs {
             .is_ok()
         {
             let mut state = self.state.lock().unwrap();
-            change_listing(&mut state, &self.rules, &folder, |remote| {
+            self.change_listing(&mut state, &folder, |remote| {
                 remote.retain(|listed| listed.id != item.id)
             });
         }

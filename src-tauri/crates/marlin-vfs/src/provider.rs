@@ -105,6 +105,12 @@ pub trait Provider: Send + Sync + 'static {
         None
     }
 
+    /// The end of `item.name` that this provider adds to the remote's own name, such as `.document.html` on a Google Doc's link file. When items in a folder share a name, the core puts the suffix before this ending instead of before the extension, so the shown name still ends with it: the second `Notes` Doc shows as `Notes (2).document.html`. Makes no remote call. A provider that shows the remote's own names leaves this out, and it answers `None`.
+    fn name_ending<'a>(&self, item: &'a Item) -> Option<&'a str> {
+        let _ = item;
+        None
+    }
+
     /// A picture of the file `id` that the remote made from the bytes it has, so a file browser can show the file without reading it. `size` is the longer side the caller asks for, in pixels; the remote may send another size. `None` when the remote has no picture of it. The core asks only about a file, never a folder. A provider whose remote makes no pictures leaves this out, and it answers `None`.
     async fn thumbnail(&self, id: &ItemId, size: u32) -> Result<Option<Thumbnail>, VfsError> {
         let _ = (id, size);
