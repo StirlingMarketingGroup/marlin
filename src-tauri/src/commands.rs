@@ -10,6 +10,7 @@ use std::collections::btree_map::Entry;
 use std::collections::{BTreeMap, HashSet};
 #[cfg(target_os = "linux")]
 use std::env;
+use std::ffi::OsStr;
 #[cfg(any(target_os = "windows", target_os = "linux"))]
 use std::ffi::OsString;
 use std::fs;
@@ -1815,90 +1816,41 @@ pub async fn get_file_metadata(path: LocationInput) -> Result<FileItem, String> 
 /// Validate a single path segment (folder name without slashes). The folder is made with the
 /// name as given, so every rule reads it as given.
 fn validate_path_segment(name: &str) -> Result<(), String> {
+    // Refused on every computer.
     if name.trim().is_empty() {
         return Err("Folder name cannot be empty".to_string());
     }
     if name == "." || name == ".." {
         return Err("Folder name cannot be '.' or '..'".to_string());
     }
-
-    const INVALID_CHARS: [char; 7] = ['<', '>', ':', '"', '|', '?', '*'];
-    if name
-        .chars()
-        .any(|ch| ch.is_control() || INVALID_CHARS.contains(&ch))
-    {
+    // A control character does not show, so the folder would look like a sibling with another name.
+    if name.chars().any(|ch| ch.is_control()) {
         return Err(format!("Folder name '{}' contains invalid characters", name));
     }
 
-    // Windows drops a final space or period when it makes a folder. Elsewhere both are part of the name.
-    if cfg!(windows) && name.ends_with([' ', '.']) {
-        return Err(format!(
-            "Folder name '{}' cannot end with a space or period",
-            name
-        ));
-    }
+    // Windows refuses these characters and device names, and drops a final space or period.
+    // Elsewhere they are part of the name.
+    if cfg!(windows) {
+        const INVALID_CHARS: [char; 7] = ['<', '>', ':', '"', '|', '?', '*'];
+        if name.chars().any(|ch| INVALID_CHARS.contains(&ch)) {
+            return Err(format!("Folder name '{}' contains invalid characters", name));
+        }
+        if name.ends_with([' ', '.']) {
+            return Err(format!(
+                "Folder name '{}' cannot end with a space or period",
+                name
+            ));
+        }
 
-    let normalized = name.trim_end_matches([' ', '.']);
-    let base = normalized.split('.').next().unwrap_or(normalized);
-    let upper = base.to_ascii_uppercase();
-    let is_reserved = matches!(
-        upper.as_str(),
-        "CON"
-            | "PRN"
-            | "AUX"
-            | "NUL"
-            | "COM1"
-            | "COM2"
-            | "COM3"
-            | "COM4"
-            | "COM5"
-            | "COM6"
-            | "COM7"
-            | "COM8"
-            | "COM9"
-            | "LPT1"
-            | "LPT2"
-            | "LPT3"
-            | "LPT4"
-            | "LPT5"
-            | "LPT6"
-            | "LPT7"
-            | "LPT8"
-            | "LPT9"
-    );
-    if is_reserved {
-        return Err(format!(
-            "Folder name '{}' is reserved by the operating system",
-            name
-        ));
+        if is_reserved_device_name(name.split('.').next().unwrap_or(name)) {
+            return Err(format!(
+                "Folder name '{}' is reserved by the operating system",
+                name
+            ));
+        }
     }
 
     Ok(())
-}
-
-/// Validate a folder name that does NOT allow slashes (for single folder creation)
-fn validate_new_folder_name(name: &str) -> Result<(), String> {
-    let trimmed = name.trim();
-    if trimmed.contains('/') || trimmed.contains('\\') {
-        return Err("Folder name cannot include path separators".to_string());
-    }
-    if trimmed.starts_with("\\\\") || Path::new(trimmed).is_absolute() {
-        return Err("Folder name must be a simple name, not a path".to_string());
-    }
-    validate_path_segment(trimmed)
-}
-
-/// Validate a file name that does NOT allow slashes (for single file creation)
-fn validate_new_file_name(name: &str) -> Result<(), String> {
-    let trimmed = name.trim();
-    if trimmed.contains('/') || trimmed.contains('\\') {
-        return Err("File name cannot include path separators".to_string());
-    }
-    if trimmed.starts_with("\\\\") || Path::new(trimmed).is_absolute() {
-        return Err("File name must be a simple name, not a path".to_string());
-    }
-    // Reuse folder segment validation to catch reserved names/invalid chars.
-    validate_path_segment(trimmed).map_err(|err| err.replace("Folder name", "File name"))
 }
 
 #[command]
@@ -1910,7 +1862,7 @@ pub fn resolve_symlink_parent_command(path: String) -> Result<SymlinkResolution,
 }
 
 #[command]
-pub fn create_folder(base_dir: String, name: Option<String>) -> Result<String, String> {
+pub fn create_folder(base_dir: String) -> Result<String, String> {
     if base_dir.trim().is_empty() {
         return Err("Base directory is required".to_string());
     }
@@ -1932,18 +1884,11 @@ pub fn create_folder(base_dir: String, name: Option<String>) -> Result<String, S
     #[cfg(target_os = "macos")]
     let _scope_guard = macos_security::retain_access(&base_canon)?;
 
-    let desired = name
-        .as_deref()
-        .map(str::trim)
-        .filter(|v| !v.is_empty())
-        .unwrap_or("New Folder")
-        .to_string();
-
-    validate_new_folder_name(&desired)?;
+    let desired = "New Folder";
 
     for attempt in 0..1000usize {
         let candidate_name = if attempt == 0 {
-            desired.clone()
+            desired.to_string()
         } else {
             format!("{} ({})", desired, attempt)
         };
@@ -1971,7 +1916,7 @@ pub fn create_folder(base_dir: String, name: Option<String>) -> Result<String, S
 }
 
 #[command]
-pub fn create_file(base_dir: String, name: Option<String>) -> Result<String, String> {
+pub fn create_file(base_dir: String) -> Result<String, String> {
     if base_dir.trim().is_empty() {
         return Err("Base directory is required".to_string());
     }
@@ -1993,18 +1938,11 @@ pub fn create_file(base_dir: String, name: Option<String>) -> Result<String, Str
     #[cfg(target_os = "macos")]
     let _scope_guard = macos_security::retain_access(&base_canon)?;
 
-    let desired = name
-        .as_deref()
-        .map(str::trim)
-        .filter(|v| !v.is_empty())
-        .unwrap_or("Untitled")
-        .to_string();
-
-    validate_new_file_name(&desired)?;
+    let desired = "Untitled";
 
     for attempt in 0..1000usize {
         let candidate_name = if attempt == 0 {
-            desired.clone()
+            desired.to_string()
         } else {
             format!("{} ({})", desired, attempt)
         };
@@ -2756,14 +2694,17 @@ pub async fn paste_items_to_location(
         };
 
         let source_scheme = source_location.scheme().to_string();
-        let name = match filename_from_location(&source_location)
-            .and_then(|n| sanitize_conflict_name(&n).ok())
-        {
-            Some(n) => n,
-            None => {
+        // A listed name is used whole. A source whose name is not one name on this computer is
+        // skipped: on Windows `..\proof.pdf` would land outside the folder.
+        let name = match filename_from_location(&source_location) {
+            Some(n) if is_one_name(&n) => n,
+            other => {
                 skipped_count += 1;
                 completed += 1;
-                last_error = Some("Unable to determine file name".to_string());
+                last_error = Some(match other {
+                    Some(n) => format!("'{n}' cannot be a file name on this computer"),
+                    None => "Unable to determine file name".to_string(),
+                });
                 emit_clipboard_progress_item(
                     &app,
                     None,
@@ -3057,7 +2998,7 @@ pub async fn paste_items_to_location(
                             ConflictAction::Rename => {
                                 let raw_name =
                                     custom_name.ok_or("Rename requires a custom name")?;
-                                let safe_name = sanitize_conflict_name(&raw_name)?;
+                                let safe_name = checked_conflict_name(&raw_name)?;
                                 let renamed_raw =
                                     join_dest_raw(&dest_scheme, &dest_dir_raw, &safe_name);
                                 let (rp, renamed_location) =
@@ -3228,7 +3169,7 @@ pub async fn paste_items_to_location(
                                 ConflictAction::Rename => custom_name
                                     .as_deref()
                                     .ok_or_else(|| "Rename requires a custom name".to_string())
-                                    .and_then(|raw_name| sanitize_conflict_name(raw_name))
+                                    .and_then(|raw_name| checked_conflict_name(raw_name))
                                     .and_then(|safe_name| {
                                         let dest_path = dest_dir.join(&safe_name);
                                         if path_taken(&dest_path)? {
@@ -3356,7 +3297,7 @@ pub async fn paste_items_to_location(
                                 let raw_name = custom_name
                                     .as_deref()
                                     .ok_or("Rename requires a custom name")?;
-                                let safe_name = sanitize_conflict_name(raw_name)?;
+                                let safe_name = checked_conflict_name(raw_name)?;
                                 let dest_path = dest_dir.join(&safe_name);
                                 if path_taken(&dest_path)? {
                                     Err(format!("A file named '{safe_name}' already exists"))
@@ -8398,18 +8339,21 @@ fn hide_conflict_window(app: &AppHandle) {
     }
 }
 
-/// Sanitize a user-provided conflict rename to prevent path traversal.
-/// Returns just the filename component, stripping any path separators or traversal.
-fn sanitize_conflict_name(name: &str) -> Result<String, String> {
-    let sanitized = Path::new(name)
-        .file_name()
-        .and_then(|n| n.to_str())
-        .map(|s| s.to_string())
-        .ok_or_else(|| format!("Invalid rename target: '{name}'"))?;
-    if sanitized.is_empty() || sanitized == "." || sanitized == ".." {
-        return Err("Invalid file name".to_string());
+/// Whether `name` is one name on this computer: joined to a folder, it adds exactly one part. So it
+/// is not empty, `.`, or `..`, and has no `/`. On Windows it also has no `\` and no drive prefix
+/// such as `D:`.
+fn is_one_name(name: &str) -> bool {
+    Path::new(name).file_name() == Some(OsStr::new(name))
+}
+
+/// The name a conflict's Rename gives the item: one name, used as typed. A name that is not one
+/// name on this computer, or that has a control character, is refused, so the item never gets
+/// part of what was typed.
+fn checked_conflict_name(name: &str) -> Result<String, String> {
+    if !is_one_name(name) || name.chars().any(|ch| ch.is_control()) {
+        return Err(format!("Invalid file name: '{name}'"));
     }
-    Ok(sanitized)
+    Ok(name.to_string())
 }
 
 /// Where a local paste puts one item.
@@ -8439,7 +8383,7 @@ pub(crate) fn local_conflict_placement(
         ConflictAction::Replace => Ok(Placement::ReplaceAt(dest_dir.join(name))),
         ConflictAction::Rename => {
             let raw_name = custom_name.ok_or("Rename requires a custom name")?;
-            let safe_name = sanitize_conflict_name(raw_name)?;
+            let safe_name = checked_conflict_name(raw_name)?;
             let dest_path = dest_dir.join(&safe_name);
             if path_taken(&dest_path)? {
                 return Err(format!("A file named '{safe_name}' already exists"));
@@ -9318,6 +9262,36 @@ mod local_path_tests {
                 created,
                 Ok(dir.path().join(name).to_string_lossy().to_string())
             );
+        }
+    }
+
+    #[test]
+    fn a_nested_name_keeps_what_only_windows_refuses() {
+        let dir = tempfile::tempdir().unwrap();
+
+        for name in ["Q1: draft", "a|b", "aux"] {
+            let created = super::create_nested_folders(
+                dir.path().to_string_lossy().to_string(),
+                name.to_string(),
+            );
+
+            assert_eq!(
+                created,
+                Ok(dir.path().join(name).to_string_lossy().to_string())
+            );
+        }
+    }
+
+    #[test]
+    fn a_conflict_rename_is_used_as_typed_or_refused() {
+        assert_eq!(
+            super::checked_conflict_name("ACME\\Proofs (2)"),
+            Ok("ACME\\Proofs (2)".to_string())
+        );
+        assert!(super::checked_conflict_name("jobs/proof.pdf").is_err());
+        assert!(super::checked_conflict_name("ACME\tProofs.pdf").is_err());
+        for name in ["", ".", ".."] {
+            assert!(super::checked_conflict_name(name).is_err());
         }
     }
 
