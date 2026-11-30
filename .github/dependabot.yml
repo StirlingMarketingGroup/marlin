@@ -124,7 +124,7 @@ updates:
       include: 'scope'
     labels:
       - 'dependencies'
-      - 'ci'
+      - 'github-actions'
     groups:
       minor-and-patch:
         applies-to: 'version-updates'
