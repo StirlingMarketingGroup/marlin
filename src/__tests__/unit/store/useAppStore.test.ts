@@ -9,6 +9,7 @@ import { open as openShell } from '@tauri-apps/plugin-shell';
 import { getPlatform } from '@/hooks/usePlatform';
 import { CutItem, FileItem, NoTrash } from '@/types';
 import { buildArchiveUri } from '@/utils/archiveUri';
+import { shownFiles } from '@/utils/filterMatch';
 
 vi.mock('@tauri-apps/api/core');
 vi.mock('@tauri-apps/api/event', async (importOriginal) => ({
@@ -84,6 +85,7 @@ describe('useAppStore', () => {
       selectedFiles: [],
       cutPaths: new Set(),
       pendingReveal: undefined,
+      namedItemPaths: [],
       loading: false,
       pathHistory: ['/test'],
       historyIndex: 0,
@@ -649,8 +651,12 @@ describe('useAppStore', () => {
           pathHistory: ['/test'],
           historyIndex: 0,
           files: [],
-          filterText: '',
-          showFilterInput: false,
+          visit: {
+            filterText: '',
+            showFilterInput: false,
+            selectedFiles: [],
+            namedItemPaths: [],
+          },
           listed: true,
         },
       };
@@ -1187,6 +1193,90 @@ describe('useAppStore', () => {
       useAppStore.getState().goForward();
       expect(useAppStore.getState().currentPath).toBe('/b');
       expect(useAppStore.getState().pendingReveal).toBeUndefined();
+    });
+
+    // A visit's selection and named items, as a typed `.zshrc` leaves them.
+    const visitOf = (folder: string) => ({
+      selectedFiles: [`${folder}/.zshrc`],
+      selectionAnchor: `${folder}/.zshrc`,
+      selectionLead: `${folder}/.zshrc`,
+      shiftBaseSelection: [`${folder}/.zshrc`],
+      namedItemPaths: [`${folder}/.zshrc`],
+    });
+    const emptyVisit = {
+      selectedFiles: [],
+      selectionAnchor: undefined,
+      selectionLead: undefined,
+      shiftBaseSelection: null,
+      namedItemPaths: [],
+    };
+    const visitState = () => {
+      const { selectedFiles, selectionAnchor, selectionLead, shiftBaseSelection, namedItemPaths } =
+        useAppStore.getState();
+      return { selectedFiles, selectionAnchor, selectionLead, shiftBaseSelection, namedItemPaths };
+    };
+
+    it('starts a new visit with nothing selected or named on navigate, back, and forward', () => {
+      useAppStore.setState({
+        ...visitOf('/test'),
+        pathHistory: ['/a', '/test', '/c'],
+        historyIndex: 1,
+        currentPath: '/test',
+      });
+
+      useAppStore.getState().navigateTo('/x');
+      expect(visitState()).toEqual(emptyVisit);
+
+      useAppStore.setState({
+        ...visitOf('/x'),
+        pathHistory: ['/a', '/x'],
+        historyIndex: 1,
+        currentPath: '/x',
+      });
+      useAppStore.getState().goBack();
+      expect(visitState()).toEqual(emptyVisit);
+
+      useAppStore.setState(visitOf('/a'));
+      useAppStore.getState().goForward();
+      expect(useAppStore.getState().currentPath).toBe('/x');
+      expect(visitState()).toEqual(emptyVisit);
+    });
+
+    it('clears the filter on back and forward, as on navigate', () => {
+      useAppStore.setState({
+        pathHistory: ['/a', '/test'],
+        historyIndex: 1,
+        currentPath: '/test',
+        filterText: 'zs',
+        showFilterInput: true,
+      });
+
+      useAppStore.getState().goBack();
+      expect(useAppStore.getState().filterText).toBe('');
+      expect(useAppStore.getState().showFilterInput).toBe(false);
+
+      useAppStore.setState({ filterText: 'zs', showFilterInput: true });
+      useAppStore.getState().goForward();
+      expect(useAppStore.getState().filterText).toBe('');
+      expect(useAppStore.getState().showFilterInput).toBe(false);
+    });
+
+    it('keeps the selection and named items when the folder already open is opened again', () => {
+      useAppStore.setState({ ...visitOf('/test'), currentPath: '/test' });
+
+      useAppStore.getState().navigateTo('/test');
+
+      expect(visitState()).toEqual(visitOf('/test'));
+    });
+
+    it('puts back the selection and named items the folder had when a navigation fails', () => {
+      useAppStore.setState(visitOf('/test'));
+
+      useAppStore.getState().navigateTo('/missing');
+      expect(visitState()).toEqual(emptyVisit);
+
+      useAppStore.getState().returnFromFailedNavigation('Path does not exist');
+      expect(visitState()).toEqual(visitOf('/test'));
     });
   });
 
@@ -2669,6 +2759,42 @@ describe('useAppStore', () => {
         toPath: '/test/new.txt',
       });
       expect(useAppStore.getState().pendingReveal).toEqual({ paths: ['/test/new.txt'] });
+    });
+
+    it('keeps a named hidden item shown and revealed under its new name, and its old one', async () => {
+      const named = fileItem({ name: '.zshrc', path: '/test/.zshrc', is_hidden: true });
+      const renamed = fileItem({ name: '.zshrc.bak', path: '/test/.zshrc.bak', is_hidden: true });
+      useAppStore.setState({
+        currentPath: '/test',
+        renameTargetPath: named.path,
+        files: [named],
+        selectedFiles: [named.path],
+        namedItemPaths: [named.path],
+      });
+
+      await useAppStore.getState().renameFile('.zshrc.bak');
+
+      const { namedItemPaths, pendingReveal } = useAppStore.getState();
+      expect(namedItemPaths).toEqual(['/test/.zshrc', '/test/.zshrc.bak']);
+      expect(pendingReveal).toEqual({ paths: ['/test/.zshrc.bak'] });
+      const view = { showHidden: false, namedItemPaths, filterText: '' };
+      expect(shownFiles([renamed], view)).toEqual([renamed]);
+      // An undo puts the old name back, and the view shows it again.
+      expect(shownFiles([named], view)).toEqual([named]);
+    });
+
+    it('leaves named items alone when another item is renamed', async () => {
+      useAppStore.setState({
+        currentPath: '/test',
+        renameTargetPath: '/test/old.txt',
+        files: [fileItem({ name: 'old.txt', path: '/test/old.txt' })],
+        selectedFiles: ['/test/old.txt'],
+        namedItemPaths: ['/test/.zshrc'],
+      });
+
+      await useAppStore.getState().renameFile('new.txt');
+
+      expect(useAppStore.getState().namedItemPaths).toEqual(['/test/.zshrc']);
     });
 
     it('keeps a backslash that is part of a folder name', async () => {

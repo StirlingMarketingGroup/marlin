@@ -10,7 +10,7 @@ import { getCurrentWindow } from '@tauri-apps/api/window';
 import { invoke } from '@tauri-apps/api/core';
 import { ScrollContext } from '../contexts/ScrollContext';
 import { getArchiveBaseName, isArchiveFile } from '@/utils/fileTypes';
-import { matchesFilter } from '@/utils/filterMatch';
+import { shownFiles } from '@/utils/filterMatch';
 import { getPlatform } from '@/hooks/usePlatform';
 import {
   GRID_SIZE_MIN,
@@ -298,12 +298,11 @@ export default function MainPanel() {
               extractSuggestedName = getArchiveBaseName(archiveItem.name);
             }
           }
-          const hiddenFiltered = prefs.showHidden
-            ? state.files
-            : state.files.filter((file) => !file.is_hidden);
-          const visibleItems = filterText
-            ? hiddenFiltered.filter((file) => matchesFilter(file.name, filterText))
-            : hiddenFiltered;
+          const visibleItems = shownFiles(state.files, {
+            showHidden: prefs.showHidden,
+            namedItemPaths: state.namedItemPaths,
+            filterText,
+          });
           suggestedZipName = getSuggestedZipName({
             selectedItems,
             visibleItems,

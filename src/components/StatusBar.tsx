@@ -5,6 +5,7 @@ import type { DiskUsage } from '@/types';
 import { ArrowSquareOut } from 'phosphor-react';
 import { openUrl } from '@tauri-apps/plugin-opener';
 import { formatBytes } from '@/utils/formatBytes';
+import { shownFiles } from '@/utils/filterMatch';
 
 // Cache per-path disk usage responses briefly so we avoid hammering the backend while
 // navigating through the same directory.
@@ -40,6 +41,7 @@ export default function StatusBar() {
   const gitStatus = useAppStore((state) => state.gitStatus);
   const gitStatusLoading = useAppStore((state) => state.gitStatusLoading);
   const gitStatusError = useAppStore((state) => state.gitStatusError);
+  const namedItemPaths = useAppStore((state) => state.namedItemPaths);
 
   const numberFormatter = useMemo(
     () => new Intl.NumberFormat(undefined, { maximumFractionDigits: 0 }),
@@ -56,12 +58,15 @@ export default function StatusBar() {
     };
   }, [currentPath, globalPreferences, directoryPreferences]);
 
-  const visibleFiles = useMemo(() => {
-    if (activePreferences.showHidden) {
-      return files;
-    }
-    return files.filter((file) => !file.is_hidden);
-  }, [files, activePreferences.showHidden]);
+  const visibleFiles = useMemo(
+    () =>
+      shownFiles(files, {
+        showHidden: activePreferences.showHidden,
+        namedItemPaths,
+        filterText: '',
+      }),
+    [files, activePreferences.showHidden, namedItemPaths]
+  );
 
   const stats = useMemo(() => {
     let folderCount = 0;

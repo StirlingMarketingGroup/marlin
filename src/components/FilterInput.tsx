@@ -4,7 +4,7 @@ import { useAppStore } from '@/store/useAppStore';
 import { usePlatform } from '@/hooks/usePlatform';
 import { useSortedFiles } from '@/hooks/useSortedFiles';
 import type { FileItem } from '@/types';
-import { matchesFilter } from '@/utils/filterMatch';
+import { shownFiles } from '@/utils/filterMatch';
 
 // Stable empty array to avoid infinite re-render loop in Zustand selector
 const EMPTY_FILES: FileItem[] = [];
@@ -12,6 +12,7 @@ const EMPTY_FILES: FileItem[] = [];
 export default function FilterInput() {
   const {
     filterText,
+    namedItemPaths,
     showFilterInput,
     setFilterText,
     clearFilter,
@@ -32,14 +33,15 @@ export default function FilterInput() {
   // The same files in the same order as the view, so the count and the arrow keys agree with it.
   const preferences = { ...globalPreferences, ...directoryPreferences };
   const sortedFiles = useSortedFiles(files, preferences);
-  const filteredFiles = useMemo(() => {
-    const hiddenFiltered = preferences.showHidden
-      ? sortedFiles
-      : sortedFiles.filter((file) => !file.is_hidden);
-    return filterText
-      ? hiddenFiltered.filter((file) => matchesFilter(file.name, filterText))
-      : hiddenFiltered;
-  }, [sortedFiles, preferences.showHidden, filterText]);
+  const filteredFiles = useMemo(
+    () =>
+      shownFiles(sortedFiles, {
+        showHidden: preferences.showHidden,
+        namedItemPaths,
+        filterText,
+      }),
+    [sortedFiles, preferences.showHidden, namedItemPaths, filterText]
+  );
   const matchCount = filteredFiles.length;
 
   useEffect(() => {

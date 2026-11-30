@@ -171,6 +171,30 @@ type FolderRead =
 // its place (see openFolderInstead).
 type PendingReveal = { paths: string[] } | { name: string };
 
+// What belongs to one visit to a folder: the filter, the selection, and the named items. None
+// of them outlives the folder on screen, so a delete never acts on what the user cannot see.
+type Visit = Pick<
+  AppState,
+  | 'filterText'
+  | 'showFilterInput'
+  | 'selectedFiles'
+  | 'selectionAnchor'
+  | 'selectionLead'
+  | 'shiftBaseSelection'
+  | 'namedItemPaths'
+>;
+
+// What a visit to another folder starts with.
+const NEW_VISIT: Visit = {
+  filterText: '',
+  showFilterInput: false,
+  selectedFiles: [],
+  selectionAnchor: undefined,
+  selectionLead: undefined,
+  shiftBaseSelection: null,
+  namedItemPaths: [],
+};
+
 /** Why a delete in place is asked: the user chose Delete Permanently, or Move to Trash could not use the Trash. */
 type DeleteReason = 'chosen' | NoTrash;
 
@@ -189,15 +213,14 @@ interface AppState {
     path: string;
     // The path bar text it came from, when the user typed it.
     typedText?: string;
-    // The folder on screen when it started, with its list, filter, and history.
+    // The folder on screen when it started, with its list, visit, and history.
     before: {
       currentPath: string;
       currentLocationRaw: string;
       pathHistory: string[];
       historyIndex: number;
       files: FileItem[];
-      filterText: string;
-      showFilterInput: boolean;
+      visit: Visit;
       // Whether its whole listing, sizes and dates included, was on screen. Only then can it
       // come back without a new read.
       listed: boolean;
@@ -375,9 +398,16 @@ interface AppState {
   renameFile: (newName: string) => Promise<void>;
   // The items to select and scroll to once the open folder lists them. Full paths match only in
   // the folder that holds them. The next navigation replaces them. While the view shows none of
-  // them they stay, so turning hidden files on still selects them.
+  // them they stay, so turning hidden files on still selects them. The item a file address names
+  // is shown anyway (`namedItemPaths`).
   pendingReveal?: PendingReveal;
   setPendingReveal: (reveal?: PendingReveal) => void;
+  // The item a file address named, and each path a rename gave it, for this visit to the open
+  // folder. The view shows them even while hidden files are off, as Finder shows a hidden item it
+  // reveals. A visit to another folder empties it.
+  namedItemPaths: string[];
+  // The item a file address named is listed: it is named for this visit and revealed.
+  revealNamedItem: (path: string) => void;
   // Asks the view to select and show what an action made or moved. Only the items in the open
   // folder count: a paste that ends after the user left, an undo that puts items back in another
   // folder, or a rename into a subfolder has nothing to show here.
@@ -762,11 +792,14 @@ export const useAppStore = create<AppState>((set, get) => ({
       currentLocationRaw: isUri ? location : toFileUri(location),
       pathHistory: newHistory,
       historyIndex: newHistory.length - 1,
+      // Any navigateTo clears the filter, even to the folder already open.
       filterText: '',
       showFilterInput: false,
       justCreatedPath: undefined,
       renameTargetPath: undefined,
       pendingReveal: options?.reveal ? { paths: [options.reveal] } : undefined,
+      // Opening the folder already open is no new visit: what it selected and named stays.
+      ...(location !== state.currentPath && NEW_VISIT),
       // Opening the folder already open leaves no other folder to return to, so it starts
       // nothing to undo. A navigation that starts while another is pending keeps the folder
       // that one left, because the pending folder never reached the screen.
@@ -782,8 +815,15 @@ export const useAppStore = create<AppState>((set, get) => ({
                 pathHistory: state.pathHistory,
                 historyIndex: state.historyIndex,
                 files: state.files,
-                filterText: state.filterText,
-                showFilterInput: state.showFilterInput,
+                visit: {
+                  filterText: state.filterText,
+                  showFilterInput: state.showFilterInput,
+                  selectedFiles: state.selectedFiles,
+                  selectionAnchor: state.selectionAnchor,
+                  selectionLead: state.selectionLead,
+                  shiftBaseSelection: state.shiftBaseSelection,
+                  namedItemPaths: state.namedItemPaths,
+                },
                 listed: !state.loading && state.isMetadataComplete && !state.error,
               },
             },
@@ -814,8 +854,7 @@ export const useAppStore = create<AppState>((set, get) => ({
       pathHistory: before.pathHistory,
       historyIndex: before.historyIndex,
       files: before.files,
-      filterText: before.filterText,
-      showFilterInput: before.showFilterInput,
+      ...before.visit,
       pendingReveal: undefined,
       navigation: null,
       failedAddress: typedText === undefined ? null : { text: typedText, reason },
@@ -876,6 +915,7 @@ export const useAppStore = create<AppState>((set, get) => ({
         justCreatedPath: undefined,
         renameTargetPath: undefined,
         pendingReveal: undefined,
+        ...NEW_VISIT,
         failedAddress: null,
       });
       const scheme = getUriScheme(newPath);
@@ -904,6 +944,7 @@ export const useAppStore = create<AppState>((set, get) => ({
         justCreatedPath: undefined,
         renameTargetPath: undefined,
         pendingReveal: undefined,
+        ...NEW_VISIT,
         failedAddress: null,
       });
       const scheme = getUriScheme(newPath);
@@ -2783,6 +2824,7 @@ export const useAppStore = create<AppState>((set, get) => ({
   renameTargetPath: undefined,
   renameLoading: false,
   pendingReveal: undefined,
+  namedItemPaths: [],
   setRenameTarget: (path?: string) => set({ renameTargetPath: path, renameLoading: false }),
   beginRenameSelected: () => {
     const { selectedFiles } = get();
@@ -2913,10 +2955,16 @@ export const useAppStore = create<AppState>((set, get) => ({
 
       await invoke('rename_file', { fromPath: target, toPath: finalPath });
 
+      const { namedItemPaths } = get();
       set({
         renameTargetPath: undefined,
         renameLoading: false,
         justCreatedPath: isJustCreated ? undefined : state.justCreatedPath,
+        // A renamed named item stays on screen. The old path stays too, so an undo that puts the
+        // old name back shows it again.
+        namedItemPaths: namedItemPaths.includes(target)
+          ? [...namedItemPaths, finalPath]
+          : namedItemPaths,
       });
 
       // Skip animation for the renamed file (it's not a new file, just renamed)
@@ -2968,6 +3016,7 @@ export const useAppStore = create<AppState>((set, get) => ({
     }
   },
   setPendingReveal: (reveal) => set({ pendingReveal: reveal }),
+  revealNamedItem: (path) => set({ namedItemPaths: [path], pendingReveal: { paths: [path] } }),
   revealInOpenFolder: (paths: string[]) => {
     const inOpenFolder = paths.filter((path) => isInFolder(path, get().currentPath));
     if (inOpenFolder.length > 0) set({ pendingReveal: { paths: inOpenFolder } });

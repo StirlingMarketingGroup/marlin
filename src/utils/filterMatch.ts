@@ -1,3 +1,5 @@
+import type { FileItem } from '@/types';
+
 // toLowerCase() can grow a character ('İ' becomes two code units) and shift every later offset.
 function lowerKeepingLength(text: string): string {
   const lowered = text.toLowerCase();
@@ -53,4 +55,22 @@ export function filterMatchRanges(name: string, filterText: string): [number, nu
 
 export function matchesFilter(name: string, filterText: string): boolean {
   return filterMatchRanges(name, filterText) !== null;
+}
+
+/**
+ * The items of the open folder the view shows, in their order. An item shows when it is not
+ * hidden, when hidden files are on, or when a file address named it this visit (as Finder shows
+ * a hidden item it reveals), and when its name passes the filter.
+ */
+export function shownFiles(
+  files: FileItem[],
+  view: { showHidden: boolean; namedItemPaths: string[]; filterText: string }
+): FileItem[] {
+  const { showHidden, namedItemPaths, filterText } = view;
+  if (showHidden && !filterText) return files;
+  return files.filter(
+    (file) =>
+      (showHidden || !file.is_hidden || namedItemPaths.includes(file.path)) &&
+      matchesFilter(file.name, filterText)
+  );
 }

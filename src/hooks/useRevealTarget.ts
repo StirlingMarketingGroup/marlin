@@ -18,6 +18,7 @@ export function useRevealTarget(
   const setSelectionAnchor = useAppStore((state) => state.setSelectionAnchor);
   const setSelectionLead = useAppStore((state) => state.setSelectionLead);
   const setPendingReveal = useAppStore((state) => state.setPendingReveal);
+  const revealNamedItem = useAppStore((state) => state.revealNamedItem);
 
   // A file address opened its folder. The listing can name the folder another way than the
   // address did, so the item is found by its name among the open folder's items. A disk that
@@ -32,8 +33,10 @@ export function useRevealTarget(
     const item =
       inFolder.find((file) => file.name === name) ??
       (isMetadataComplete ? inFolder.find((file) => loose(file.name) === loose(name)) : undefined);
-    if (item) setPendingReveal({ paths: [item.path] });
-  }, [pendingReveal, currentPath, files, isMetadataComplete, setPendingReveal]);
+    // The user named this one item, so the view shows it this visit even while hidden files are
+    // off, as Finder does.
+    if (item) revealNamedItem(item.path);
+  }, [pendingReveal, currentPath, files, isMetadataComplete, revealNamedItem]);
 
   useEffect(() => {
     if (!pendingReveal || !('paths' in pendingReveal)) return;
@@ -47,8 +50,9 @@ export function useRevealTarget(
     const listed = files.filter((file) => targets.has(withSlashes(file.path)));
     if (listed.length < targets.size) return;
 
-    // The view leaves out hidden files and what the filter does not match. While it shows none of
-    // the targets they stay, so turning hidden files on still selects them.
+    // The view can leave targets out: a hidden file no address named, or a name the filter does
+    // not match. While it shows none of them they stay, so turning hidden files on still selects
+    // them.
     const shown = filteredFiles.filter((file) => targets.has(withSlashes(file.path)));
     if (shown.length === 0) return;
 

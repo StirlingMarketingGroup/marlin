@@ -31,7 +31,7 @@ import { isSmbPath } from '@/utils/smbPath';
 import { useScrollContainerRef } from '@/contexts/ScrollContext';
 import { useSortedFiles } from '@/hooks/useSortedFiles';
 import { useRevealTarget } from '@/hooks/useRevealTarget';
-import { matchesFilter } from '@/utils/filterMatch';
+import { shownFiles } from '@/utils/filterMatch';
 
 interface FileGridProps {
   files: FileItem[];
@@ -258,6 +258,7 @@ export default function FileGrid({ files, preferences }: FileGridProps) {
     isStreamingComplete,
     streamingTotalCount,
     filterText,
+    namedItemPaths,
     cutPaths,
   } = useAppStore();
   const {
@@ -656,16 +657,16 @@ export default function FileGrid({ files, preferences }: FileGridProps) {
   // Use shared hook for streaming-aware sorting
   const sortedFiles = useSortedFiles(files, preferences);
 
-  // Memoize filtered files to avoid O(N) Set operations on every render
-  const filteredFiles = useMemo(() => {
-    const hiddenFiltered = preferences.showHidden
-      ? sortedFiles
-      : sortedFiles.filter((file) => !file.is_hidden);
-
-    return filterText
-      ? hiddenFiltered.filter((file) => matchesFilter(file.name, filterText))
-      : hiddenFiltered;
-  }, [sortedFiles, preferences.showHidden, filterText]);
+  // The items the view shows, in the view's order.
+  const filteredFiles = useMemo(
+    () =>
+      shownFiles(sortedFiles, {
+        showHidden: preferences.showHidden,
+        namedItemPaths,
+        filterText,
+      }),
+    [sortedFiles, preferences.showHidden, namedItemPaths, filterText]
+  );
 
   // Use shared animation hook for enter/exit animations
   const { isEntering, isExiting, handleTransitionEnd } = useFileAnimations({ filteredFiles });
