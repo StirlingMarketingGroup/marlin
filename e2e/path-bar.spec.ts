@@ -323,6 +323,63 @@ test.describe('Path bar', () => {
     await expect(pathInput).toHaveValue(MOCK_HOME_DIR);
   });
 
+  test('a typed hidden file address shows the file for this visit', async ({ page }) => {
+    const pathInput = page.locator('[data-testid="path-input"]');
+    await pathInput.fill(MOCK_DOWNLOADS_DIR);
+    await pathInput.press('Enter');
+    await expect(
+      page.locator('[data-testid="file-item"][data-name="sample.pdf"]').first()
+    ).toBeVisible({ timeout: 5000 });
+
+    await pathInput.fill(`${MOCK_HOME_DIR}/.hidden`);
+    await pathInput.press('Enter');
+
+    await expect(pathInput).toHaveValue(MOCK_HOME_DIR);
+    const selected = page.locator('[data-testid="file-item"].bg-accent-selected');
+    await expect(selected).toHaveCount(1);
+    await expect(selected).toHaveAttribute('data-name', '.hidden');
+    await expect(selected).toHaveAttribute('data-hidden', 'true');
+    await expect(page.locator('[data-testid="path-bar-failure"]')).toHaveCount(0);
+    // The status bar counts it, and select all takes it. The default agent says Windows, so
+    // select all is Control+A on every host.
+    const fileCount = page.locator('span:text-is("Files") + span');
+    await expect(fileCount).toHaveText('1');
+    await page.keyboard.press('Control+a');
+    await expect(selected).toHaveCount(3);
+    await expect(page.locator('[data-testid="file-item"][data-name=".hidden"]')).toHaveClass(
+      /bg-accent-selected/
+    );
+
+    // Selecting another item, or reading the folder again, keeps it listed and dimmed, as Finder
+    // does.
+    const hiddenRow = page.locator('[data-testid="file-item"][data-name=".hidden"]');
+    await page.locator('[data-testid="file-item"][data-name="Downloads"]').click();
+    await expect(selected).toHaveCount(1);
+    await expect(selected).toHaveAttribute('data-name', 'Downloads');
+    await expect(hiddenRow).toHaveClass(/opacity-60/);
+    await page.locator('button[title^="Refresh"]').click();
+    await expect(page.locator('[data-testid="file-item"][data-name="Documents"]')).toBeVisible();
+    await expect(hiddenRow).toHaveClass(/opacity-60/);
+    await expect(selected).toHaveAttribute('data-name', 'Downloads');
+
+    await pathInput.fill(`${MOCK_HOME_DIR}/Documents`);
+    await pathInput.press('Enter');
+    await expect(
+      page.locator('[data-testid="file-item"][data-name="notes.txt"]').first()
+    ).toBeVisible({ timeout: 5000 });
+    await expect(page.locator('[data-testid="file-item"][data-name=".archive"]')).toHaveCount(0);
+
+    await page.getByTitle(/^Back/).click();
+    await expect(pathInput).toHaveValue(MOCK_HOME_DIR);
+    await expect(
+      page.locator('[data-testid="file-item"][data-name="Downloads"]').first()
+    ).toBeVisible({ timeout: 5000 });
+    await expect(hiddenRow).toHaveCount(0);
+    await expect(fileCount).toHaveText('0');
+    // The visit's selection went with it.
+    await expect(selected).toHaveCount(0);
+  });
+
   test.describe('an SFTP address with no user', () => {
     type SftpTestWindow = Window & {
       __SIGNED_IN__?: boolean;

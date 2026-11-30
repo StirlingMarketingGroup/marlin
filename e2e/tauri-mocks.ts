@@ -379,8 +379,12 @@ export function getTauriMockScript(viewMode: 'list' | 'grid' = 'list'): string {
         if (authority.split('@').pop().split(':')[0] === mockDownHost) {
           throw 'Could not connect to ' + mockDownHost;
         }
-        // A file in Downloads is there and is not a folder.
-        if (mockDownloadsFiles.some((file) => !file.is_directory && file.path === normalizedPath)) {
+        // A file in the home folder or in Downloads is there and is not a folder.
+        if (
+          [...mockFiles, ...mockDownloadsFiles].some(
+            (file) => !file.is_directory && file.path === normalizedPath
+          )
+        ) {
           throw '[ENOTDIR] Not a folder: ' + path;
         }
       }

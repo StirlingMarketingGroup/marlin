@@ -19,7 +19,7 @@ import { getEffectiveExtension, isArchiveFile } from './utils/fileTypes';
 import { basename, hasUriScheme, isInFolder, parentPath } from './utils/pathUtils';
 import { applyAccentVariables, DEFAULT_ACCENT, normalizeHexColor } from '@/utils/accent';
 import { getSuggestedZipName } from './utils/zipNaming';
-import { matchesFilter } from '@/utils/filterMatch';
+import { shownFiles } from '@/utils/filterMatch';
 import { revealInFileBrowser } from '@/utils/fileBrowser';
 import { GOOGLE_SIGN_IN_CANCELLED } from '@/utils/googleSignIn';
 import { SIGN_IN_CANCELLED } from '@/utils/serverSignIn';
@@ -1009,12 +1009,11 @@ function App() {
           ...state.globalPreferences,
           ...state.directoryPreferences[state.currentPath],
         };
-        const hiddenFiltered = prefs.showHidden
-          ? state.files
-          : state.files.filter((file) => !file.is_hidden);
-        const visibleItems = state.filterText
-          ? hiddenFiltered.filter((file) => matchesFilter(file.name, state.filterText))
-          : hiddenFiltered;
+        const visibleItems = shownFiles(state.files, {
+          showHidden: prefs.showHidden,
+          namedItemPaths: state.namedItemPaths,
+          filterText: state.filterText,
+        });
         const suggestedName = getSuggestedZipName({
           selectedItems,
           visibleItems,
@@ -1719,12 +1718,11 @@ function App() {
         const state = useAppStore.getState();
         const currentDirPrefs = state.directoryPreferences[state.currentPath] || {};
         const effectivePrefs = { ...state.globalPreferences, ...currentDirPrefs };
-        const hiddenFiltered = effectivePrefs.showHidden
-          ? state.files
-          : state.files.filter((file) => !file.is_hidden);
-        const visibleItems = state.filterText
-          ? hiddenFiltered.filter((file) => matchesFilter(file.name, state.filterText))
-          : hiddenFiltered;
+        const visibleItems = shownFiles(state.files, {
+          showHidden: effectivePrefs.showHidden,
+          namedItemPaths: state.namedItemPaths,
+          filterText: state.filterText,
+        });
         state.setSelectedFiles(visibleItems.map((file) => file.path));
         state.setSelectionAnchor(visibleItems[0]?.path);
         state.setSelectionLead(visibleItems[visibleItems.length - 1]?.path);

@@ -5,7 +5,7 @@ import { useAppStore } from '@/store/useAppStore';
 import { useToastStore } from '@/store/useToastStore';
 import { openFolderSizeWindow } from '@/store/useFolderSizeStore';
 import { getSuggestedZipName } from '@/utils/zipNaming';
-import { matchesFilter } from '@/utils/filterMatch';
+import { shownFiles } from '@/utils/filterMatch';
 import { getArchiveBaseName, isArchiveFile } from '@/utils/fileTypes';
 import { getShowInLabel, isLocalPath, revealInFileBrowser } from '@/utils/fileBrowser';
 
@@ -31,6 +31,7 @@ export default function ContextMenu({ x, y, isFileContext, onRequestClose }: Con
     currentPath,
     directoryPreferences,
     filterText,
+    namedItemPaths,
     updateDirectoryPreferences,
     toggleHiddenFiles,
     toggleFoldersFirst,
@@ -115,11 +116,10 @@ export default function ContextMenu({ x, y, isFileContext, onRequestClose }: Con
       .filter((file): file is (typeof files)[number] => Boolean(file));
   }, [fileSpecific, files, selectedFiles]);
 
-  const visibleItems = useMemo(() => {
-    const hiddenFiltered = prefs.showHidden ? files : files.filter((file) => !file.is_hidden);
-    if (!filterText) return hiddenFiltered;
-    return hiddenFiltered.filter((file) => matchesFilter(file.name, filterText));
-  }, [files, filterText, prefs.showHidden]);
+  const visibleItems = useMemo(
+    () => shownFiles(files, { showHidden: prefs.showHidden, namedItemPaths, filterText }),
+    [files, filterText, prefs.showHidden, namedItemPaths]
+  );
 
   const suggestedZipName = useMemo(
     () =>

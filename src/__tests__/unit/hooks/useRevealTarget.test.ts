@@ -35,6 +35,7 @@ describe('useRevealTarget', () => {
     document.body.appendChild(container);
     useAppStore.setState({
       pendingReveal: undefined,
+      namedItemPaths: [],
       currentPath: '/',
       isMetadataComplete: true,
       selectedFiles: [],
@@ -279,5 +280,43 @@ describe('useRevealTarget', () => {
     render([fileItem('/dir/File.txt'), fileItem('/dir/file.txt')]);
 
     expect(useAppStore.getState().selectedFiles).toEqual(['/dir/file.txt']);
+  });
+
+  it('names a hidden file a file address found, then selects it once the view shows it', () => {
+    const hidden = { ...fileItem('/home/.zshrc'), is_hidden: true };
+    useAppStore.setState({
+      currentPath: '/home',
+      pendingReveal: { name: '.zshrc' },
+      files: [hidden],
+    });
+
+    const { rerender } = renderHook(
+      ({ files }) => useRevealTarget(files, { current: container }, virtualizer, 1),
+      { initialProps: { files: [] as FileItem[] } }
+    );
+
+    expect(useAppStore.getState().namedItemPaths).toEqual(['/home/.zshrc']);
+    expect(useAppStore.getState().pendingReveal).toEqual({ paths: ['/home/.zshrc'] });
+    expect(useAppStore.getState().selectedFiles).toEqual([]);
+
+    rerender({ files: [hidden] });
+
+    expect(useAppStore.getState().selectedFiles).toEqual(['/home/.zshrc']);
+    expect(useAppStore.getState().pendingReveal).toBeUndefined();
+  });
+
+  it('a path reveal of a hidden file the view does not show names nothing and stays pending', () => {
+    const hidden = { ...fileItem('/dir/.hidden'), is_hidden: true };
+    useAppStore.setState({
+      currentPath: '/dir',
+      pendingReveal: { paths: ['/dir/.hidden'] },
+      files: [hidden],
+    });
+
+    renderHook(() => useRevealTarget([], { current: container }, virtualizer, 1));
+
+    expect(useAppStore.getState().namedItemPaths).toEqual([]);
+    expect(useAppStore.getState().pendingReveal).toEqual({ paths: ['/dir/.hidden'] });
+    expect(useAppStore.getState().selectedFiles).toEqual([]);
   });
 });

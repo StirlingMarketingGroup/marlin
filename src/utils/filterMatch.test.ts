@@ -1,5 +1,6 @@
 import { describe, it, expect } from 'vitest';
-import { filterMatchRanges, matchesFilter } from './filterMatch';
+import type { FileItem } from '@/types';
+import { filterMatchRanges, matchesFilter, shownFiles } from './filterMatch';
 
 describe('matchesFilter', () => {
   it('contains the text when there is no star, ignoring case', () => {
@@ -88,5 +89,62 @@ describe('filterMatchRanges', () => {
     expect(filterMatchRanges(name, 'report')).toEqual([[9, 15]]);
     expect(name.slice(9, 15)).toBe('report');
     expect(matchesFilter(name, 'İstanbul')).toBe(true);
+  });
+});
+
+function fileItem(path: string, isHidden: boolean): FileItem {
+  const name = path.split(/[/\\]/).pop() ?? path;
+  return {
+    name,
+    path,
+    size: 1,
+    modified: '2026-01-01T00:00:00.000Z',
+    is_directory: false,
+    is_hidden: isHidden,
+    is_symlink: false,
+    is_git_repo: false,
+  };
+}
+
+describe('shownFiles', () => {
+  const visible = fileItem('/home/notes.txt', false);
+  const hidden = fileItem('/home/.zshrc', true);
+  const otherHidden = fileItem('/home/.other', true);
+
+  it('leaves hidden files out while hidden files are off', () => {
+    expect(
+      shownFiles([visible, hidden], { showHidden: false, namedItemPaths: [], filterText: '' })
+    ).toEqual([visible]);
+  });
+
+  it('returns the same array when hidden files are on and there is no filter text', () => {
+    const files = [visible, hidden];
+    expect(shownFiles(files, { showHidden: true, namedItemPaths: [], filterText: '' })).toBe(files);
+  });
+
+  it('shows a named hidden file and leaves other hidden files out', () => {
+    expect(
+      shownFiles([visible, hidden, otherHidden], {
+        showHidden: false,
+        namedItemPaths: [hidden.path],
+        filterText: '',
+      })
+    ).toEqual([visible, hidden]);
+  });
+
+  it('still requires a named hidden file to pass the filter text', () => {
+    expect(
+      shownFiles([visible, hidden], {
+        showHidden: false,
+        namedItemPaths: [hidden.path],
+        filterText: 'notes',
+      })
+    ).toEqual([visible]);
+  });
+
+  it('applies the filter when hidden files are on', () => {
+    expect(
+      shownFiles([visible, hidden], { showHidden: true, namedItemPaths: [], filterText: '.zsh' })
+    ).toEqual([hidden]);
   });
 });
