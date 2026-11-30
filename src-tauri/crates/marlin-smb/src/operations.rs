@@ -1,4 +1,4 @@
-//! SMB operations. Most go through pavao/libsmbclient; `list_shares` and `rename`, which also publishes `save_file`'s upload, run the `smbclient` program.
+//! SMB operations. Most go through pavao/libsmbclient; `list_shares` and `rename`, which also publishes `save_file`'s upload, run the `smbclient` program, and `maximal_access` runs the `smbcacls` program.
 //!
 //! All operations receive credentials as parameters (no keychain access).
 
@@ -6,9 +6,9 @@ use marlin_smb_client::protocol::{
     error_codes, CopyParams, CreateDirectoryParams, DeleteParams, DirectoryEntry,
     DownloadFileParams, DownloadFileResult, DownloadPartialParams, DownloadPartialResult,
     FileMetadataResult, FileStamp, GetFileMetadataParams, ListSharesParams, ListSharesResult,
-    Notice, ReadDirectoryParams, ReadDirectoryResult, ReadParams, ReadResult, RenameParams,
-    SaveFileParams, ShareEntry, SmbCredentials, SpaceParams, SpaceResult, UploadFileParams,
-    UploadFileResult, READ_MAX, SMBCLIENT_MISSING,
+    MaximalAccessParams, Notice, ReadDirectoryParams, ReadDirectoryResult, ReadParams, ReadResult,
+    RenameParams, SaveFileParams, ShareEntry, SmbCredentials, SpaceParams, SpaceResult,
+    UploadFileParams, UploadFileResult, READ_MAX, SAMBA_PROGRAM_MISSING,
 };
 use pavao::{
     SmbClient, SmbCredentials as PavaoCredentials, SmbDirentInfo, SmbFile, SmbMode, SmbOpenOptions,
@@ -62,15 +62,8 @@ impl<'a> Share<'a> {
         let error = error.into();
         let code = match error_code(&error) {
             // libsmbclient answers EACCES when the server refuses the sign-in, when it refuses one share or file, and, on a Mac, when a LAN host is turned off (the socket's EHOSTDOWN). `smbclient -L` signs in without opening a share and names the first two apart from the third, so only its refused sign-in or failed connection changes the code.
-            error_codes::SMB_PERMISSION_DENIED => match list_shares(ListSharesParams {
-                credentials: self.credentials.clone(),
-            }) {
-                Err((
-                    code @ (error_codes::SMB_AUTH_FAILED | error_codes::SMB_CONNECTION_LOST),
-                    _,
-                )) => code,
-                _ => error_codes::SMB_PERMISSION_DENIED,
-            },
+            error_codes::SMB_PERMISSION_DENIED => server_refusal(&self.credentials)
+                .map_or(error_codes::SMB_PERMISSION_DENIED, |(code, _)| code),
             code => code,
         };
         (code, format!("{action}: {error}"))
@@ -674,6 +667,14 @@ fn split_port(hostname: &str) -> (&str, Option<&str>) {
     }
 }
 
+/// The option that points `smbcacls`, which has no `-p`, at a port other than 445. Samba before 4.23 does not know the option and stops at once, because its client dials only 445 and 139. So port 445, or none, gets no option and works there too.
+fn smbcacls_port_option(hostname: &str) -> Option<String> {
+    split_port(hostname)
+        .1
+        .filter(|port| port.parse() != Ok(445_u16))
+        .map(|port| format!("--option=client smb transports={port}"))
+}
+
 /// Statuses for a connection that never came up or broke.
 const UNREACHABLE: &[&str] = &[
     "NT_STATUS_CONNECTION_REFUSED",
@@ -760,8 +761,8 @@ fn command_result(output: &str, exited_ok: bool) -> Result<(), (i32, Option<&str
     }
 }
 
-/// smbclient strips the leading spaces and tabs of each sign-in value, a line break ends one, and it reads a user name's `%` as the start of a password. Such a sign-in is refused before it reaches the server changed: each refused sign-in can count toward a lockout.
-fn require_sign_in_smbclient_takes(credentials: &SmbCredentials) -> Result<(), (i32, String)> {
+/// `smbclient` and `smbcacls` strip the leading spaces and tabs of each sign-in value, a line break ends one, and they read a user name's `%` as the start of a password. Such a sign-in is refused before it reaches the server changed: each refused sign-in can count toward a lockout.
+fn require_sign_in_samba_takes(credentials: &SmbCredentials) -> Result<(), (i32, String)> {
     let domain = credentials.domain.as_deref().unwrap_or_default();
     if [credentials.username.as_str(), &credentials.password, domain]
         .iter()
@@ -770,16 +771,31 @@ fn require_sign_in_smbclient_takes(credentials: &SmbCredentials) -> Result<(), (
     {
         return Err((
             error_codes::SMB_AUTH_FAILED,
-            "The saved sign-in cannot be passed to smbclient: a value starts with a space or a tab or holds a line break, or the user name holds %".to_string(),
+            "The saved sign-in cannot be passed to smbclient or smbcacls: a value starts with a space or a tab or holds a line break, or the user name holds %".to_string(),
         ));
     }
     Ok(())
 }
 
 /// Runs the `smbclient` program for this server with `args`, and `commands` on its stdin.
+fn run_smbclient(
+    credentials: &SmbCredentials,
+    args: &[String],
+    commands: &str,
+) -> Result<std::process::Output, (i32, String)> {
+    let mut with_port = Vec::new();
+    if let (_, Some(port)) = split_port(&credentials.hostname) {
+        with_port.extend(["-p".to_string(), port.to_string()]);
+    }
+    with_port.extend_from_slice(args);
+    run_samba_program("smbclient", credentials, &with_port, commands)
+}
+
+/// Runs `program`, `smbclient` or `smbcacls`, for this server with `args`, and `commands` on its stdin. Each program takes a saved port its own way, so the caller puts it in `args`.
 ///
 /// The sign-in goes through a pipe on descriptor 3 (`-A /dev/fd/3`), so it is never an argument, an environment variable, or a file.
-fn run_smbclient(
+fn run_samba_program(
+    program: &str,
     credentials: &SmbCredentials,
     args: &[String],
     commands: &str,
@@ -788,7 +804,7 @@ fn run_smbclient(
     use std::os::unix::process::CommandExt;
     use std::process::{Command, Stdio};
 
-    require_sign_in_smbclient_takes(credentials)?;
+    require_sign_in_samba_takes(credentials)?;
     let domain = credentials.domain.as_deref().unwrap_or_default();
     let mut sign_in = format!(
         "username = {}\npassword = {}\n",
@@ -800,13 +816,10 @@ fn run_smbclient(
 
     wait_for_local_network(&credentials.hostname)?;
 
-    let (program, path_env) = resolve_smbclient_command();
-    let mut cmd = Command::new(program);
+    let (resolved, path_env) = resolve_samba_program(program);
+    let mut cmd = Command::new(resolved);
     if let Some(path_env) = path_env {
         cmd.env("PATH", path_env);
-    }
-    if let (_, Some(port)) = split_port(&credentials.hostname) {
-        cmd.arg("-p").arg(port);
     }
     cmd.args(args)
         .args(["-A", "/dev/fd/3"])
@@ -817,7 +830,7 @@ fn run_smbclient(
     let (reader, mut writer) = std::io::pipe().map_err(|e| {
         (
             error_codes::SMB_ERROR,
-            format!("Failed to run smbclient: {e}"),
+            format!("Failed to run {program}: {e}"),
         )
     })?;
     let read_fd = reader.as_raw_fd();
@@ -841,18 +854,18 @@ fn run_smbclient(
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
             return Err((
                 error_codes::SMB_LIBRARY_MISSING,
-                SMBCLIENT_MISSING.to_string(),
+                SAMBA_PROGRAM_MISSING.to_string(),
             ));
         }
         Err(e) => {
             return Err((
                 error_codes::SMB_ERROR,
-                format!("Failed to run smbclient: {e}"),
+                format!("Failed to run {program}: {e}"),
             ));
         }
     };
     drop(reader);
-    // A smbclient that exited before it read these fails below, with its own output.
+    // A program that exited before it read these fails below, with its own output.
     let _ = writer.write_all(sign_in.as_bytes());
     drop(writer);
     if let Some(mut stdin) = child.stdin.take() {
@@ -862,7 +875,7 @@ fn run_smbclient(
     child.wait_with_output().map_err(|e| {
         (
             error_codes::SMB_ERROR,
-            format!("Failed to run smbclient: {e}"),
+            format!("Failed to run {program}: {e}"),
         )
     })
 }
@@ -896,6 +909,91 @@ pub fn list_shares(params: ListSharesParams) -> Result<ListSharesResult, (i32, S
     Ok(ListSharesResult {
         shares: shares_from(&String::from_utf8_lossy(&output.stdout))?,
     })
+}
+
+/// Whether the server, not one of its shares, refused a connection: a refused sign-in (`SMB_AUTH_FAILED`) or a server out of reach (`SMB_CONNECTION_LOST`), with `list_shares`'s text. `smbclient -L` signs in without opening a share, so it tells those apart from a share that refuses the account, which is `None`, as is any other failure.
+fn server_refusal(credentials: &SmbCredentials) -> Option<(i32, String)> {
+    match list_shares(ListSharesParams {
+        credentials: credentials.clone(),
+    }) {
+        Err(refusal @ (error_codes::SMB_AUTH_FAILED | error_codes::SMB_CONNECTION_LOST, _)) => {
+            Some(refusal)
+        }
+        _ => None,
+    }
+}
+
+/// What a run of `smbcacls -x` printed.
+#[derive(Debug, PartialEq, Eq)]
+enum MaximalAccess {
+    /// The account's maximal access, as the server reports it.
+    Mask(u32),
+    /// The run never reached the share: a refused sign-in, a refused share, or a server out of reach.
+    NeverConnected,
+    /// The connection broke during the run.
+    ConnectionLost,
+    /// No mask: the account may not read the item's security descriptor, the item is gone, the server reports no maximal access, or a Samba before 4.23 could not reach the port.
+    NoMask,
+}
+
+/// Reads the output of a run of `smbcacls -x`. `exited_ok` is an exit status of 0.
+fn read_maximal_access(output: &str, exited_ok: bool) -> MaximalAccess {
+    for line in output.lines() {
+        if exited_ok {
+            if let Some(Ok(mask)) = line
+                .strip_prefix("Maximum access: 0x")
+                .map(|hex| u32::from_str_radix(hex, 16))
+            {
+                return MaximalAccess::Mask(mask);
+            }
+        }
+        if line.starts_with("cli_full_connection failed!") {
+            return MaximalAccess::NeverConnected;
+        }
+        // `Failed to open \name: STATUS`, and the same with no name for the descriptor and the mask. A name can hold a status, so the status is read after the last `: `.
+        if line.starts_with("Failed to ")
+            && line
+                .rsplit_once(": ")
+                .is_some_and(|(_, status)| UNREACHABLE.contains(&status))
+        {
+            return MaximalAccess::ConnectionLost;
+        }
+    }
+    MaximalAccess::NoMask
+}
+
+/// The account's maximal access to the item `params.path`, as the server reports it, or `None` when `smbcacls` ran and printed none.
+pub fn maximal_access(params: MaximalAccessParams) -> Result<Option<u32>, (i32, String)> {
+    let (host, _) = split_port(&params.credentials.hostname);
+    // `--numeric` skips the lookups of SID names, which cost extra requests. `path` always starts with `/`, so smbcacls never reads it as an option, and it turns `/` into `\` itself.
+    let mut args = vec![
+        format!("//{host}/{}", params.share),
+        params.path,
+        "-x".to_string(),
+        "--numeric".to_string(),
+    ];
+    args.extend(smbcacls_port_option(&params.credentials.hostname));
+    let output = run_samba_program("smbcacls", &params.credentials, &args, "")?;
+    let reported = format!(
+        "{}{}",
+        String::from_utf8_lossy(&output.stderr),
+        String::from_utf8_lossy(&output.stdout)
+    );
+    match read_maximal_access(&reported, output.status.success()) {
+        MaximalAccess::Mask(mask) => Ok(Some(mask)),
+        // The run never reached the share, and its status cannot tell a refused sign-in from a refused share. On a Mac a LAN host that is off can show as access denied too.
+        MaximalAccess::NeverConnected => match server_refusal(&params.credentials) {
+            Some((code, text)) => {
+                Err((code, format!("Failed to read the folder's access: {text}")))
+            }
+            None => Ok(None),
+        },
+        MaximalAccess::ConnectionLost => Err((
+            error_codes::SMB_CONNECTION_LOST,
+            "Failed to read the folder's access: the connection broke".to_string(),
+        )),
+        MaximalAccess::NoMask => Ok(None),
+    }
 }
 
 /// The disk shares in `smbclient -L -g` output, one `type|name|comment` line each for a share, beside `Server|` and `Workgroup|` lines from browsing. Every SMB server lists `IPC$`, so output with no share line is a listing that failed, even when `smbclient` exited 0. Samba's test server does that when its RPC service does not answer: it prints only `SMB1 disabled -- no workgroup available`.
@@ -1209,11 +1307,11 @@ pub fn save_file(
         )
     })?;
     // The publish runs smbclient, so a save it could not finish refuses before any byte is sent.
-    require_sign_in_smbclient_takes(&params.credentials)?;
-    if !std::path::Path::new(&resolve_smbclient_command().0).is_file() {
+    require_sign_in_samba_takes(&params.credentials)?;
+    if !std::path::Path::new(&resolve_samba_program("smbclient").0).is_file() {
         return Err((
             error_codes::SMB_LIBRARY_MISSING,
-            SMBCLIENT_MISSING.to_string(),
+            SAMBA_PROGRAM_MISSING.to_string(),
         ));
     }
     let share = Share::open(&params.credentials, &params.share)?;
@@ -1346,8 +1444,8 @@ fn refused_access(error: pavao::SmbError) -> (i32, String) {
     (code, format!("{ACCESS_REFUSED}: {error}"))
 }
 
-/// Resolve the smbclient command, searching common paths on macOS.
-fn resolve_smbclient_command() -> (std::ffi::OsString, Option<std::ffi::OsString>) {
+/// Resolve `program` (`smbclient` or `smbcacls`), searching `PATH` and then, on macOS, the Homebrew folders. The override variable is the program name uppercased plus `_PATH`, such as `SMBCLIENT_PATH`.
+fn resolve_samba_program(program: &str) -> (std::ffi::OsString, Option<std::ffi::OsString>) {
     use std::env;
     use std::ffi::{OsStr, OsString};
     use std::path::PathBuf;
@@ -1358,16 +1456,16 @@ fn resolve_smbclient_command() -> (std::ffi::OsString, Option<std::ffi::OsString
             .find(|candidate| candidate.is_file())
     }
 
-    // Allow overriding the smbclient location when needed.
-    if let Some(smbclient_path) = env::var_os("SMBCLIENT_PATH") {
-        let smbclient_path = PathBuf::from(smbclient_path);
-        if smbclient_path.is_file() {
-            return (smbclient_path.into_os_string(), None);
+    let override_var = format!("{}_PATH", program.to_ascii_uppercase());
+    if let Some(path) = env::var_os(&override_var) {
+        let path = PathBuf::from(path);
+        if path.is_file() {
+            return (path.into_os_string(), None);
         }
     }
 
     let current_path = env::var_os("PATH").unwrap_or_default();
-    if let Some(found) = find_in_path("smbclient", &current_path) {
+    if let Some(found) = find_in_path(program, &current_path) {
         return (found.into_os_string(), None);
     }
 
@@ -1383,24 +1481,25 @@ fn resolve_smbclient_command() -> (std::ffi::OsString, Option<std::ffi::OsString
         search_paths.extend(env::split_paths(&current_path));
         let augmented_path = env::join_paths(&search_paths).unwrap_or(current_path);
 
-        if let Some(found) = find_in_path("smbclient", &augmented_path) {
+        if let Some(found) = find_in_path(program, &augmented_path) {
             return (found.into_os_string(), Some(augmented_path));
         }
 
-        (OsString::from("smbclient"), Some(augmented_path))
+        (OsString::from(program), Some(augmented_path))
     }
 
     #[cfg(not(target_os = "macos"))]
     {
-        (OsString::from("smbclient"), None)
+        (OsString::from(program), None)
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::{
-        command_result, error_code, reads_access_on_its_port, shares_from, smbclient_code,
-        space_from, split_port, status_code, Access, Entry,
+        command_result, error_code, read_maximal_access, reads_access_on_its_port, shares_from,
+        smbcacls_port_option, smbclient_code, space_from, split_port, status_code, Access, Entry,
+        MaximalAccess,
     };
     use marlin_smb_client::protocol::error_codes;
     use std::io::{Error, ErrorKind};
@@ -1727,6 +1826,78 @@ mod tests {
         assert_eq!(
             named.for_owner("S-1-5-21-1-2-3-1001").entries,
             [entry("S-1-5-21-1-2-3-1001", 0x0012019f)]
+        );
+    }
+
+    /// Lines `smbcacls -x --numeric` printed. The second argument is whether it exited 0.
+    #[test]
+    fn maximal_access_reads_what_smbcacls_printed() {
+        let acl = "REVISION:1\nCONTROL:0x9004\nOWNER:S-1-5-21-1-2-3-1000\nGROUP:S-1-22-2-0\nACL:S-1-5-21-1-2-3-1000:0/0x0/0x001200a9\nACL:S-1-1-0:0/0x0/0x001200a9\n";
+        assert_eq!(
+            read_maximal_access(&format!("{acl}Maximum access: 0x1700a9\n"), true),
+            MaximalAccess::Mask(0x1700a9)
+        );
+        assert_eq!(
+            read_maximal_access(&format!("{acl}Maximum access: 0x1f01ff\n"), true),
+            MaximalAccess::Mask(0x1f01ff)
+        );
+        assert_eq!(
+            read_maximal_access(
+                "Failed to open \\missing: NT_STATUS_OBJECT_NAME_NOT_FOUND\n",
+                false
+            ),
+            MaximalAccess::NoMask
+        );
+        assert_eq!(
+            read_maximal_access("Failed to open \\a: NT_STATUS_ACCESS_DENIED\n", false),
+            MaximalAccess::NoMask
+        );
+        assert_eq!(
+            read_maximal_access("Failed to get mxac: NT_STATUS_NOT_SUPPORTED\n", false),
+            MaximalAccess::NoMask
+        );
+        assert_eq!(
+            read_maximal_access(
+                "Failed to open \\NT_STATUS_IO_TIMEOUT: NT_STATUS_ACCESS_DENIED\n",
+                false
+            ),
+            MaximalAccess::NoMask
+        );
+        assert_eq!(
+            read_maximal_access("Failed to open \\a: NT_STATUS_CONNECTION_RESET\n", false),
+            MaximalAccess::ConnectionLost
+        );
+        assert_eq!(
+            read_maximal_access(
+                "Unknown parameter encountered: \"client smb transports\"\nUnknown option 'client smb transports'\nError setting option 'client smb transports=44590'\n",
+                false
+            ),
+            MaximalAccess::NoMask
+        );
+        assert_eq!(
+            read_maximal_access(
+                "cli_full_connection failed! (NT_STATUS_LOGON_FAILURE)\n",
+                false
+            ),
+            MaximalAccess::NeverConnected
+        );
+        assert_eq!(
+            read_maximal_access(
+                "cli_full_connection failed! (NT_STATUS_CONNECTION_REFUSED)\n",
+                false
+            ),
+            MaximalAccess::NeverConnected
+        );
+        assert_eq!(read_maximal_access("", false), MaximalAccess::NoMask);
+    }
+
+    #[test]
+    fn smbcacls_names_a_port_only_when_it_is_not_445() {
+        assert_eq!(smbcacls_port_option("nas"), None);
+        assert_eq!(smbcacls_port_option("nas:445"), None);
+        assert_eq!(
+            smbcacls_port_option("nas:44590").as_deref(),
+            Some("--option=client smb transports=44590")
         );
     }
 }

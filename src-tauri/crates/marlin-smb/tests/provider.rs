@@ -1,13 +1,16 @@
 use std::fs::File;
 use std::io::Write;
+use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use marlin_smb_client::protocol::READ_MAX;
 use marlin_smb_client::{add_server, SmbProvider, SmbSignIn};
-use marlin_test_samba::{Server, DENIED_SHARE, PASSWORD};
-use marlin_vfs::{ItemId, Kind, Provider, Revision, VfsError};
+use marlin_test_samba::{
+    Server, DENIED_SHARE, PASSWORD, READ_ONLY_SHARE, SHARE, URL_CHARACTERS_SHARE,
+};
+use marlin_vfs::{Access, ItemId, Kind, Options, Provider, Revision, Spool, Vfs, VfsError, POSIX};
 
 fn mounted(password: &str) -> (Server, tempfile::TempDir, SmbProvider) {
     marlin_test_keychain::install();
@@ -43,7 +46,7 @@ async fn the_server_lists_its_shares_and_a_folder() {
     let shares = provider.list(&ItemId("/".into())).await.unwrap();
     let mut ids: Vec<_> = shares.iter().map(|item| item.id.0.as_str()).collect();
     ids.sort();
-    assert_eq!(ids, vec!["/data", "/denied", "/odd%41\"share"]);
+    assert_eq!(ids, vec!["/data", "/denied", "/odd%41\"share", "/readonly"]);
     assert!(shares
         .iter()
         .all(|item| item.attributes.kind == Kind::Folder));
@@ -55,6 +58,7 @@ async fn the_server_lists_its_shares_and_a_folder() {
     assert_eq!(denied.attributes.kind, Kind::Folder);
     let root = provider.item(&ItemId("/".into())).await.unwrap();
     assert_eq!(root.attributes.kind, Kind::Folder);
+    assert!(root.attributes.read_only);
 
     let listed = provider.list(&ItemId("/data".into())).await.unwrap();
     let notes_item = listed.iter().find(|item| item.name == "notes.txt").unwrap();
@@ -247,8 +251,8 @@ fn assert_no_marlin_names(dir: &Path) {
     }
 }
 
-/// Whether the helper reads a file's access from the test server, which is not on port 445. libsmbclient before 4.23 reads access only on port 445, so with it the helper refuses a replace before anything is made.
-fn server_reads_access() -> bool {
+/// Whether Samba on this machine reaches the test server, which is not on port 445. libsmbclient before 4.23 reads access only on port 445, and smbcacls before 4.23 connects only to 445 or 139.
+fn samba_reaches_other_ports() -> bool {
     // SAFETY: libsmbclient returns a static string, such as `4.17.12-Debian`.
     let version = unsafe { std::ffi::CStr::from_ptr(pavao_sys::smbc_version()) }.to_string_lossy();
     let mut numbers = version
@@ -445,7 +449,7 @@ async fn samba_replaces_bytes_only_at_the_base_revision() {
             move |bytes| heard.lock().unwrap().push(bytes)
         })
         .await;
-    if server_reads_access() {
+    if samba_reaches_other_ports() {
         let replaced = replaced.unwrap();
         assert_eq!(std::fs::read(server.path("note.bin")).unwrap(), replacement);
         let heard = heard.lock().unwrap();
@@ -516,4 +520,90 @@ async fn a_stopped_upload_leaves_no_temporary_file() {
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
     assert!(!server.path("big.bin").exists());
+}
+
+#[tokio::test]
+async fn the_provider_asks_whether_a_folder_takes_new_files() {
+    let (server, _dir, provider) = mounted(PASSWORD);
+    // A space and `%41`, which an `smb://` URL would change: a no proves that smbcacls got the name as the server holds it.
+    let locked = server.path("no adds%41 here");
+    std::fs::create_dir(&locked).unwrap();
+    std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o555)).unwrap();
+    std::fs::create_dir(server.path("open")).unwrap();
+
+    assert!(provider.asks_may_add());
+    assert_eq!(
+        provider.ask_may_add(&ItemId("/".into())).await.unwrap_err(),
+        VfsError::NotSupported
+    );
+    assert_eq!(
+        provider.ask_may_add(&ItemId(format!("/{SHARE}"))).await,
+        Ok(())
+    );
+    assert_eq!(
+        provider
+            .ask_may_add(&ItemId(format!("/{SHARE}/open")))
+            .await,
+        Ok(())
+    );
+    assert_eq!(
+        provider
+            .ask_may_add(&ItemId(format!("/{SHARE}/gone")))
+            .await,
+        Ok(())
+    );
+    assert_eq!(
+        provider
+            .ask_may_add(&ItemId(format!("/{DENIED_SHARE}")))
+            .await,
+        Ok(())
+    );
+    // Without a Samba that reaches the test server's port, smbcacls prints no mask, and the provider answers yes.
+    let no = if samba_reaches_other_ports() {
+        Err(VfsError::AccessDenied)
+    } else {
+        Ok(())
+    };
+    for refused in [
+        format!("/{SHARE}/no adds%41 here"),
+        format!("/{READ_ONLY_SHARE}"),
+        format!("/{READ_ONLY_SHARE}/open"),
+        // A read-only share whose name holds `%41` and `"`.
+        format!("/{URL_CHARACTERS_SHARE}"),
+    ] {
+        assert_eq!(provider.ask_may_add(&ItemId(refused)).await, no);
+    }
+}
+
+#[tokio::test]
+async fn the_question_with_a_wrong_password_needs_a_sign_in() {
+    let (_server, _dir, provider) = mounted("wrong");
+    let answer = provider.ask_may_add(&ItemId(format!("/{SHARE}"))).await;
+    if samba_reaches_other_ports() {
+        assert_eq!(answer, Err(VfsError::SignInNeeded));
+    } else {
+        assert_eq!(answer, Ok(()));
+    }
+}
+
+#[tokio::test]
+async fn a_new_file_in_a_read_only_share_is_refused() {
+    let (_server, _dir, provider) = mounted(PASSWORD);
+    let dir = tempfile::tempdir().unwrap();
+    let vfs = Vfs::new(Arc::new(provider), POSIX, Options::default())
+        .take_writes(Spool {
+            folder: dir.path().to_path_buf(),
+            limit: 1 << 20,
+            stays_local: |_| false,
+        })
+        .unwrap();
+    let readonly = vfs.lookup(Vfs::ROOT, READ_ONLY_SHARE).await.unwrap();
+    let created = vfs.create(readonly.node, "a.txt", Access::Write).await;
+    if samba_reaches_other_ports() {
+        assert_eq!(created.unwrap_err(), VfsError::AccessDenied);
+    } else {
+        created.unwrap();
+    }
+    let data = vfs.lookup(Vfs::ROOT, SHARE).await.unwrap();
+    vfs.create(data.node, "a.txt", Access::Write).await.unwrap();
 }

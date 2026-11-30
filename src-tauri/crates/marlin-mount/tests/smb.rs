@@ -11,7 +11,7 @@ use std::time::{Duration, Instant};
 use marlin_mount::protocol::{error_codes, MountState, MountStatus};
 use marlin_mount::{Config, LinkedProviders, OsAdapter, Server, SmbConfig};
 use marlin_mount_client::{Client, ClientError, Event, Start};
-use marlin_test_samba::{DENIED_SHARE, SHARE, URL_CHARACTERS_SHARE};
+use marlin_test_samba::{DENIED_SHARE, READ_ONLY_SHARE, SHARE, URL_CHARACTERS_SHARE};
 use marlin_vfs::Options;
 use serde_json::{json, Value};
 
@@ -406,7 +406,7 @@ async fn a_saved_server_mounts_and_takes_writes_through_fuse() {
     assert_eq!(status.read_only, None);
     let point = PathBuf::from(&status.mount_point);
 
-    let mut shares = [SHARE, DENIED_SHARE, URL_CHARACTERS_SHARE].map(String::from);
+    let mut shares = [SHARE, DENIED_SHARE, URL_CHARACTERS_SHARE, READ_ONLY_SHARE].map(String::from);
     shares.sort();
     assert_eq!(names(&point).await, shares);
     let data = point.join(SHARE);

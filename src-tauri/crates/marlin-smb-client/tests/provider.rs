@@ -8,7 +8,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant, UNIX_EPOCH};
 
-use marlin_smb_client::protocol::{error_codes, READ_MAX, SMBCLIENT_MISSING};
+use marlin_smb_client::protocol::{error_codes, READ_MAX, SAMBA_PROGRAM_MISSING};
 use marlin_smb_client::{
     add_server, SmbProvider, SmbSignIn, StartError, PROCESSES, UPLOAD_PROCESSES,
 };
@@ -187,6 +187,7 @@ async fn the_server_lists_its_shares_as_folders() {
     assert_eq!(root.attributes.kind, Kind::Folder);
     assert_eq!(root.name, "");
     assert_eq!(root.attributes.modified, UNIX_EPOCH);
+    assert!(root.attributes.read_only);
 
     // A share is what `list_shares` says, as in the listing.
     let share = provider.item(&ItemId("/data".into())).await.unwrap();
@@ -649,7 +650,7 @@ async fn each_error_code_maps_to_a_vfs_error() {
             .list(&ItemId("/data/lib".into()))
             .await
             .unwrap_err(),
-        VfsError::Other(SMBCLIENT_MISSING.into())
+        VfsError::Other(SAMBA_PROGRAM_MISSING.into())
     );
     assert_eq!(
         provider
@@ -1568,4 +1569,89 @@ async fn a_replacing_rename_checks_its_target_and_replaces_exactly_it() {
     assert_eq!(renames.len(), 1, "requests:\n{}", logged(&script));
     assert_eq!(renames[0]["params"]["replace"], false);
     assert_eq!(renames[0]["params"]["to_path"], "/new.txt");
+}
+
+#[tokio::test]
+async fn the_server_says_whether_a_folder_takes_a_new_file() {
+    let script = fake(&format!(
+        "{top}{sub}{none}{down}{library}",
+        top = arm(r#"*'"path":"/"'*"#, &print_result("1179817")),
+        sub = arm(r#"*'"path":"/sub"'*"#, &print_result("2032127")),
+        none = arm(r#"*'"path":"/none"'*"#, &print_result("null")),
+        down = arm(
+            r#"*'"path":"/down"'*"#,
+            &print_error(error_codes::SMB_CONNECTION_LOST),
+        ),
+        library = arm(
+            r#"*'"path":"/lib"'*"#,
+            &print_error(error_codes::SMB_LIBRARY_MISSING),
+        ),
+    ));
+    let saved = save("may-add.example", "pw");
+    let provider = open(&saved, &script);
+
+    assert!(provider.asks_may_add());
+    assert_eq!(
+        provider.ask_may_add(&ItemId("/".into())).await.unwrap_err(),
+        VfsError::NotSupported
+    );
+    assert!(requests(&script).is_empty());
+
+    assert_eq!(
+        provider
+            .ask_may_add(&ItemId("/data".into()))
+            .await
+            .unwrap_err(),
+        VfsError::AccessDenied
+    );
+    let sent = requests(&script);
+    assert_eq!(sent.len(), 1);
+    assert_eq!(sent[0]["method"], "maximal_access");
+    assert_eq!(sent[0]["params"]["share"], "data");
+    assert_eq!(sent[0]["params"]["path"], "/");
+
+    assert_eq!(
+        provider.ask_may_add(&ItemId("/data/sub".into())).await,
+        Ok(())
+    );
+    let sent = requests(&script);
+    let sent = sent.last().unwrap();
+    assert_eq!(sent["method"], "maximal_access");
+    assert_eq!(sent["params"]["share"], "data");
+    assert_eq!(sent["params"]["path"], "/sub");
+
+    // `null`: smbcacls printed no mask.
+    assert_eq!(
+        provider.ask_may_add(&ItemId("/data/none".into())).await,
+        Ok(())
+    );
+    assert_eq!(
+        provider
+            .ask_may_add(&ItemId("/data/down".into()))
+            .await
+            .unwrap_err(),
+        VfsError::Offline
+    );
+    assert_eq!(
+        provider
+            .ask_may_add(&ItemId("/data/lib".into()))
+            .await
+            .unwrap_err(),
+        VfsError::Other(SAMBA_PROGRAM_MISSING.into())
+    );
+
+    // A refused sign-in is never sent again, so this server is its own.
+    let refused = fake(&arm(
+        r#"*'"method":"maximal_access"'*"#,
+        &print_error(error_codes::SMB_AUTH_FAILED),
+    ));
+    let saved = save("may-add-refused.example", "pw");
+    let provider = open(&saved, &refused);
+    assert_eq!(
+        provider
+            .ask_may_add(&ItemId("/data".into()))
+            .await
+            .unwrap_err(),
+        VfsError::SignInNeeded
+    );
 }

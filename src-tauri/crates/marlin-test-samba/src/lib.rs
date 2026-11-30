@@ -15,9 +15,11 @@ use std::time::{Duration, Instant};
 pub const PASSWORD: &str = "marlin-test-password";
 /// The share the user may read and write.
 pub const SHARE: &str = "data";
+/// The folder of [`SHARE`] shared again with `read only = yes`: the user may read it and add nothing.
+pub const READ_ONLY_SHARE: &str = "readonly";
 /// A share the user signs in to but may not open.
 pub const DENIED_SHARE: &str = "denied";
-/// The folder of [`SHARE`] shared again, under a name an `smb://` URL would change: `%41` decodes to `A`, and libsmbclient drops a `"` from a share name.
+/// The folder of [`SHARE`] shared again, read-only, under a name an `smb://` URL would change: `%41` decodes to `A`, and libsmbclient drops a `"` from a share name.
 pub const URL_CHARACTERS_SHARE: &str = "odd%41\"share";
 
 const INSTALL: &str = "Install Samba (`brew install samba` on a Mac, `samba smbclient` on Debian).";
@@ -103,11 +105,15 @@ impl Server {
 [{SHARE}]
   path = {root}/data
   read only = no
+[{READ_ONLY_SHARE}]
+  path = {root}/data
+  read only = yes
 [{DENIED_SHARE}]
   path = {root}/data
   valid users = marlin-nobody
 [{URL_CHARACTERS_SHARE}]
   path = {root}/data
+  read only = yes
 "
             ),
         )
@@ -178,11 +184,18 @@ impl Server {
             ],
             "smbclient",
         );
+        // The sign-in goes in a file in the server's own folder, which only this user can open, not on the command line, which every process can read.
+        let sign_in = server.dir.path().join("sign-in");
+        std::fs::write(
+            &sign_in,
+            format!("username = {}\npassword = {PASSWORD}\n", server.user),
+        )
+        .expect("sign-in file");
         let deadline = Instant::now() + Duration::from_secs(60);
         loop {
             let listed = Command::new(&smbclient)
-                .args(["-L", "//127.0.0.1", "-g", "-p", &port.to_string(), "-U"])
-                .arg(format!("{}%{PASSWORD}", server.user))
+                .args(["-L", "//127.0.0.1", "-g", "-p", &port.to_string(), "-A"])
+                .arg(&sign_in)
                 .stdin(Stdio::null())
                 .output()
                 .expect("smbclient");
