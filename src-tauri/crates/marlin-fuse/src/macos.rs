@@ -314,7 +314,7 @@ pub async fn unmount_dead(mount_point: &Path) -> Result<(), Error> {
     Ok(())
 }
 
-/// An unmount through DiskArbitration, as Finder's eject does. It asks the apps that watch the volume, Finder among them, to let it go, then unmounts it as root. A plain `umount` from the helper has failed with "Operation not permitted" while Finder showed the mount, where this unmount worked (#729). Unforced, it still fails while a file in the mount is open.
+/// An unmount through DiskArbitration, as Finder's eject does. It asks the apps that watch the volume, Finder among them, to let it go, then unmounts it. A plain `umount` from the helper has failed with "Operation not permitted" while Finder showed the mount, where this unmount worked (#729). Unforced, it still fails while a file in the mount is open.
 fn diskutil_unmount(mount_point: &Path, force: bool) -> std::process::Command {
     let mut command = std::process::Command::new("/usr/sbin/diskutil");
     command.arg("unmount");
@@ -387,6 +387,27 @@ mod tests {
         assert_eq!(
             Error::Refused.to_string(),
             "macFUSE refused the mount. Open System Settings, General, Login Items & Extensions, File System Extensions, and check that both \"macFUSE\" and \"macFUSE (local)\" are turned on."
+        );
+    }
+
+    // The tests that mount pass with a plain `umount` too, so only this one holds the command.
+    #[test]
+    fn unmounts_go_through_diskutil() {
+        let path = Path::new("/Users/ana/Marlin/smb-my nas");
+        let args = |command: &std::process::Command| {
+            command
+                .get_args()
+                .map(|arg| arg.to_string_lossy().into_owned())
+                .collect::<Vec<_>>()
+        };
+        let plain = diskutil_unmount(path, false);
+        assert_eq!(plain.get_program(), "/usr/sbin/diskutil");
+        assert_eq!(args(&plain), ["unmount", "/Users/ana/Marlin/smb-my nas"]);
+        let forced = diskutil_unmount(path, true);
+        assert_eq!(forced.get_program(), "/usr/sbin/diskutil");
+        assert_eq!(
+            args(&forced),
+            ["unmount", "force", "/Users/ana/Marlin/smb-my nas"]
         );
     }
 }

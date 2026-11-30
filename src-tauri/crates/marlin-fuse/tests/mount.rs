@@ -913,7 +913,7 @@ async fn dropping_a_mount_during_a_read_does_not_crash() {
     }
 }
 
-// A helper that a signal stops drops each mount it could not unmount as its runtime ends: a client's connection, a task older than any read, holds the mounts until then. A forced unmount waits for a read the mount has not answered, and the task that would answer it is being dropped too.
+// A helper that a signal stops drops each mount it could not unmount as its runtime ends: a client's connection, a task older than any read, holds the mounts until then. A forced unmount waits for a read the mount has not answered, and the task that would answer it is being dropped too. The runtime's other threads drop that task, so the unmount returns and the mount is gone.
 #[ignore = "mounts for real: run crates/marlin-fuse/test-in-docker.sh on Linux, crates/marlin-fuse/test-on-mac.sh on a Mac"]
 #[test]
 fn a_mount_dropped_as_its_runtime_ends_is_removed() {
@@ -2161,13 +2161,14 @@ struct FinderWindow {
 
 #[cfg(target_os = "macos")]
 impl FinderWindow {
-    /// The name of the folder the window shows now, or nothing once the window is closed. Finder names a window after its folder.
-    async fn shows(&self) -> String {
+    /// Whether the window still shows the folder it was opened on. Finder names a window after its folder, and a closed window has no name.
+    async fn shows_its_folder(&self) -> bool {
         finder(&format!(
             "tell application \"Finder\" to if exists Finder window id {0} then get name of Finder window id {0}",
             self.id
         ))
         .await
+            == self.folder
     }
 }
 
@@ -2201,7 +2202,11 @@ async fn open_in_finder(folder: &Path, provider: &MemoryProvider) -> FinderWindo
     ))
     .await;
     // The check that Finder left the folder compares names, so it must see this one first.
-    assert_eq!(window.shows().await, window.folder);
+    assert!(
+        window.shows_its_folder().await,
+        "Finder does not name the window {}",
+        window.folder
+    );
     // The previews are drawn after the window shows. An unmount while Quick Look has a file open would fail for that file, which is not what these tests check.
     let started = Instant::now();
     while started.elapsed() < Duration::from_secs(30) {
@@ -2218,7 +2223,7 @@ async fn open_in_finder(folder: &Path, provider: &MemoryProvider) -> FinderWindo
 #[cfg(target_os = "macos")]
 async fn wait_until_finder_leaves(window: &FinderWindow) {
     let started = Instant::now();
-    while window.shows().await == window.folder {
+    while window.shows_its_folder().await {
         assert!(
             started.elapsed() < Duration::from_secs(10),
             "Finder still shows {} 10 seconds after the unmount",

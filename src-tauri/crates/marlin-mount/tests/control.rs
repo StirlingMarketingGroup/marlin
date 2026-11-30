@@ -613,6 +613,7 @@ async fn a_signal_stops_the_helper_even_when_an_unmount_fails() {
 fn a_mount_the_signal_could_not_unmount_is_dropped_when_the_helper_exits() {
     // The helper's own runtime. `main` ends it when `run` returns, and so does this test.
     let runtime = tokio::runtime::Runtime::new().unwrap();
+    // The client stays connected: its connection task holds the mounts, so they drop only as the runtime ends.
     let (fake, _client, _dir) = runtime.block_on(async {
         let harness = start();
         let mut client = Client::connect(&harness.socket).await;
