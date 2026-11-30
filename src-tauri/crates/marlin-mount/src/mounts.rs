@@ -9,7 +9,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use marlin_vfs::{NodeId, Options, Provider, Spool, Vfs, VfsError};
+use marlin_vfs::{CopyFailed, NodeId, Options, Provider, Spool, Vfs, VfsError};
 use tokio::io::AsyncWriteExt;
 use uuid::Uuid;
 
@@ -93,6 +93,8 @@ pub enum MountError {
     NoSuchItem,
     /// An item already holds the name a copy would give its copy.
     NameTaken,
+    /// A copy failed, and the helper could not remove everything it made. The text says why the copy failed.
+    PartialCopyLeft(String),
 }
 
 impl fmt::Display for MountError {
@@ -108,7 +110,8 @@ impl fmt::Display for MountError {
             | Self::Adapter(text)
             | Self::Unmount(text)
             | Self::DeadMount(text)
-            | Self::Io(text) => f.write_str(&redact(text)),
+            | Self::Io(text)
+            | Self::PartialCopyLeft(text) => f.write_str(&redact(text)),
             Self::ShuttingDown => f.write_str("the helper is shutting down"),
             Self::SignInNeeded => f.write_str("the account needs a new sign-in"),
             Self::Unreachable => f.write_str("the account's storage could not be reached"),
@@ -157,6 +160,7 @@ impl From<MountError> for RpcError {
                 MountError::NotMounted => error_codes::NOT_MOUNTED,
                 MountError::NoSuchItem => error_codes::NO_SUCH_ITEM,
                 MountError::NameTaken => error_codes::NAME_TAKEN,
+                MountError::PartialCopyLeft(_) => error_codes::PARTIAL_COPY_LEFT,
             },
         }
     }
@@ -1087,12 +1091,17 @@ fn log_state(status: &MountStatus) {
     log::write(level, "mount.state", serde_json::json!(status));
 }
 
-/// The error a `copy` answers when its core call fails. A path the mount does not show, or a source item gone partway, is no such item. A name already taken is its own error. Anything else is the remote's own failure, so a copy the remote refuses is access denied, a gone sign-in needs a new sign-in, and no answer means the remote could not be reached.
-fn copy_error(error: VfsError) -> MountError {
-    match error {
+/// The error a `copy` answers when its core call fails. A path the mount does not show, or a source item gone partway, is no such item. A name already taken is its own error. Anything else is the remote's own failure, so a copy the remote refuses is access denied, a gone sign-in needs a new sign-in, and no answer means the remote could not be reached. When the copy could not remove everything it made, the answer says so and carries that error as its text.
+fn copy_error(failed: CopyFailed) -> MountError {
+    let error = match failed.error {
         VfsError::NotFound | VfsError::NotAFolder => MountError::NoSuchItem,
         VfsError::Conflict => MountError::NameTaken,
         error => remote_error(error),
+    };
+    if failed.left_part {
+        MountError::PartialCopyLeft(error.to_string())
+    } else {
+        error
     }
 }
 

@@ -8,7 +8,7 @@ use serde::{Deserialize, Serialize};
 pub const JSONRPC_VERSION: &str = "2.0";
 
 /// Protocol number the helper and the app speak. Raised when the control API changes.
-pub const PROTOCOL_VERSION: u32 = 11;
+pub const PROTOCOL_VERSION: u32 = 12;
 
 /// JSON-RPC and helper error codes.
 pub mod error_codes {
@@ -41,6 +41,8 @@ pub mod error_codes {
     pub const NO_SUCH_ITEM: i32 = -1019;
     /// An item already holds the name a `copy` would give its copy.
     pub const NAME_TAKEN: i32 = -1020;
+    /// A `copy` failed, and the helper could not remove everything the copy made. The message says why the copy failed.
+    pub const PARTIAL_COPY_LEFT: i32 = -1021;
 }
 
 /// Control methods and the notifications the helper sends.
