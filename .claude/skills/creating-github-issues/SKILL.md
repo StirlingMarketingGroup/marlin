@@ -54,7 +54,7 @@ EOF
 
 ### Step 3: Set the Type and Add Labels
 
-Every issue carries a native GitHub issue type: **Bug**, **Feature** or **Task**. The type is the only bug or feature signal. The org has no `bug` or `enhancement` label.
+Every issue carries a native GitHub issue type: **Bug**, **Feature** or **Task**. The type is the only bug or feature signal.
 
 ```bash
 gh api -X PATCH repos/StirlingMarketingGroup/marlin/issues/<number> -f type=Feature
