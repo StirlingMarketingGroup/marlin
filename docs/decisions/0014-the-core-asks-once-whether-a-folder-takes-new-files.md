@@ -1,6 +1,6 @@
 # 0014: The core asks the remote once whether a folder takes new files
 
-**Status:** accepted
+**Status:** accepted; SMB's answer is in [0015](0015-smb-asks-the-servers-maximal-access.md)
 **Date:** 2026-11-29
 **Issue:** #784 (epic #368)
 

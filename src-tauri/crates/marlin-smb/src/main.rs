@@ -108,6 +108,7 @@ fn dispatch_request(request: &Request, writer: &mut impl Write) -> Response {
         methods::RENAME => respond(request, operations::rename),
         methods::COPY => respond(request, operations::copy),
         methods::LIST_SHARES => respond(request, operations::list_shares),
+        methods::MAXIMAL_ACCESS => respond(request, operations::maximal_access),
         methods::READ => respond(request, operations::read),
         methods::SPACE => respond(request, operations::space),
         methods::DOWNLOAD_FILE => respond(request, operations::download_file),

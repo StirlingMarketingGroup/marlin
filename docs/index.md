@@ -45,6 +45,7 @@ Start here. Each line says what a page answers. The rules for keeping these page
 | [0012: Empty new files wait for the mount's writers](decisions/0012-empty-new-files-wait-for-the-mounts-writers.md)                | When a new file that holds no bytes uploads, and why the placeholder files Finder removes during a copy stay on this computer.                                                                                             |
 | [0013: Google Drive Shared with me](decisions/0013-gdrive-shared-with-me.md)                                                       | Which shared items a Google Drive mount lists in `Shared with me`, and how it keeps each one in one place.                                                                                                                 |
 | [0014: The core asks once whether a folder takes new files](decisions/0014-the-core-asks-once-whether-a-folder-takes-new-files.md) | Why the first new file in a folder asks the remote whether the account may add there, how long the answer lasts, and why SFTP asks with an empty file it removes.                                                          |
+| [0015: SMB asks the server's maximal access](decisions/0015-smb-asks-the-servers-maximal-access.md)                                | How an SMB mount learns whether a folder takes new files, why only `smbcacls` gives the server's answer, and what a folder it cannot read, or an older Samba, gets.                                                        |
 
 ## Frozen history
 

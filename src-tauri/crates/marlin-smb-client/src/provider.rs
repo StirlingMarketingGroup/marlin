@@ -10,9 +10,9 @@ use serde::{de::DeserializeOwned, Serialize};
 
 use crate::protocol::{
     error_codes, methods, CreateDirectoryParams, DeleteParams, FileMetadataResult, FileStamp,
-    GetFileMetadataParams, ListSharesParams, ListSharesResult, Notice, ReadDirectoryParams,
-    ReadDirectoryResult, ReadParams, ReadResult, RenameParams, SaveFileParams, ShareEntry,
-    SmbCredentials, SpaceParams, SpaceResult, READ_MAX, SMBCLIENT_MISSING,
+    GetFileMetadataParams, ListSharesParams, ListSharesResult, MaximalAccessParams, Notice,
+    ReadDirectoryParams, ReadDirectoryResult, ReadParams, ReadResult, RenameParams, SaveFileParams,
+    ShareEntry, SmbCredentials, SpaceParams, SpaceResult, READ_MAX, SAMBA_PROGRAM_MISSING,
 };
 use crate::servers::{read_password, saved_server, CredentialsError};
 use crate::sidecar::{CallError, Sidecar};
@@ -25,6 +25,9 @@ pub const UPLOAD_PROCESSES: usize = 4;
 
 /// A removal of a temporary file on a dead network cannot hold an upload process forever. It bounds one removal of an upload's own file, and the whole sweep of older ones.
 const CLEANUP_LIMIT: Duration = Duration::from_secs(30);
+
+/// The right to make a file in a folder, in an SMB access mask (MS-SMB2 2.2.13.1.2).
+const FILE_ADD_FILE: u32 = 0x2;
 
 /// One saved server's sign-in in this process. A caller keeps one per server for its whole run and gives it to every provider of that server, as the helper keeps one `marlin_gdrive::SavedSignIn` per Google account. So a sign-in the server refused stays refused across mounts.
 pub struct SmbSignIn {
@@ -123,7 +126,7 @@ impl SmbSignIn {
         let answer = send(held.clone());
         *state = match &answer {
             Err(VfsError::SignInNeeded) => State::Refused(held),
-            // These answers come after the server took the sign-in.
+            // These answers come after the server took the sign-in. One `Ok` can come without it: `ask_may_add` answers yes when `smbcacls` never reached the server, as with a Samba before 4.23 and a server on a port other than 445.
             Ok(_)
             | Err(
                 VfsError::NotFound
@@ -460,7 +463,10 @@ impl Provider for SmbProvider {
                 // The core asks `item` for the top folder's attributes whenever the OS asks and its last answer is a few seconds old, and the helper reads every call's result as news about the server's health. So the server is asked: an answer made up without it would mark an offline mount as up.
                 Place::Server => {
                     lease.shares()?;
-                    return Ok(timeless_folder(id, name));
+                    let mut folder = timeless_folder(id, name);
+                    // A mount cannot make a share, so nothing new goes on the list of shares. Google Drive marks its own top the same way (decision 0011).
+                    folder.attributes.read_only = true;
+                    return Ok(folder);
                 }
                 // What `list_shares` says, as in the top folder's listing: a share the user may not open is still a folder there, whose listing is refused.
                 Place::Share(share) => {
@@ -590,6 +596,33 @@ impl Provider for SmbProvider {
 
     fn check_new_item(&self, folder: &ItemId, name: &str) -> Result<(), VfsError> {
         new_entry(folder, name).map(|_| ())
+    }
+
+    fn asks_may_add(&self) -> bool {
+        true
+    }
+
+    async fn ask_may_add(&self, folder: &ItemId) -> Result<(), VfsError> {
+        let (share, path) = match place(folder) {
+            // Nothing new can go on the list of shares. The core never asks about it: `check_new_item` and the read-only mark refuse first.
+            Place::Server => return Err(VfsError::NotSupported),
+            Place::Share(share) => (share.to_string(), "/".to_string()),
+            Place::Entry { share, path } => (share.to_string(), path.to_string()),
+        };
+        self.on_process(&self.calls, move |lease| {
+            let mask: Option<u32> =
+                lease.request(methods::MAXIMAL_ACCESS, |credentials| MaximalAccessParams {
+                    credentials,
+                    share,
+                    path,
+                })?;
+            match mask {
+                Some(mask) if (mask & FILE_ADD_FILE) == 0 => Err(VfsError::AccessDenied),
+                // Only the server's own mask says no. A folder smbcacls could not read takes the file, and its upload gets the server's answer.
+                Some(_) | None => Ok(()),
+            }
+        })
+        .await
     }
 
     async fn create_folder(&self, parent: &ItemId, name: &str) -> Result<Item, VfsError> {
@@ -918,7 +951,7 @@ fn vfs_error(error: CallError) -> VfsError {
             error_codes::SMB_NO_SPACE => VfsError::NoSpace,
             // A name `marlin-smb` cannot send fails this item. It is not a failure of the mount.
             error_codes::INVALID_PARAMS => VfsError::NotSupported,
-            error_codes::SMB_LIBRARY_MISSING => VfsError::Other(SMBCLIENT_MISSING.to_string()),
+            error_codes::SMB_LIBRARY_MISSING => VfsError::Other(SAMBA_PROGRAM_MISSING.to_string()),
             code => VfsError::Other(format!("marlin-smb answered error code {code}")),
         },
     }

@@ -25,7 +25,7 @@ pub mod error_codes {
     pub const SMB_PATH_NOT_FOUND: i32 = -1003;
     /// SMB permission denied
     pub const SMB_PERMISSION_DENIED: i32 = -1004;
-    /// The `smbclient` program is missing. The text is [`super::SMBCLIENT_MISSING`].
+    /// The `smbclient` or `smbcacls` program is missing. The text is [`super::SAMBA_PROGRAM_MISSING`].
     pub const SMB_LIBRARY_MISSING: i32 = -1005;
     /// The server could not be reached, or the connection broke during the call.
     pub const SMB_CONNECTION_LOST: i32 = -1006;
@@ -45,8 +45,8 @@ pub mod error_codes {
     pub const SMB_ERROR: i32 = -1000;
 }
 
-/// What `marlin-smb` answers with `SMB_LIBRARY_MISSING`, when a call that runs the `smbclient` program (`list_shares`, `rename`, and `save_file`'s publish) cannot find it.
-pub const SMBCLIENT_MISSING: &str = "smbclient not found. Install Samba (macOS: `brew install samba`, Linux: `sudo apt-get install smbclient`).";
+/// What `marlin-smb` answers with `SMB_LIBRARY_MISSING`, when a call that runs the `smbclient` or `smbcacls` program cannot find it.
+pub const SAMBA_PROGRAM_MISSING: &str = "smbclient or smbcacls not found. Install Samba (macOS: `brew install samba`, Linux: `sudo apt-get install smbclient`).";
 
 /// The most bytes one `read` may ask for.
 /// A longer request fails with `INVALID_PARAMS`, so a caller that needs more asks again from where the last read ended.
@@ -243,6 +243,14 @@ pub struct ListSharesParams {
     pub credentials: SmbCredentials,
 }
 
+/// Parameters for `maximal_access`. `path` is an item in the share, `/` for the share's top. The method's result is `Option<u32>`: the account's maximal access to that item as the server reports it, or `None` (JSON `null`) when `smbcacls` ran and printed none.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MaximalAccessParams {
+    pub credentials: SmbCredentials,
+    pub share: String,
+    pub path: String,
+}
+
 /// Parameters for read method.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ReadParams {
@@ -410,4 +418,5 @@ pub mod methods {
     pub const DOWNLOAD_PARTIAL: &str = "download_partial";
     pub const UPLOAD_FILE: &str = "upload_file";
     pub const SAVE_FILE: &str = "save_file";
+    pub const MAXIMAL_ACCESS: &str = "maximal_access";
 }

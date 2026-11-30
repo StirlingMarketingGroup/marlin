@@ -171,7 +171,7 @@ npm run tauri build
 
 ### SMB Support (Optional)
 
-SMB/network share support requires libsmbclient and is built as a separate sidecar binary to ensure the main app always starts even if samba isn't installed.
+SMB/network share support requires libsmbclient and is built as a separate sidecar binary to ensure the main app always starts even if samba isn't installed. It also runs Samba's `smbclient` and `smbcacls` programs. Homebrew's `samba` and the `smbclient` package below install both.
 
 **Install samba:**
 
