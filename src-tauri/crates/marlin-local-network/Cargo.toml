@@ -7,4 +7,4 @@ publish = false
 description = "Waits out macOS's Local Network prompt on a TCP connect."
 
 [target.'cfg(unix)'.dependencies]
-nix = { version = "0.31", default-features = false, features = ["net"] }
+nix = { version = "0.32", default-features = false, features = ["net"] }
