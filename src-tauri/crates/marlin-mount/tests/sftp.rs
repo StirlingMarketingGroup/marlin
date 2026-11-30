@@ -761,7 +761,11 @@ async fn finder_lists_and_copies_from_an_sftp_mount() {
         for name in ["big.bin", "small.txt", "sub"] {
             assert!(listed.contains(name), "{listed}");
         }
-        let copied = tempfile::tempdir().unwrap();
+        // Finder's `duplicate` never answers when the target folder's name starts with a dot, and `tempfile` names its folders `.tmp…` (#745).
+        let copied = tempfile::Builder::new()
+            .prefix("marlin-finder-")
+            .tempdir()
+            .unwrap();
         finder(format!(
             "tell application \"Finder\" to duplicate (POSIX file \"{}\" as alias) to (POSIX file \"{}\" as alias)",
             files.join("small.txt").display(),

@@ -132,6 +132,14 @@ A real-app test can mount a Google account. The test app signs in against a fake
 - `src-tauri/tests/smb_integration.rs` holds manual tests that need a real SMB server. They are marked `#[ignore]`. The file's header lists the environment variables and the command to run them.
 - `src-tauri/tests/gdrive_integration.rs` holds manual tests that call the live Drive API as the first account Marlin lists (the service account when `GOOGLE_SERVICE_ACCOUNT_KEY_FILE` is set). They are marked `#[ignore]`, and they read the real keychain. The file's header lists the command, the one environment variable, and what to do before the first run.
 
+### A test that drives Finder
+
+Five tests drive Finder through `osascript`, and only `test-on-mac.sh` runs them: the four `finder_` tests in `marlin-fuse` and `finder_lists_and_copies_from_an_sftp_mount` in `marlin-mount`. Two of them copy with Finder: `finder_copies_reach_the_provider` and the SFTP test. `finder_moves_the_two_items_of_one_name_it_was_asked_to` moves with it.
+
+- **Finder copies only into a folder whose own name does not start with a dot.** Into a folder whose name starts with a dot, Finder's `duplicate` never answers, and `osascript` fails after its 2-minute limit with "AppleEvent timed out" (-1712). Finder opens no window, and it sends a mounted source no read. A plain local file hangs the same way, in `$TMPDIR` and in the home folder (macOS 27.2, 2026-11-30).
+- Only the target's own name counts. `finder_copies_reach_the_provider` copies into a folder named `mnt` inside a `.tmp…` folder, and a source inside a `.tmp…` folder copies fine.
+- `tempfile::tempdir()` names its folders `.tmp…`. So a test that has Finder copy into a temporary folder makes it with `tempfile::Builder` and a prefix, as `finder_lists_and_copies_from_an_sftp_mount` does.
+
 ## What to test
 
 - **A bug fix:** write the failing test first, then fix it.
