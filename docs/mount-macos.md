@@ -5,7 +5,7 @@
 The helper mounts a Google account, a saved SFTP server, or a saved SMB server through it: see [Providers](mount-helper.md#providers). No part of the UI asks for a mount yet (#377).
 
 **Covers:** `src-tauri/crates/marlin-fuse/src/lib.rs`, `src-tauri/crates/marlin-fuse/src/macos.rs`, `src-tauri/crates/marlin-fuse/src/macos/`, `src-tauri/crates/marlin-fuse/test-on-mac.sh`
-**Checked against the code:** 2026-11-26
+**Checked against the code:** 2026-11-30
 
 The design is in [decision 0001](decisions/0001-mount-architecture.md), choices 2 and 6.
 
@@ -84,7 +84,7 @@ macFUSE keeps every extended attribute in a `._name` file beside the item, becau
 One thread per mount creates the libfuse session, runs its loop, and destroys it. No other code destroys a session.
 
 - **A refused mount shows as a loop that ends.** `fuse_session_mount` reports success even for a mount that will fail, for example a mount on a file. So `mount` watches two things: the mount table, and whether the loop has ended.
-- **`mount` waits 30 seconds for the volume.** Then it gives up, runs `umount -f` on the path, and returns an error. A session thread that is still inside `fuse_session_mount` then skips the loop and cleans up. One that is already in the loop stays until macOS ends the session: libfuse has no call that wakes it.
+- **`mount` waits 30 seconds for the volume.** Then it gives up, runs `diskutil unmount force` on the path, and returns an error. A session thread that is still inside `fuse_session_mount` then skips the loop and cleans up. One that is already in the loop stays until macOS ends the session: libfuse has no call that wakes it.
 - **Requests are counted.** A callback counts its request in, and the reply counts it out. After the loop ends, the thread waits for the count to reach zero before it destroys the session, because a reply needs the session. A task that is dropped before it answers replies "Input/output error", so the count always returns to zero.
 - **"Has this session ended?" is asked of the session, never of the path.** Another mount may be at the path by then.
 
@@ -94,13 +94,16 @@ The table in [Linux mount adapter](mount-linux.md#errors) holds for macOS: both 
 
 ## Unmounting
 
-- `Mount::unmount` runs `umount <path>`. This is a plain unmount: it fails with "Resource busy" while any file or folder in the mount is open, and the mount stays served.
+- **Every unmount goes through DiskArbitration**, as Finder's eject does. `Mount::unmount` runs `diskutil unmount <path>`, and each forced unmount below runs `diskutil unmount force <path>`. DiskArbitration first asks the apps that watch the volume, Finder among them, to let it go, and then unmounts it. An idle mount took about 0.3 seconds (macOS 27.2, macFUSE 5.5.0).
+- **Why not `umount`** (#729). In a hand test on 2026-11-24, `umount` and `umount -f` from the helper failed with "Operation not permitted" while a Finder window showed an SMB mount, and the mount stayed. `diskutil unmount` removed it at once. The cause is not known. With a Finder window open on a test mount, `umount` works (2026-11-30: icon view two folders down, with Quick Look previews of movies and pictures, under the home folder and under `/private/tmp`).
+- **Finder leaves the volume.** When a volume it shows goes away, Finder keeps the window open and shows the computer's top level in it (macOS 27.2).
+- `Mount::unmount` is not forced. It fails while a process keeps the volume busy, for example with a file open in it or its working folder inside, and the mount stays served. A watch opened for events only (`O_EVTONLY`, as kqueue and FSEvents watchers use) does not keep it busy. The helper then answers -1007 with "macOS could not unmount: Unmount failed for <path>". The text does not say what holds the mount.
 - `unmount` returns when the session loop has ended, or 5 seconds after the unmount if the loop has not. It does not wait for a provider call that the unmount itself causes. A request macOS sent before the unmount can hold it: see below.
 - **A mount removed from outside.** A user can run `umount` or eject the volume in Finder. The loop ends, and the next `unmount` succeeds without running anything. Until that `unmount`, the helper still lists the mount (#488).
-- **A forced unmount waits for a slow provider.** While a request is waiting on the provider, macOS holds `umount -f` until the request is answered. The core answers a provider call after 30 seconds at most (`call_timeout`), so that is the longest wait. This holds for a user's `umount -f` and for the one a dropped `Mount` runs.
-- **A request macOS sent itself can hold a plain unmount too.** macOS sends a new mount about ten requests in its first moments. While one of them waits on a slow provider, `umount` returns only when it is answered. A request that the unmount itself causes does not hold it.
-- Dropping a `Mount` whose session has not ended runs `umount -f`. Dropping one whose session has ended does nothing, so a later mount at the same path is safe.
-- A helper that is killed leaves a dead mount. A listing of it fails with "Device not configured". `is_dead_mount` reports that, and `unmount_dead` runs `umount -f`. See [Dead mounts](mount-helper.md#dead-mounts).
+- **A forced unmount waits for a slow provider.** While a request is waiting on the provider, macOS holds a forced unmount until the request is answered. The core gives each provider call 30 seconds at most (`call_timeout`). One request can make several calls, as a write into a large file does when it first copies the file's bytes, so a request can hold the unmount longer. This holds for a user's `umount -f` and for the forced unmount a dropped `Mount` runs.
+- **A request macOS sent itself can hold a plain unmount too.** macOS sends a new mount about ten requests in its first moments. While one of them waits on a slow provider, the unmount returns only when it is answered. A request that the unmount itself causes does not hold it.
+- Dropping a `Mount` whose session has not ended runs a forced unmount. When a signal stops the helper, it first tries the unforced unmount, then drops each mount it could not unmount as it exits. The forced unmount removes that mount, also when a file is open in it while a Finder window shows it. When a client is still connected, the mounts drop as the runtime ends. A read the mount has not answered then does not hold the exit: the runtime's other threads drop the read's task, which answers "Input/output error". Dropping a `Mount` whose session has ended does nothing, so a later mount at the same path is safe.
+- A helper that is killed leaves a dead mount. A listing of it fails with "Device not configured". `is_dead_mount` reports that, and `unmount_dead` runs a forced unmount. See [Dead mounts](mount-helper.md#dead-mounts).
 
 ## Testing
 
@@ -112,22 +115,24 @@ Run `src-tauri/crates/marlin-fuse/test-on-mac.sh` on a Mac that has macFUSE 5 wi
   - `a_cocoa_safe_save_keeps_the_item` is macOS only. It saves through a real `NSDocument`, from `osascript -l JavaScript`, and checks that the file keeps its ID.
   - The write tests use the system's `rsync`, `truncate`, `sed`, and `/usr/bin/vim`. macOS 27.2 has all four.
   - `finder_copies_reach_the_provider` is macOS only. It copies a file and a folder with Finder through `osascript`, as a drag does, and checks the provider holds exactly those bytes. The first run asks to let the terminal control Finder. It copies less than the 250,000 bytes `MemoryProvider` reports free.
+  - `finder_window_does_not_block_an_unmount` and `finder_window_and_an_open_file_keep_the_mount_until_it_is_dropped` are macOS only. Each mounts in the home folder and opens a Finder window in icon view two folders down, on a picture and a text file. Both mounts take writes, as the helper's do. The first unmounts and checks that Finder leaves the window. The second holds a file open: the unmount fails and the mount still serves, and dropping the `Mount`, as the helper does when it exits, still removes it. Each closes the window it opened when it ends, also when it fails.
   - The test of bytes kept across opens is Linux only. It tests a flag the macOS adapter does not set.
   - A mount on a file must fail fast. This test is macOS only: Linux lets a mount sit on a file.
 - The unit tests need no macFUSE: the struct layouts, the attribute rules, the free-space counts, the version check, the three messages, and what is not a dead mount.
 - **macFUSE can stop working during a run.** The script mounts about 30 times. After many mounts in a row, macOS can stop finding macFUSE's extension, and every later mount fails (macFUSE issue 1232, open). Turn both switches on again in System Settings, General, Login Items & Extensions, File System Extensions.
 - A failed mount prints lines from macFUSE on stderr, such as "Failed to mount volume: mount(8) returned 69". The test of a mount on a file prints one.
-- **The script interrupts whoever works at the Mac.** Each test volume shows in Finder's sidebar while it is mounted: macFUSE 5.5.0's FSKit backend drops `nobrowse`, so a mount that asks for it gets no `nobrowse` in the mount table (macOS 27.2, 2026-11-24). After the test of a mount on a file, macFUSE opens an alert that comes to the front until someone clicks it. #731 tracks these two. And one SFTP test drives Finder, which can take the focus. Run the script when nobody is working at the Mac.
+- **The script interrupts whoever works at the Mac.** Each test volume shows in Finder's sidebar while it is mounted: macFUSE 5.5.0's FSKit backend drops `nobrowse`, so a mount that asks for it gets no `nobrowse` in the mount table (macOS 27.2, 2026-11-24). After the test of a mount on a file, macFUSE opens an alert that comes to the front until someone clicks it. #731 tracks these two. And four tests drive Finder, which can take the focus: the three `finder_` tests here and one SFTP test of the helper. Run the script when nobody is working at the Mac.
 
 ## Tested, and not
 
 | What                                                                                                                       | State                                                                      |
 | -------------------------------------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------- |
-| macOS 27.2 on Apple silicon, macFUSE 5.5.0, mounts made by test programs                                                   | Tested by `test-on-mac.sh`, 2026-11-23                                     |
+| macOS 27.2 on Apple silicon, macFUSE 5.5.0, mounts made by test programs                                                   | Tested by `test-on-mac.sh`'s tests, 2026-11-30                             |
 | A test program signed ad hoc with the hardened runtime and the app's entitlements                                          | Mounts, 2026-11-16. With no entitlements, macOS refuses macFUSE's library. |
 | A build signed with the Developer ID certificate and notarized                                                             | Not tested (#543).                                                         |
-| Writes through the FSKit backend: `cp`, `cp -p`, `rsync`, `dd`, `truncate`, `sed -i`, `vim`, rename, remove, a Finder copy | Tested by `test-on-mac.sh`, 2026-11-23                                     |
-| An `NSDocument` safe save                                                                                                  | Tested by `test-on-mac.sh`, 2026-11-23                                     |
+| Writes through the FSKit backend: `cp`, `cp -p`, `rsync`, `dd`, `truncate`, `sed -i`, `vim`, rename, remove, a Finder copy | Tested by `test-on-mac.sh`'s tests, 2026-11-30                             |
+| An `NSDocument` safe save                                                                                                  | Tested by `test-on-mac.sh`'s tests, 2026-11-30                             |
+| An unmount with a Finder window open, alone and with a file open, and a forced unmount with both                           | Tested by `test-on-mac.sh`'s tests, 2026-11-30                             |
 | Quick Look, file dialogs, sleep and wake, a Finder drag and a TextEdit save by hand                                        | Not tested (#543).                                                         |
 | A mount started from the app, and a real Google account                                                                    | Not tested (#543).                                                         |
 | The switches off, and no macFUSE                                                                                           | Not tested (#543).                                                         |

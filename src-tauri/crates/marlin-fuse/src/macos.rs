@@ -27,7 +27,7 @@ pub enum Error {
     /// The mount failed.
     Mount(String),
 
-    /// The unmount failed, for example because a file is open. Holds what `umount` reported. The mount is still served.
+    /// The unmount failed, for example because a file is open. Holds what `diskutil` reported. The mount is still served.
     Unmount(String),
 }
 
@@ -189,10 +189,7 @@ pub async fn mount(vfs: Arc<Vfs>, mount_point: &Path) -> Result<Mount, Error> {
             life.inner.lock().unwrap().abandoned = true;
             let _ = tokio::time::timeout(
                 Duration::from_secs(5),
-                tokio::process::Command::new("umount")
-                    .arg("-f")
-                    .arg(&mount_point)
-                    .output(),
+                tokio::process::Command::from(diskutil_unmount(&mount_point, true)).output(),
             )
             .await;
             Err(Error::Mount("the volume did not appear".into()))
@@ -274,9 +271,8 @@ impl Mount {
         if self.life.left_loop() {
             return Ok(());
         }
-        // A plain unmount fails while a file is open, and the mount stays served.
-        let output = tokio::process::Command::new("umount")
-            .arg(&self.mount_point)
+        // Not forced: it fails while a file is open, and the mount stays served.
+        let output = tokio::process::Command::from(diskutil_unmount(&self.mount_point, false))
             .output()
             .await
             .map_err(|error| Error::Unmount(error.to_string()))?;
@@ -299,20 +295,15 @@ impl Drop for Mount {
         if self.life.left_loop() {
             return;
         }
-        // A forced unmount, as dropping a `fuser` session detaches the mount on Linux. The session thread then leaves the loop and cleans up by itself.
-        let _ = std::process::Command::new("umount")
-            .arg("-f")
-            .arg(&self.mount_point)
-            .output();
+        // Forced, as dropping a `fuser` session detaches the mount on Linux. The session thread then leaves the loop and cleans up by itself.
+        let _ = diskutil_unmount(&self.mount_point, true).output();
     }
 }
 
 /// Unmounts the dead mount at `mount_point`. The folder itself stays.
 pub async fn unmount_dead(mount_point: &Path) -> Result<(), Error> {
-    // Forced, unlike `Mount::unmount`. Nothing serves a dead mount, so there is no open file to protect, and a plain unmount fails while any process has its working folder inside.
-    let output = tokio::process::Command::new("umount")
-        .arg("-f")
-        .arg(mount_point)
+    // Forced, unlike `Mount::unmount`. Nothing serves a dead mount, so there is no open file to protect, and an unforced unmount fails while any process has its working folder inside.
+    let output = tokio::process::Command::from(diskutil_unmount(mount_point, true))
         .output()
         .await
         .map_err(|error| Error::Unmount(error.to_string()))?;
@@ -321,6 +312,17 @@ pub async fn unmount_dead(mount_point: &Path) -> Result<(), Error> {
         return Err(Error::Unmount(text));
     }
     Ok(())
+}
+
+/// An unmount through DiskArbitration, as Finder's eject does. It asks the apps that watch the volume, Finder among them, to let it go, then unmounts it as root. A plain `umount` from the helper has failed with "Operation not permitted" while Finder showed the mount, where this unmount worked (#729). Unforced, it still fails while a file in the mount is open.
+fn diskutil_unmount(mount_point: &Path, force: bool) -> std::process::Command {
+    let mut command = std::process::Command::new("/usr/sbin/diskutil");
+    command.arg("unmount");
+    if force {
+        command.arg("force");
+    }
+    command.arg(mount_point);
+    command
 }
 
 /// Whether the OS mount table lists a mount at `mount_point`. `getfsstat` with `MNT_NOWAIT` reads the table without entering any filesystem, so it cannot wait on this adapter's own callbacks.

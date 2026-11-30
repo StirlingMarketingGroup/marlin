@@ -5,7 +5,7 @@
 On Linux and macOS it can mount a Google account, a saved SFTP server, or a saved SMB server: see [Providers](#providers), the [Linux mount adapter](mount-linux.md), and the [macOS mount adapter](mount-macos.md). The helper does not run on Windows (#375). The app starts the helper on the first command that sends it a request: see [The app side](#the-app-side). The window sends its first request once the user has a saved account: see [The window](#the-window). The app bundle holds the helper: see [Building and bundling](#building-and-bundling).
 
 **Covers:** `src-tauri/crates/marlin-mount/`, `src-tauri/crates/marlin-mount-client/`, `src-tauri/src/mount_helper.rs`, `src/store/useMountStore.ts`, `src/components/UnsentFiles.tsx`, `src-tauri/build.rs`, `scripts/run-tauri.mjs`, `scripts/check-bundled-mount-helper.mjs`
-**Checked against the code:** 2026-11-26
+**Checked against the code:** 2026-11-30
 
 The design is in [decision 0001](decisions/0001-mount-architecture.md), choices 3 to 6. The helper builds each mount on the [mount core](mount-core.md).
 
@@ -324,7 +324,7 @@ Rules the table keeps:
 - **An operation finishes even when its client has gone.**
 - **The helper never mounts over anything.** A mount point must be absent or an empty real folder. A file, a folder with something in it, or a symbolic link fails with -1003 and is left as it was. The one thing the helper clears first is a [dead mount](#dead-mounts). This guards the user's files against a mistake. It is not a defense against another process of the same user.
 - **Folders.** The helper opens the account and makes [the first call](#providers) before it makes any folder, so a mount the provider refuses leaves nothing behind. It makes the mount point with mode 0700. It removes it after an unmount and after a failed mount. It only ever removes an empty folder, and an empty folder at a mount point counts as the helper's own. It removes nothing in a mount folder without the marker: see [The mount folder](#the-mount-folder).
-- **Shutdown.** From the moment a shutdown starts, a new `mount` gets -1009. The unmounts run together, and each one waits for its uploads. The helper stays until they end, even after the app quit. If any unmount fails, `shutdown` returns -1007, the helper keeps running, and it takes mounts again: a mount that is still served must not lose its helper. The mounts that did unmount stay unmounted, so call `list`. A signal is different. It is an order to exit, so every unmount stops waiting for uploads at once. The spool keeps the rest for the next start. The helper then unmounts what it can and exits anyway. A mount it could not unmount is then dead, and the next helper clears it when it starts: see [Dead mounts](#dead-mounts). On Linux the adapter may detach it as the helper exits instead: see [Linux mount adapter](mount-linux.md).
+- **Shutdown.** From the moment a shutdown starts, a new `mount` gets -1009. The unmounts run together, and each one waits for its uploads. The helper stays until they end, even after the app quit. If any unmount fails, `shutdown` returns -1007, the helper keeps running, and it takes mounts again: a mount that is still served must not lose its helper. The mounts that did unmount stay unmounted, so call `list`. A signal is different. It is an order to exit, so every unmount stops waiting for uploads at once. The spool keeps the rest for the next start. The helper then unmounts what it can and exits anyway. As it exits, it drops each mount it could not unmount, and the adapter removes that mount by force: a forced unmount on macOS, a lazy detach on Linux. See [macOS mount adapter](mount-macos.md#unmounting) and [Linux mount adapter](mount-linux.md#unmounting).
 
 ## Providers
 
@@ -374,13 +374,13 @@ Rules the table keeps:
 
 A dead mount is a mount whose server was killed. The OS still lists it, and nothing answers it. A helper that crashes or is killed with `kill -9` leaves one for each mount it served. A restart of the machine clears them all.
 
-| OS      | A listing of a dead mount fails with                | What clears it                |
-| ------- | --------------------------------------------------- | ----------------------------- |
-| Linux   | "Transport endpoint is not connected" (`ENOTCONN`)  | `fusermount3 -u -z <folder>`  |
-| macOS   | "Device not configured" (`ENXIO`)                   | `umount -f <folder>`          |
-| Windows | Nothing: the mount point goes away with the helper. | Nothing. The adapter is #375. |
+| OS      | A listing of a dead mount fails with                | What clears it                    |
+| ------- | --------------------------------------------------- | --------------------------------- |
+| Linux   | "Transport endpoint is not connected" (`ENOTCONN`)  | `fusermount3 -u -z <folder>`      |
+| macOS   | "Device not configured" (`ENXIO`)                   | `diskutil unmount force <folder>` |
+| Windows | Nothing: the mount point goes away with the helper. | Nothing. The adapter is #375.     |
 
-`stat` proves nothing: on both systems it can still succeed on a dead mount. A plain unmount (`fusermount3 -u`, `umount`) fails with "busy" while any process has its working folder inside, for example a terminal the user left there. So the helper uses the lazy form on Linux and the forced form on macOS. Nothing serves a dead mount, so no open file is lost.
+`stat` proves nothing: on both systems it can still succeed on a dead mount. A plain unmount (`fusermount3 -u`, `umount`, `diskutil unmount`) fails while any process has its working folder inside, for example a terminal the user left there. So the helper uses the lazy form on Linux and the forced form on macOS. On macOS it unmounts through DiskArbitration, as for every unmount there: see [macOS mount adapter](mount-macos.md#unmounting). Nothing serves a dead mount, so no open file is lost.
 
 The helper clears dead mounts at two moments:
 
@@ -400,7 +400,7 @@ The user can then run the command from the table by hand. If that fails too, a r
 - A mount folder with the marker is the helper's. The helper treats any folder there whose listing fails with the error in the table as a dead mount, whoever mounted it. Neither OS offers a surer sign that a server is gone.
 - The checks have no time limit. A mount in the mount folder that another program serves, and that never answers a listing, holds up the start of the helper, a `deadMounts` request, and a `mount` at that folder. A mount of Marlin's own cannot do this: the core puts a time limit on every call.
 
-**Tested (risk 6 in [decision 0001](decisions/0001-mount-architecture.md)).** On 2026-11-13 the sweep cleared a real dead mount with a process sitting inside it, on Linux (a Debian 12 container, `fuse3` 3.14) and on macOS 27.2 (macFUSE 5.5.0, FSKit backend). No restart was needed on either. Windows waits for its adapter (#375).
+**Tested (risk 6 in [decision 0001](decisions/0001-mount-architecture.md)).** On 2026-11-13 the sweep cleared a real dead mount with a process sitting inside it, on Linux (a Debian 12 container, `fuse3` 3.14) and on macOS 27.2 (macFUSE 5.5.0, FSKit backend). No restart was needed on either. On 2026-11-30 it cleared one again on macOS, through DiskArbitration's forced unmount. Windows waits for its adapter (#375).
 
 ## Health
 
@@ -531,5 +531,5 @@ No secret crosses the socket or the command line. The text inside a `MountError`
 - `src-tauri/crates/marlin-mount/test-sweep.sh` makes a real dead mount and a live one with the spike programs in `spikes/mount-hello/`, in a mount folder with the marker. It starts the built helper and checks that only the dead mount and the empty folder are gone. Run it on a Mac with macFUSE, both of its switches on: `test-on-mac.sh` runs it there. `test-in-docker.sh` runs it on Linux.
 - `tests/client.rs` tests `Client` against the built helper: the first connect starts it, a second one reuses it, it outlives its client, it runs in its own process group, `shutdown` stops it, and `ask_to_stop` returns at once and the helper still exits. A fake helper, a plain socket listener in the test, covers another protocol version, a refused shutdown, and a notification in front of an answer.
 - The Tauri layer in `src-tauri/src/mount_helper.rs` has one test of the request at quit, outside the async runtime and with no helper, and tests of the mount table: which mount holds a path, and which answer loses to a newer notification. One test sends files in a Google Drive mount through the thumbnail service's `prepare` and `generate`, against a fake helper: Drive's picture in a folder only the user may read, no picture, unsent bytes, a picture that does not decode, a file in an SFTP mount and a path in no mount (neither asks the helper), and a thumbnail cancelled before the helper writes. The real-app test `app-tests/gdrive-mount.test.ts` calls the app's `mount_account`, which sends `mount` to a test build of the helper, and lists the mount: see [A test that mounts](testing.md#a-test-that-mounts). It then follows a file written into the mount through the window's unsent list, which runs `list_mounts`, `list_unsent_files`, `mount-changed`, and `unsent-changed`. `e2e/unsent-files.spec.ts` tests the window's store and list against mocked commands and events. The `Exit` event, `mount-helper-closed`, and the other nine commands have no test in the real app.
-- A signal is tested through the future that `Server::run` takes, not with a real `SIGTERM`.
+- A signal is tested through the future that `Server::run` takes, not with a real `SIGTERM`. One test ends the server's runtime after a signal, as `main` does, and checks that a mount the signal could not unmount is dropped.
 - The check of the connecting user's ID has no test. It needs a second user account.

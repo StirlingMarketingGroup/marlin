@@ -232,7 +232,7 @@ async function stopMountHelper(root: string): Promise<void> {
       await new Promise((resolve) => setTimeout(resolve, 100));
     }
   }
-  // The commands the helper uses to clear a dead mount.
+  // Forced: once the helper is gone, nothing serves a mount left here, so there is no open file to protect.
   for (const point of mountPoints(root)) {
     if (process.platform === 'linux') {
       spawnSync('fusermount3', ['-u', '-z', point]);
