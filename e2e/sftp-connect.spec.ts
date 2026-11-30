@@ -1,5 +1,5 @@
 import { test, expect, type Page } from '@playwright/test';
-import { getTauriMockScript } from './tauri-mocks';
+import { emitEvent, getTauriMockScript } from './tauri-mocks';
 
 const savedServers = [
   {
@@ -55,17 +55,7 @@ async function openConnectWindow(
       )
     )
     .toBe(true);
-  await page.evaluate((initPayload) => {
-    const internals = (
-      window as unknown as {
-        __TAURI_INTERNALS__: { invoke: (cmd: string, args: unknown) => Promise<unknown> };
-      }
-    ).__TAURI_INTERNALS__;
-    return internals.invoke('plugin:event|emit', {
-      event: 'sftp-connect:init',
-      payload: initPayload,
-    });
-  }, payload);
+  await emitEvent(page, 'sftp-connect:init', payload);
 }
 
 test.describe('SFTP connect window', () => {

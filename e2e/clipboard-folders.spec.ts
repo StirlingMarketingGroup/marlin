@@ -1,5 +1,11 @@
 import { test, expect, type Page } from '@playwright/test';
-import { emitMenu, getTauriMockScript, MOCK_DOWNLOADS_DIR, MOCK_HOME_DIR } from './tauri-mocks';
+import {
+  emitMenu,
+  getTauriMockScript,
+  MOCK_DOWNLOADS_DIR,
+  MOCK_HOME_DIR,
+  openFolder,
+} from './tauri-mocks';
 
 const docs = `${MOCK_HOME_DIR}/Documents`;
 const invoices = `${docs}/Invoices`;
@@ -12,17 +18,6 @@ const callArgs = (page: Page, cmd: string) =>
         .__TAURI_INVOKE_LOG__ ?? [];
     return log.flatMap((entry) => (entry.cmd === command ? [entry.args] : []));
   }, cmd);
-
-const openFolder = async (page: Page, folder: string, row: string) => {
-  const pathInput = page.locator('[data-testid="path-input"]');
-  await expect(pathInput).toBeVisible({ timeout: 15000 });
-  await pathInput.click();
-  await pathInput.fill(folder);
-  await pathInput.press('Enter');
-  await expect(page.locator(`[data-testid="file-item"][data-name="${row}"]`).first()).toBeVisible({
-    timeout: 5000,
-  });
-};
 
 test.beforeEach(async ({ page }) => {
   await page.addInitScript(getTauriMockScript());
@@ -74,6 +69,7 @@ test('the context menu events copy, cut, and paste a folder', async ({ page }) =
       hasImage: false,
       filePaths: [folder],
       isCut: false,
+      cutItems: [],
     };
   }, invoices);
   await openFolder(page, MOCK_DOWNLOADS_DIR, 'sample.pdf');

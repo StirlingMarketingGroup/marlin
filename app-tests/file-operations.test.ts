@@ -191,6 +191,7 @@ test('a copied file pastes into a long folder', async () => {
         hasImage: false,
         filePaths: [notes],
         isCut: false,
+        cutItems: [],
       }),
     { timeout: 10_000, timeoutMsg: 'the copy never reached the clipboard' }
   );
@@ -254,6 +255,7 @@ for (const mode of ['copy', 'cut'] as const) {
             hasImage: false,
             filePaths: [album],
             isCut: mode === 'cut',
+            cutItems: mode === 'cut' ? [{ path: album }] : [],
           }),
         { timeout: 10_000, timeoutMsg: 'the folder never reached the clipboard' }
       );
@@ -289,6 +291,7 @@ for (const mode of ['copy', 'cut'] as const) {
               hasImage: false,
               filePaths: [],
               isCut: false,
+              cutItems: [],
             }),
           { timeout: 10_000, timeoutMsg: 'the cut stayed on the clipboard after the paste' }
         );
@@ -310,6 +313,7 @@ async function pasteWithReplace(from: string, to: string, name: string): Promise
         hasImage: false,
         filePaths: [path.join(from, name)],
         isCut: false,
+        cutItems: [],
       }),
     { timeout: 10_000, timeoutMsg: 'the copy never reached the clipboard' }
   );

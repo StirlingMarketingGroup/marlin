@@ -2,18 +2,36 @@
 // This script is injected before page load via Playwright's addInitScript
 // Based on @tauri-apps/api/mocks patterns
 
-import type { Page } from '@playwright/test';
+import { expect, type Page } from '@playwright/test';
+
+// Sends an event the way the backend does, with a payload.
+export const emitEvent = (page: Page, event: string, payload: unknown) =>
+  page.evaluate(
+    ({ eventName, eventPayload }) => {
+      const internals = (
+        window as unknown as {
+          __TAURI_INTERNALS__: { invoke: (cmd: string, args: unknown) => Promise<unknown> };
+        }
+      ).__TAURI_INTERNALS__;
+      return internals.invoke('plugin:event|emit', { event: eventName, payload: eventPayload });
+    },
+    { eventName: event, eventPayload: payload }
+  );
 
 // Sends a menu event to the page, as the native menu does when an item is clicked.
-export const emitMenu = (page: Page, event: string) =>
-  page.evaluate((eventName) => {
-    const internals = (
-      window as unknown as {
-        __TAURI_INTERNALS__: { invoke: (cmd: string, args: unknown) => Promise<unknown> };
-      }
-    ).__TAURI_INTERNALS__;
-    return internals.invoke('plugin:event|emit', { event: eventName, payload: null });
-  }, event);
+export const emitMenu = (page: Page, event: string) => emitEvent(page, event, null);
+
+// Types a folder into the path bar and waits until `row` is listed.
+export const openFolder = async (page: Page, folder: string, row: string) => {
+  const pathInput = page.locator('[data-testid="path-input"]');
+  await expect(pathInput).toBeVisible({ timeout: 15000 });
+  await pathInput.click();
+  await pathInput.fill(folder);
+  await pathInput.press('Enter');
+  await expect(page.locator(`[data-testid="file-item"][data-name="${row}"]`).first()).toBeVisible({
+    timeout: 5000,
+  });
+};
 
 // Export constants for use in test files
 export const MOCK_HOME_DIR = '/Users/testuser';
@@ -530,7 +548,7 @@ export function getTauriMockScript(viewMode: 'list' | 'grid' = 'list'): string {
             ? { trashed: [], undoToken: null, noTrash: window.__MOCK_NO_TRASH__ }
             : { trashed: args.paths, undoToken: 'mock-undo-token', noTrash: null },
         clipboard_get_contents: () =>
-          window.__MOCK_CLIPBOARD__ || { hasFiles: false, hasImage: false, filePaths: [], isCut: false },
+          window.__MOCK_CLIPBOARD__ || { hasFiles: false, hasImage: false, filePaths: [], isCut: false, cutItems: [] },
         clipboard_clear: () => {
           window.__MOCK_CLIPBOARD__ = undefined;
         },

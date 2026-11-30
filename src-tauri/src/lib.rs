@@ -150,6 +150,7 @@ pub fn run() {
             commands::create_nested_folders,
             commands::create_directory_command,
             commands::delete_file,
+            commands::delete_cut_original,
             commands::trash_paths,
             commands::undo_trash,
             commands::delete_paths_permanently,

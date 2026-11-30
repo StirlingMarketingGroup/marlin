@@ -8,6 +8,7 @@ declare global {
       hasImage: boolean;
       filePaths: string[];
       isCut: boolean;
+      cutItems: { path: string }[];
     };
     __TAURI_EVENT_LISTENERS__?: Map<string, number[]>;
     __TAURI_INVOKE_LOG__: { cmd: string; args: { paths?: string[] } }[];
@@ -34,7 +35,13 @@ async function openBigFolder(page: Page, view: 'list' | 'grid' = 'list') {
 
 function copyFiles(page: Page, filePaths: string[]) {
   return page.evaluate((paths) => {
-    window.__MOCK_CLIPBOARD__ = { hasFiles: true, hasImage: false, filePaths: paths, isCut: false };
+    window.__MOCK_CLIPBOARD__ = {
+      hasFiles: true,
+      hasImage: false,
+      filePaths: paths,
+      isCut: false,
+      cutItems: [],
+    };
   }, filePaths);
 }
 

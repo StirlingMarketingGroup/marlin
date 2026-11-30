@@ -16,7 +16,7 @@ import { ask, message, open as openDialog } from '@tauri-apps/plugin-dialog';
 import { getCurrentWindow } from '@tauri-apps/api/window';
 import { platform } from '@tauri-apps/plugin-os';
 import { getEffectiveExtension, isArchiveFile } from './utils/fileTypes';
-import { basename, dirname, parentPath } from './utils/pathUtils';
+import { basename, dirname, isInFolder, parentPath } from './utils/pathUtils';
 import { applyAccentVariables, DEFAULT_ACCENT, normalizeHexColor } from '@/utils/accent';
 import { getSuggestedZipName } from './utils/zipNaming';
 import { matchesFilter } from '@/utils/filterMatch';
@@ -1126,19 +1126,13 @@ function App() {
         }
       });
 
-      // Clipboard operations are handled entirely via JS keydown events.
-      // The Edit menu uses native PredefinedMenuItem (cut/copy/paste) so
-      // text input fields work correctly without execCommand hacks.
+      // The Edit menu's Cut, Copy, and Paste are native PredefinedMenuItems, so they work in text fields.
+      // For files, the keydown handler and the context menu events call the store.
 
-      // Cross-window clipboard sync: when any window completes a cut+paste,
-      // all windows must clear their clipboard state and refresh if affected.
-      // The focused window already refreshed during paste, so only unfocused
-      // windows need to refresh (to remove cut files from source directory).
+      // A cut-paste in any window moves items. Every window, the one that pasted included, drops a
+      // cut look the clipboard no longer holds, and lists its folder again if moved items left it.
       await register<{ movedPaths: string[] }>('clipboard:cut_complete', async (evt) => {
-        // Skip entirely in focused window - it already handled everything during paste
-        if (document.hasFocus()) return;
-        // Clear clipboard state in unfocused windows
-        useAppStore.getState().clearClipboardState();
+        await useAppStore.getState().syncClipboardState();
         // Validate payload shape before processing
         const rawPaths = evt?.payload?.movedPaths;
         if (!Array.isArray(rawPaths)) return;
@@ -1146,7 +1140,7 @@ function App() {
         if (movedPaths.length === 0) return;
         // Refresh if current directory contained any of the moved files
         const currentDir = useAppStore.getState().currentPath;
-        const affectsCurrentDir = movedPaths.some((p) => dirname(p) === currentDir);
+        const affectsCurrentDir = movedPaths.some((p) => isInFolder(p, currentDir));
         if (affectsCurrentDir) {
           await useAppStore.getState().refreshCurrentDirectoryStreaming();
         }
@@ -1758,6 +1752,13 @@ function App() {
     };
     window.addEventListener('keydown', onKey);
     unsubs.push(() => window.removeEventListener('keydown', onKey));
+
+    // A copy in another window or another app ends this window's cut look.
+    const onFocus = () => {
+      void useAppStore.getState().syncClipboardState();
+    };
+    window.addEventListener('focus', onFocus);
+    unsubs.push(() => window.removeEventListener('focus', onFocus));
 
     // Mouse back/forward side buttons (buttons 3/4)
     const onMouseDown = (e: globalThis.MouseEvent) => {

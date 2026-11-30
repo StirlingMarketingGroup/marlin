@@ -3,13 +3,18 @@ import { useAppStore } from '../../../store/useAppStore';
 import { useUndoStore } from '../../../store/useUndoStore';
 import { useToastStore } from '../../../store/useToastStore';
 import { invoke } from '@tauri-apps/api/core';
+import { emit } from '@tauri-apps/api/event';
 import { ask, message } from '@tauri-apps/plugin-dialog';
 import { open as openShell } from '@tauri-apps/plugin-shell';
 import { getPlatform } from '@/hooks/usePlatform';
-import { FileItem, NoTrash } from '@/types';
+import { CutItem, FileItem, NoTrash } from '@/types';
 import { buildArchiveUri } from '@/utils/archiveUri';
 
 vi.mock('@tauri-apps/api/core');
+vi.mock('@tauri-apps/api/event', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('@tauri-apps/api/event')>()),
+  emit: vi.fn(() => Promise.resolve()),
+}));
 vi.mock('@tauri-apps/plugin-dialog');
 vi.mock('@tauri-apps/plugin-shell', () => ({
   open: vi.fn(),
@@ -20,6 +25,7 @@ vi.mock('@/hooks/usePlatform', () => ({
 }));
 
 const mockInvoke = vi.mocked(invoke);
+const mockEmit = vi.mocked(emit);
 const mockAsk = vi.mocked(ask);
 const mockMessage = vi.mocked(message);
 const mockOpen = vi.mocked(openShell);
@@ -77,10 +83,7 @@ describe('useAppStore', () => {
       directoryPreferences: {},
       files: [],
       selectedFiles: [],
-      clipboardMode: null,
-      clipboardPaths: [],
-      clipboardPathsSet: new Set(),
-      clipboardTempPaths: [],
+      cutPaths: new Set(),
       pendingReveal: undefined,
       loading: false,
       pathHistory: ['/test'],
@@ -2458,7 +2461,7 @@ describe('useAppStore', () => {
       expect(useToastStore.getState().toasts.map((item) => item.message)).toContain(
         'Items inside an archive cannot be cut. Copy them instead.'
       );
-      expect(useAppStore.getState().clipboardPaths).toEqual([]);
+      expect(useAppStore.getState().cutPaths.size).toBe(0);
     });
 
     it('puts local folders on the clipboard with the files', async () => {
@@ -2476,8 +2479,7 @@ describe('useAppStore', () => {
         paths: ['/test/Photos', '/test/a.txt'],
         isCut: false,
       });
-      expect(useAppStore.getState().clipboardMode).toBe('copy');
-      expect(useAppStore.getState().clipboardPaths).toEqual(['/test/Photos', '/test/a.txt']);
+      expect(useAppStore.getState().cutPaths.size).toBe(0);
       expect(useToastStore.getState().toasts.map((item) => item.message)).toContain(
         '2 items copied.'
       );
@@ -2497,8 +2499,7 @@ describe('useAppStore', () => {
         paths: ['/test/Photos'],
         isCut: true,
       });
-      expect(useAppStore.getState().clipboardMode).toBe('cut');
-      expect(useAppStore.getState().clipboardPathsSet.has('/test/Photos')).toBe(true);
+      expect(useAppStore.getState().cutPaths.has('/test/Photos')).toBe(true);
       expect(useToastStore.getState().toasts.map((item) => item.message)).toContain('1 item cut.');
     });
 
@@ -2514,11 +2515,7 @@ describe('useAppStore', () => {
         files: [folder, file],
         selectedFiles: [folder.path, file.path],
       });
-      mockInvoke.mockImplementation((cmd: string) =>
-        cmd === 'download_and_copy_to_clipboard'
-          ? Promise.resolve(['/tmp/marlin-copy/a.txt'])
-          : Promise.resolve(undefined)
-      );
+      mockInvoke.mockImplementation(() => Promise.resolve(undefined));
 
       await useAppStore.getState().putSelectionOnClipboard('copy');
 
@@ -2526,7 +2523,7 @@ describe('useAppStore', () => {
         paths: ['sftp://host/dir/a.txt'],
         isCut: false,
       });
-      expect(useAppStore.getState().clipboardPaths).toEqual(['sftp://host/dir/a.txt']);
+      expect(useAppStore.getState().cutPaths.size).toBe(0);
       const messages = useToastStore.getState().toasts.map((item) => item.message);
       expect(messages).toContain(
         'Folders on a remote location or in an archive cannot be copied. Copy the files inside them instead.'
@@ -2551,7 +2548,7 @@ describe('useAppStore', () => {
       const commands = mockInvoke.mock.calls.map((call) => call[0]);
       expect(commands).not.toContain('download_and_copy_to_clipboard');
       expect(commands).not.toContain('clipboard_copy_files');
-      expect(useAppStore.getState().clipboardMode).toBeNull();
+      expect(useAppStore.getState().cutPaths.size).toBe(0);
       expect(useToastStore.getState().toasts.map((item) => item.message)).toContain(
         'Folders on a remote location cannot be cut. Cut the files inside them instead.'
       );
@@ -2635,10 +2632,17 @@ describe('useAppStore', () => {
       filePaths: string[],
       isCut: boolean,
       pastedPaths: string[],
-      errorMessage: string | null = null
+      errorMessage: string | null = null,
+      cutItems: CutItem[] = []
     ) {
       answerCommands({
-        clipboard_get_contents: { hasFiles: true, hasImage: false, filePaths, isCut },
+        clipboard_get_contents: {
+          hasFiles: true,
+          hasImage: false,
+          filePaths,
+          isCut,
+          cutItems,
+        },
         paste_items_to_location: {
           pastedPaths,
           keptPaths: [],
@@ -2664,60 +2668,157 @@ describe('useAppStore', () => {
       });
     });
 
-    it('deletes the remote originals of its own cut once the paste is done', async () => {
+    it('shows a status while a remote move deletes its originals', async () => {
       useToastStore.setState({ toasts: [] });
-      useAppStore.setState({
-        clipboardMode: 'cut',
-        clipboardPaths: ['smb://server/share/a.txt'],
-        clipboardTempPaths: ['/tmp/marlin/a.txt'],
-      });
-      mockPaste(['/tmp/marlin/a.txt'], true, ['/test/a.txt']);
-
-      await useAppStore.getState().pasteFiles();
-
-      expect(mockInvoke).toHaveBeenCalledWith('delete_file', { path: 'smb://server/share/a.txt' });
-      // A remote cut has no undo, and its toast still says what happened.
-      expect(useToastStore.getState().toasts.map((toast) => toast.message)).toEqual([
-        'Moved 1 item',
+      mockPaste(['/tmp/marlin/a.txt'], true, ['/test/a.txt'], null, [
+        {
+          path: 'smb://server/share/a.txt',
+          stamp: { size: 1, modified: '2026-01-01T00:00:00Z' },
+        },
       ]);
+      let releaseDelete: () => void = () => {};
+      const deletePending = new Promise<void>((resolve) => {
+        releaseDelete = resolve;
+      });
+      const fallback = mockInvoke.getMockImplementation()!;
+      mockInvoke.mockImplementation((cmd, payload) =>
+        cmd === 'delete_cut_original' ? deletePending : fallback(cmd, payload)
+      );
+
+      const paste = useAppStore.getState().pasteFiles();
+      await vi.waitFor(() => {
+        expect(useToastStore.getState().toasts.map((toast) => toast.message)).toContain(
+          'Removing the originals…'
+        );
+      });
+
+      releaseDelete();
+      await paste;
+
+      await vi.waitFor(() => {
+        expect(useToastStore.getState().toasts.map((toast) => toast.message)).not.toContain(
+          'Removing the originals…'
+        );
+      });
     });
 
-    it('keeps the remote originals of its own cut when an item was skipped', async () => {
+    it('deletes the remote originals of a cut made in any window once the paste is done', async () => {
       useToastStore.setState({ toasts: [] });
-      useAppStore.setState({
-        clipboardMode: 'cut',
-        clipboardPaths: ['smb://server/share/a.txt', 'smb://server/share/b.txt'],
-        clipboardTempPaths: ['/tmp/marlin/a.txt', '/tmp/marlin/b.txt'],
-      });
-      mockPaste(['/tmp/marlin/a.txt', '/tmp/marlin/b.txt'], true, ['/test/a.txt']);
+      mockPaste(['/tmp/marlin/a.txt'], true, ['/test/a.txt'], null, [
+        {
+          path: 'smb://server/share/a.txt',
+          stamp: { size: 1, modified: '2026-01-01T00:00:00Z' },
+        },
+      ]);
 
       await useAppStore.getState().pasteFiles();
 
-      expect(mockInvoke).not.toHaveBeenCalledWith('delete_file', expect.anything());
+      expect(mockInvoke).toHaveBeenCalledWith('delete_cut_original', {
+        path: 'smb://server/share/a.txt',
+        stamp: { size: 1, modified: '2026-01-01T00:00:00Z' },
+      });
+      // A remote cut has no undo, and its toast still says what happened.
+      await vi.waitFor(() => {
+        expect(useToastStore.getState().toasts.map((toast) => toast.message)).toEqual([
+          'Moved 1 item',
+        ]);
+      });
+    });
+
+    it('keeps the remote originals of a cut when an item was skipped', async () => {
+      useToastStore.setState({ toasts: [] });
+      mockPaste(['/tmp/marlin/a.txt', '/tmp/marlin/b.txt'], true, ['/test/a.txt'], null, [
+        {
+          path: 'smb://server/share/a.txt',
+          stamp: { size: 1, modified: '2026-01-01T00:00:00Z' },
+        },
+        {
+          path: 'smb://server/share/b.txt',
+          stamp: { size: 1, modified: '2026-01-01T00:00:00Z' },
+        },
+      ]);
+
+      await useAppStore.getState().pasteFiles();
+
+      expect(mockInvoke).not.toHaveBeenCalledWith('delete_cut_original', expect.anything());
       expect(useToastStore.getState().toasts.map((toast) => toast.message)).toEqual([
         'Copied 1 item (1 skipped)',
       ]);
     });
 
+    it("pastes a remote cut's temp copies as copies", async () => {
+      mockPaste(['/tmp/marlin/a.txt'], true, ['/test/a.txt'], null, [
+        {
+          path: 'smb://server/share/a.txt',
+          stamp: { size: 1, modified: '2026-01-01T00:00:00Z' },
+        },
+      ]);
+
+      await useAppStore.getState().pasteFiles();
+
+      expect(mockInvoke).toHaveBeenCalledWith('paste_items_to_location', {
+        destination: '/test',
+        sourcePaths: ['/tmp/marlin/a.txt'],
+        isCut: false,
+      });
+
+      mockPaste(['/src/a.txt'], true, ['/test/a.txt'], null, [{ path: '/src/a.txt' }]);
+
+      await useAppStore.getState().pasteFiles();
+
+      expect(mockInvoke).toHaveBeenCalledWith('paste_items_to_location', {
+        destination: '/test',
+        sourcePaths: ['/src/a.txt'],
+        isCut: true,
+      });
+    });
+
     it('says Copied when a remote original could not be deleted', async () => {
       useToastStore.setState({ toasts: [] });
-      useAppStore.setState({
-        clipboardMode: 'cut',
-        clipboardPaths: ['smb://server/share/a.txt'],
-        clipboardTempPaths: ['/tmp/marlin/a.txt'],
-      });
-      mockPaste(['/tmp/marlin/a.txt'], true, ['/test/a.txt']);
+      mockPaste(['/tmp/marlin/a.txt'], true, ['/test/a.txt'], null, [
+        {
+          path: 'smb://server/share/a.txt',
+          stamp: { size: 1, modified: '2026-01-01T00:00:00Z' },
+        },
+      ]);
       const fallback = mockInvoke.getMockImplementation()!;
       mockInvoke.mockImplementation((cmd, payload) =>
-        cmd === 'delete_file' ? Promise.reject(new Error('denied')) : fallback(cmd, payload)
+        cmd === 'delete_cut_original' ? Promise.reject(new Error('denied')) : fallback(cmd, payload)
       );
 
       await useAppStore.getState().pasteFiles();
 
-      expect(useToastStore.getState().toasts.map((toast) => toast.message)).toEqual([
-        'Cut complete, but 1 source file could not be deleted.',
-        'Copied 1 item',
+      await vi.waitFor(() => {
+        expect(useToastStore.getState().toasts.map((toast) => toast.message)).toEqual([
+          'Cut complete, but 1 source file could not be deleted. denied',
+          'Copied 1 item',
+        ]);
+      });
+    });
+
+    it('keeps a remote original that changed after the cut, and says why', async () => {
+      useToastStore.setState({ toasts: [] });
+      mockPaste(['/tmp/marlin/a.txt'], true, ['/test/a.txt'], null, [
+        {
+          path: 'smb://server/share/a.txt',
+          stamp: { size: 1, modified: '2026-01-01T00:00:00Z' },
+        },
       ]);
+      const fallback = mockInvoke.getMockImplementation()!;
+      mockInvoke.mockImplementation((cmd, payload) =>
+        cmd === 'delete_cut_original'
+          ? Promise.reject(new Error('a.txt changed after it was cut, so it stays.'))
+          : fallback(cmd, payload)
+      );
+
+      await useAppStore.getState().pasteFiles();
+
+      await vi.waitFor(() => {
+        expect(useToastStore.getState().toasts.map((toast) => toast.message)).toEqual([
+          'Cut complete, but 1 source file could not be deleted. a.txt changed after it was cut, so it stays.',
+          'Copied 1 item',
+        ]);
+      });
     });
 
     it('shows the skipped count beside the undo toast of a local paste', async () => {
@@ -2749,6 +2850,33 @@ describe('useAppStore', () => {
       ]);
     });
 
+    it('shows why an item failed beside the toast of a remote paste', async () => {
+      useToastStore.setState({ toasts: [] });
+      mockPaste(
+        ['/tmp/marlin/a.txt', '/tmp/marlin/b.txt'],
+        true,
+        ['/test/a.txt'],
+        'Failed to copy b.txt: No space left on device',
+        [
+          {
+            path: 'smb://server/share/a.txt',
+            stamp: { size: 1, modified: '2026-01-01T00:00:00Z' },
+          },
+          {
+            path: 'smb://server/share/b.txt',
+            stamp: { size: 1, modified: '2026-01-01T00:00:00Z' },
+          },
+        ]
+      );
+
+      await useAppStore.getState().pasteFiles();
+
+      expect(useToastStore.getState().toasts.map((toast) => toast.message)).toEqual([
+        'Copied 1 item (1 skipped)',
+        'Failed to copy b.txt: No space left on device',
+      ]);
+    });
+
     it('says a Google Doc stayed in Drive when a later conflict was cancelled', async () => {
       useToastStore.setState({ toasts: [] });
       answerCommands({
@@ -2757,6 +2885,7 @@ describe('useAppStore', () => {
           hasImage: false,
           filePaths: ['/drive/Notes.document.html', '/drive/report.pdf'],
           isCut: true,
+          cutItems: [],
         },
         paste_items_to_location: {
           pastedPaths: ['/test/Notes.document.html'],
@@ -2776,30 +2905,16 @@ describe('useAppStore', () => {
       ]);
     });
 
-    it('keeps remote files it only copied', async () => {
-      useAppStore.setState({
-        clipboardMode: 'copy',
-        clipboardPaths: ['smb://server/share/a.txt'],
-        clipboardTempPaths: ['/tmp/marlin/a.txt'],
-      });
+    it('deletes nothing when the clipboard names no cut items', async () => {
       mockPaste(['/tmp/marlin/a.txt'], true, ['/test/a.txt']);
 
       await useAppStore.getState().pasteFiles();
 
-      expect(mockInvoke).not.toHaveBeenCalledWith('delete_file', expect.anything());
-    });
-
-    it('keeps the remote originals of its own cut once another app cut a file', async () => {
-      useAppStore.setState({
-        clipboardMode: 'cut',
-        clipboardPaths: ['smb://server/share/a.txt'],
-        clipboardTempPaths: ['/tmp/marlin/a.txt'],
-      });
       mockPaste(['/home/me/b.txt'], true, ['/test/b.txt']);
 
       await useAppStore.getState().pasteFiles();
 
-      expect(mockInvoke).not.toHaveBeenCalledWith('delete_file', expect.anything());
+      expect(mockInvoke).not.toHaveBeenCalledWith('delete_cut_original', expect.anything());
     });
 
     it('clears the clipboard after a cut that moved every item', async () => {
@@ -2839,6 +2954,7 @@ describe('useAppStore', () => {
               hasImage: false,
               filePaths: ['/elsewhere/b.txt'],
               isCut: false,
+              cutItems: [],
             });
           }
         }
@@ -2848,6 +2964,163 @@ describe('useAppStore', () => {
       await useAppStore.getState().pasteFiles();
 
       expect(mockInvoke).not.toHaveBeenCalledWith('clipboard_clear');
+    });
+
+    it("keeps a cut made while the paste ran, and that cut's own paste deletes its remote originals", async () => {
+      let clipboard: {
+        hasFiles: boolean;
+        hasImage: boolean;
+        filePaths: string[];
+        isCut: boolean;
+        cutItems: CutItem[];
+      } = {
+        hasFiles: true,
+        hasImage: false,
+        filePaths: ['/tmp/marlin/a.txt'],
+        isCut: true,
+        cutItems: [
+          {
+            path: 'sftp://host/dir/a.txt',
+            stamp: { size: 1, modified: '2026-01-01T00:00:00Z' },
+          },
+        ],
+      };
+      let pastedPaths = ['/test/a.txt'];
+      let releasePaste: () => void = () => {};
+      const pasteGate = new Promise<void>((resolve) => {
+        releasePaste = resolve;
+      });
+      const fallback = mockInvoke.getMockImplementation()!;
+      mockInvoke.mockImplementation((cmd, payload) => {
+        if (cmd === 'clipboard_get_contents') return Promise.resolve(clipboard);
+        if (cmd === 'clipboard_clear') {
+          clipboard = {
+            hasFiles: false,
+            hasImage: false,
+            filePaths: [],
+            isCut: false,
+            cutItems: [],
+          };
+          return Promise.resolve(undefined);
+        }
+        if (cmd === 'download_and_copy_to_clipboard') return Promise.resolve(undefined);
+        if (cmd === 'paste_items_to_location') {
+          const answer = () =>
+            Promise.resolve({
+              pastedPaths,
+              keptPaths: [],
+              linksKept: 0,
+              skippedCount: 0,
+              errorMessage: null,
+              cancelled: false,
+            });
+          // The second paste finds the gate open already.
+          return pasteGate.then(answer);
+        }
+        return fallback(cmd, payload);
+      });
+
+      const firstPaste = useAppStore.getState().pasteFiles();
+      await vi.waitFor(() => {
+        expect(mockInvoke).toHaveBeenCalledWith('paste_items_to_location', expect.anything());
+      });
+
+      const remoteFile = fileItem({ name: 'b.txt', path: 'sftp://host/dir/b.txt' });
+      useAppStore.setState({ files: [remoteFile], selectedFiles: [remoteFile.path] });
+      await useAppStore.getState().putSelectionOnClipboard('cut');
+      clipboard = {
+        hasFiles: true,
+        hasImage: false,
+        filePaths: ['/tmp/marlin/b.txt'],
+        isCut: true,
+        cutItems: [
+          {
+            path: 'sftp://host/dir/b.txt',
+            stamp: { size: 2, modified: '2026-01-02T00:00:00Z' },
+          },
+        ],
+      };
+      releasePaste();
+      await firstPaste;
+
+      expect([...useAppStore.getState().cutPaths]).toEqual(['sftp://host/dir/b.txt']);
+      expect(mockInvoke).not.toHaveBeenCalledWith('clipboard_clear');
+      expect(mockInvoke).toHaveBeenCalledWith('delete_cut_original', {
+        path: 'sftp://host/dir/a.txt',
+        stamp: { size: 1, modified: '2026-01-01T00:00:00Z' },
+      });
+
+      pastedPaths = ['/test/b.txt'];
+      await useAppStore.getState().pasteFiles();
+
+      expect(mockInvoke).toHaveBeenCalledWith('delete_cut_original', {
+        path: 'sftp://host/dir/b.txt',
+        stamp: { size: 2, modified: '2026-01-02T00:00:00Z' },
+      });
+      expect(useAppStore.getState().cutPaths.size).toBe(0);
+    });
+
+    it('tells every window which items moved', async () => {
+      mockPaste(['/tmp/marlin/a.txt'], true, ['/test/a.txt'], null, [
+        {
+          path: 'smb://server/share/a.txt',
+          stamp: { size: 1, modified: '2026-01-01T00:00:00Z' },
+        },
+      ]);
+
+      await useAppStore.getState().pasteFiles();
+
+      expect(mockEmit).toHaveBeenCalledWith('clipboard:cut_complete', {
+        movedPaths: ['smb://server/share/a.txt'],
+      });
+
+      mockPaste(['/home/me/b.txt'], true, ['/test/b.txt']);
+      await useAppStore.getState().pasteFiles();
+
+      expect(mockEmit).toHaveBeenCalledWith('clipboard:cut_complete', {
+        movedPaths: ['/home/me/b.txt'],
+      });
+    });
+  });
+
+  describe('syncClipboardState', () => {
+    function clipboard(cutItems: CutItem[]) {
+      answerCommands({
+        clipboard_get_contents: {
+          hasFiles: cutItems.length > 0,
+          hasImage: false,
+          filePaths: cutItems.map((item) => item.path),
+          isCut: cutItems.length > 0,
+          cutItems,
+        },
+      });
+    }
+
+    it("keeps the window's cut while cutItems names its cutPaths", async () => {
+      useAppStore.setState({ cutPaths: new Set(['/src/a.txt']) });
+      clipboard([{ path: '/src/a.txt' }]);
+
+      await useAppStore.getState().syncClipboardState();
+
+      expect([...useAppStore.getState().cutPaths]).toEqual(['/src/a.txt']);
+    });
+
+    it('ends the cut when cutItems is empty', async () => {
+      useAppStore.setState({ cutPaths: new Set(['/src/a.txt']) });
+      clipboard([]);
+
+      await useAppStore.getState().syncClipboardState();
+
+      expect(useAppStore.getState().cutPaths.size).toBe(0);
+    });
+
+    it('ends the cut when cutItems names other items', async () => {
+      useAppStore.setState({ cutPaths: new Set(['/src/a.txt']) });
+      clipboard([{ path: '/src/b.txt' }]);
+
+      await useAppStore.getState().syncClipboardState();
+
+      expect(useAppStore.getState().cutPaths.size).toBe(0);
     });
   });
 

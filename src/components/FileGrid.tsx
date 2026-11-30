@@ -258,8 +258,7 @@ export default function FileGrid({ files, preferences }: FileGridProps) {
     isStreamingComplete,
     streamingTotalCount,
     filterText,
-    clipboardMode,
-    clipboardPathsSet,
+    cutPaths,
   } = useAppStore();
   const {
     renameTargetPath,
@@ -811,7 +810,7 @@ export default function FileGrid({ files, preferences }: FileGridProps) {
       isDraggedDirectory(file.path);
     const isRenaming = renameTargetPath === file.path;
     const isDownloadingForDrag = downloadingForDrag.has(file.path);
-    const isCutFile = clipboardMode === 'cut' && clipboardPathsSet.has(file.path);
+    const isCutFile = cutPaths.has(file.path);
     const fileIsEntering = isEntering(file.path);
     const fileIsExiting = isExiting(file.path);
 

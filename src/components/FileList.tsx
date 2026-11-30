@@ -200,8 +200,7 @@ export default function FileList({ files, preferences }: FileListProps) {
     isStreamingComplete,
     streamingTotalCount,
     filterText,
-    clipboardMode,
-    clipboardPathsSet,
+    cutPaths,
   } = useAppStore();
   const {
     renameTargetPath,
@@ -690,7 +689,7 @@ export default function FileList({ files, preferences }: FileListProps) {
       (draggedFile !== null && (draggedFile === file.path || selectedFiles.includes(file.path))) ||
       isDraggedDirectory(file.path);
     const isDownloadingForDrag = downloadingForDrag.has(file.path);
-    const isCutFile = clipboardMode === 'cut' && clipboardPathsSet.has(file.path);
+    const isCutFile = cutPaths.has(file.path);
     // Use virtual index for alternating row colors since we're virtualizing
     const isOdd = virtualIndex % 2 === 1;
     const fileIsEntering = isEntering(file.path);

@@ -1,12 +1,13 @@
 use async_trait::async_trait;
-use chrono::Utc;
+use chrono::{DateTime, Utc};
 use google_drive3::api::File as DriveFile;
 use google_drive3::hyper_rustls::HttpsConnector;
 use google_drive3::DriveHub;
 use hyper_util::client::legacy::connect::HttpConnector;
 use once_cell::sync::Lazy;
 use std::collections::HashMap;
-use std::sync::RwLock;
+use std::path::PathBuf;
+use std::sync::{Mutex, PoisonError, RwLock};
 use std::time::{Duration as StdDuration, Instant};
 
 use super::auth::{ensure_valid_token, get_google_accounts};
@@ -620,6 +621,8 @@ impl GoogleDriveProvider {
                 .list()
                 .q(&query)
                 .page_size(1)
+                .supports_all_drives(true)
+                .include_items_from_all_drives(true)
                 .add_scope(google_drive3::api::Scope::Full)
                 .param("fields", "files(id)")
                 .doit()
@@ -700,6 +703,44 @@ impl GoogleDriveProvider {
         log::debug!("  -> navigating into children: {:?}", &path_parts[1..]);
         self.find_file_by_path_from_parent(hub, &shared_item, &path_parts[1..])
             .await
+    }
+
+    /// The Drive file ID for a virtual path, by its root: My Drive, Shared with me, or a by-ID path,
+    /// whose later parts are names walked from the folder the ID names.
+    async fn resolve_file_id(
+        &self,
+        hub: &DriveHubType,
+        path: &str,
+    ) -> Result<Option<String>, String> {
+        let (root_folder, subpath) = self.parse_virtual_path(path);
+
+        match root_folder {
+            Some(VIRTUAL_MY_DRIVE) => {
+                if subpath.is_empty() {
+                    Err("Cannot get file ID for My Drive root".to_string())
+                } else {
+                    self.find_file_by_path(hub, &subpath).await
+                }
+            }
+            Some(VIRTUAL_SHARED) => {
+                if subpath.is_empty() {
+                    Err("Cannot get file ID for Shared with me root".to_string())
+                } else {
+                    self.find_shared_file_by_path(hub, &subpath).await
+                }
+            }
+            Some(VIRTUAL_BY_ID) => {
+                if subpath.is_empty() {
+                    Err("Missing file ID in path".to_string())
+                } else if subpath.len() == 1 {
+                    Ok(Some(subpath[0].to_string()))
+                } else {
+                    self.find_file_by_path_from_parent(hub, subpath[0], &subpath[1..])
+                        .await
+                }
+            }
+            _ => Err(format!("Unsupported path type: {}", path)),
+        }
     }
 
     /// Get file metadata by ID
@@ -1004,21 +1045,16 @@ impl LocationProvider for GoogleDriveProvider {
 
         // Find the file by path
         let file_id = self
-            .find_file_by_path(&hub, &subpath)
+            .resolve_file_id(&hub, path)
             .await?
             .ok_or_else(|| format!("File not found: {}", path))?;
 
         let file = self.get_file_by_id(&hub, &file_id).await?;
-        let parent_path = path
-            .rsplit('/')
-            .skip(1)
-            .collect::<Vec<_>>()
-            .into_iter()
-            .rev()
-            .collect::<Vec<_>>()
-            .join("/");
-
-        Ok(self.drive_file_to_file_item(&file, &email, &format!("/{}", parent_path)))
+        // `path` is the address the caller asked about. The path built from the parent and the
+        // name is a different address for a by-ID path.
+        let mut item = self.drive_file_to_file_item(&file, &email, "");
+        item.path = format!("gdrive://{}{}", email, path);
+        Ok(item)
     }
 
     async fn create_directory(&self, location: &Location) -> Result<(), String> {
@@ -1081,7 +1117,7 @@ impl LocationProvider for GoogleDriveProvider {
         let hub = self.create_hub(&email).await?;
 
         let file_id = self
-            .find_file_by_path(&hub, &subpath)
+            .resolve_file_id(&hub, path)
             .await?
             .ok_or_else(|| "File not found".to_string())?;
 
@@ -1093,6 +1129,7 @@ impl LocationProvider for GoogleDriveProvider {
 
         hub.files()
             .update(update, &file_id)
+            .supports_all_drives(true)
             .add_scope(google_drive3::api::Scope::Full)
             .doit_without_upload()
             .await
@@ -1644,6 +1681,39 @@ pub async fn fetch_url_with_auth(email: &str, url: &str) -> Result<String, Strin
     Ok(format!("data:{};base64,{}", content_type, base64_data))
 }
 
+/// The Drive `modifiedTime` each cached download came from, by cache file. Google's clock and this
+/// computer's can differ, so a cache is checked against Google's own time, never the file's
+/// local modified time. A restart empties it, and the first read after one downloads again.
+static CACHED_FROM: Lazy<Mutex<HashMap<PathBuf, DateTime<Utc>>>> =
+    Lazy::new(|| Mutex::new(HashMap::new()));
+
+/// The file's current `modifiedTime`, by Google's clock.
+async fn drive_modified_time(
+    client: &reqwest::Client,
+    access_token: &str,
+    file_id: &str,
+) -> Result<DateTime<Utc>, String> {
+    let url = format!(
+        "https://www.googleapis.com/drive/v3/files/{file_id}?fields=modifiedTime&supportsAllDrives=true"
+    );
+    let body: serde_json::Value = client
+        .get(&url)
+        .bearer_auth(access_token)
+        .send()
+        .await
+        .and_then(|response| response.error_for_status())
+        .map_err(|e| e.to_string())?
+        .json()
+        .await
+        .map_err(|e| e.to_string())?;
+    let text = body["modifiedTime"]
+        .as_str()
+        .ok_or("the answer has no modifiedTime")?;
+    DateTime::parse_from_rfc3339(text)
+        .map(|time| time.with_timezone(&Utc))
+        .map_err(|e| e.to_string())
+}
+
 /// Download a Google Drive file to a temporary location and return the path
 /// This is used for opening files that need to be downloaded first
 pub async fn download_file_to_temp(
@@ -1652,7 +1722,6 @@ pub async fn download_file_to_temp(
     file_name: &str,
 ) -> Result<String, String> {
     use std::io::Write;
-    use std::time::{Duration, SystemTime};
 
     log::info!(
         "download_file_to_temp: email={}, file_id={}, name={}",
@@ -1664,24 +1733,35 @@ pub async fn download_file_to_temp(
     let temp_path = crate::locations::temp_copy_path("marlin-gdrive-cache", file_id, file_name)?;
     let temp_path_str = temp_path.to_string_lossy().to_string();
 
-    // Check if we have a recent cached version (within 1 hour)
-    // This prevents re-downloading the same archive for every directory listing
-    const CACHE_TTL: Duration = Duration::from_secs(60 * 60); // 1 hour
-    if temp_path.exists() {
-        if let Ok(metadata) = std::fs::metadata(&temp_path) {
-            if let Ok(modified) = metadata.modified() {
-                if let Ok(age) = SystemTime::now().duration_since(modified) {
-                    if age <= CACHE_TTL {
-                        log::info!("Using cached file: {} (age: {:?})", temp_path_str, age);
-                        return Ok(temp_path_str);
-                    }
-                }
+    // The token first, then the file's modifiedTime, before any download: an edit during the
+    // download is never recorded as matching the bytes that were already cached.
+    let access_token = ensure_valid_token(email).await?;
+    let client = reqwest::Client::new();
+    // When it cannot be read, the file downloads again and nothing is recorded.
+    let modified_time = drive_modified_time(&client, &access_token, file_id)
+        .await
+        .map_err(|e| log::warn!("modifiedTime for {file_id} could not be read: {e}"))
+        .ok();
+
+    if let Some(modified_time) = modified_time {
+        if temp_path.exists() {
+            let cached_from = CACHED_FROM
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .get(&temp_path)
+                .copied();
+            if cached_from == Some(modified_time) {
+                log::info!("Using cached file: {}", temp_path_str);
+                return Ok(temp_path_str);
             }
         }
     }
 
-    // Get the access token
-    let access_token = ensure_valid_token(email).await?;
+    // Drop the recorded time before the new bytes land, so a partial write is not reused.
+    CACHED_FROM
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .remove(&temp_path);
 
     // Download using direct HTTPS request with the access token
     // The Google Drive API download endpoint: https://www.googleapis.com/drive/v3/files/{fileId}?alt=media
@@ -1690,7 +1770,6 @@ pub async fn download_file_to_temp(
         file_id
     );
 
-    let client = reqwest::Client::new();
     let response = client
         .get(&download_url)
         .bearer_auth(&access_token)
@@ -1720,6 +1799,14 @@ pub async fn download_file_to_temp(
         .map_err(|e| format!("Failed to write temp file: {}", e))?;
 
     log::info!("Downloaded {} bytes to {}", bytes.len(), temp_path_str);
+
+    // The time read before the download, so an edit during it does not match these bytes.
+    if let Some(modified_time) = modified_time {
+        CACHED_FROM
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert(temp_path.clone(), modified_time);
+    }
 
     Ok(temp_path_str)
 }
@@ -2073,38 +2160,10 @@ pub async fn get_file_id_by_path(email: &str, path: &str) -> Result<String, Stri
     let provider = GoogleDriveProvider::default();
     let hub = provider.create_hub(email).await?;
 
-    let (root_folder, subpath) = provider.parse_virtual_path(path);
-
-    match root_folder {
-        Some(VIRTUAL_MY_DRIVE) => {
-            if subpath.is_empty() {
-                Err("Cannot get file ID for My Drive root".to_string())
-            } else {
-                provider
-                    .find_file_by_path(&hub, &subpath)
-                    .await?
-                    .ok_or_else(|| format!("File not found: {}", path))
-            }
-        }
-        Some(VIRTUAL_SHARED) => {
-            if subpath.is_empty() {
-                Err("Cannot get file ID for Shared with me root".to_string())
-            } else {
-                provider
-                    .find_shared_file_by_path(&hub, &subpath)
-                    .await?
-                    .ok_or_else(|| format!("File not found: {}", path))
-            }
-        }
-        Some(VIRTUAL_BY_ID) => {
-            if subpath.is_empty() {
-                Err("Missing file ID in path".to_string())
-            } else {
-                Ok(subpath[0].to_string())
-            }
-        }
-        _ => Err(format!("Unsupported path type: {}", path)),
-    }
+    provider
+        .resolve_file_id(&hub, path)
+        .await?
+        .ok_or_else(|| format!("File not found: {}", path))
 }
 
 /// Check whether a file with a given name exists in a Google Drive folder.
