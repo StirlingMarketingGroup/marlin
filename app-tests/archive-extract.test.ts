@@ -64,23 +64,34 @@ test('a copy from inside an archive keeps its name, and a cut is refused', async
   })) as { path: string };
   const address = `archive:///?src=${encodeURIComponent(compressed.path)}&path=${encodeURIComponent('/config/.env')}`;
 
-  const copied = (await runCommand(browser, 'download_and_copy_to_clipboard', {
+  await runCommand(browser, 'download_and_copy_to_clipboard', {
     paths: [address],
     isCut: false,
-  })) as string[];
-  expect(copied).toHaveLength(1);
-  expect(path.basename(copied[0])).toBe('.env');
+  });
+  let copied = '';
   await browser.waitUntil(
-    async () =>
-      isDeepStrictEqual(await runCommand(browser, 'clipboard_get_contents'), {
+    async () => {
+      const contents = (await runCommand(browser, 'clipboard_get_contents')) as {
+        hasFiles?: boolean;
+        hasImage?: boolean;
+        filePaths?: string[];
+        isCut?: boolean;
+        cutItems?: unknown[];
+      };
+      if (contents?.filePaths?.length !== 1) return false;
+      copied = contents.filePaths[0];
+      return isDeepStrictEqual(contents, {
         hasFiles: true,
         hasImage: false,
-        filePaths: copied,
+        filePaths: [copied],
         isCut: false,
-      }),
+        cutItems: [],
+      });
+    },
     { timeout: 10_000, timeoutMsg: 'the copy never reached the clipboard' }
   );
-  expect(await fs.readFile(copied[0], 'utf8')).toBe('SECRET=1\n');
+  expect(path.basename(copied)).toBe('.env');
+  expect(await fs.readFile(copied, 'utf8')).toBe('SECRET=1\n');
 
   const refused = await runCommand(browser, 'download_and_copy_to_clipboard', {
     paths: [address],
@@ -90,7 +101,8 @@ test('a copy from inside an archive keeps its name, and a cut is refused', async
   expect(await runCommand(browser, 'clipboard_get_contents')).toEqual({
     hasFiles: true,
     hasImage: false,
-    filePaths: copied,
+    filePaths: [copied],
     isCut: false,
+    cutItems: [],
   });
 });

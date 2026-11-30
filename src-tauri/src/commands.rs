@@ -2123,6 +2123,27 @@ pub async fn delete_file(path: LocationInput) -> Result<(), String> {
     provider.delete(&location).await
 }
 
+/// Deletes a remote item that Marlin's cut stands for, once a paste has written its copy. The
+/// stamp comes from the cut the paste read at its start. The copy holds the bytes downloaded at
+/// the cut, so an item that changed since then stays: deleting it would lose the change.
+#[command]
+pub async fn delete_cut_original(
+    path: String,
+    stamp: crate::clipboard::Stamp,
+) -> Result<(), String> {
+    let item = get_file_metadata(LocationInput::Raw(path.clone())).await?;
+    if stamp.racy {
+        return Err(format!(
+            "{} was saved too close to the cut for Marlin to tell whether it changed, so it stays.",
+            item.name
+        ));
+    }
+    if !stamp.matches(item.size, item.modified) {
+        return Err(format!("{} changed after it was cut, so it stays.", item.name));
+    }
+    delete_file(LocationInput::Raw(path)).await
+}
+
 /// Whether the OS trash can take an item at `place`, on the filesystem `info` describes, without making a trash folder on a remote.
 fn has_os_trash(place: &Path, info: &fs_utils::FsInfo) -> bool {
     // A FUSE filesystem on a disk of this computer, such as ntfs-3g's NTFS (`fuseblk`), keeps its trash folder on that disk, like any USB drive.
@@ -8735,6 +8756,9 @@ async fn download_single_to_temp(path: &str) -> Result<std::path::PathBuf, Strin
 /// Download remote files to a temp directory and copy the temp paths to the OS clipboard.
 /// This bridges remote file providers (GDrive, SMB, SFTP) and archives with the native clipboard so
 /// paste works across windows and into external apps (Finder/Explorer).
+/// A cut remembers which item each temp copy stands for, and the size and modified time each remote
+/// item had when its copy was downloaded, so a paste in any window deletes an original only while
+/// it is unchanged.
 ///
 /// Downloads run concurrently (up to 4 at a time) for better performance with multiple files.
 #[command]
@@ -8742,7 +8766,7 @@ pub async fn download_and_copy_to_clipboard(
     app: AppHandle,
     paths: Vec<String>,
     is_cut: bool,
-) -> Result<Vec<String>, String> {
+) -> Result<(), String> {
     if paths.is_empty() {
         return Err("No paths provided".into());
     }
@@ -8764,24 +8788,40 @@ pub async fn download_and_copy_to_clipboard(
         let limit = limit.clone();
         join_set.spawn(async move {
             let _permit = limit.acquire_owned().await;
-            let result = download_single_to_temp(&path).await;
+            // Read before the download, so a change while the copy is coming down counts.
+            let stamp = if is_cut && path.contains("://") {
+                let started = Utc::now();
+                match get_file_metadata(LocationInput::Raw(path.clone())).await {
+                    Ok(item) => Some(crate::clipboard::Stamp::new(
+                        item.size,
+                        item.modified,
+                        started,
+                    )),
+                    Err(err) => return (i, Err(err)),
+                }
+            } else {
+                None
+            };
+            let result = download_single_to_temp(&path).await.map(|local_path| {
+                crate::clipboard::Written {
+                    path: local_path.to_string_lossy().into_owned(),
+                    item: crate::clipboard::CutItem { path, stamp },
+                }
+            });
             (i, result)
         });
     }
 
     // Collect results in original order
-    let mut indexed_results: Vec<(usize, Result<std::path::PathBuf, String>)> =
-        Vec::with_capacity(total);
+    let mut indexed_results = Vec::with_capacity(total);
     while let Some(join_result) = join_set.join_next().await {
-        let (i, download_result) = join_result.map_err(|e| format!("Task join error: {e}"))?;
-        indexed_results.push((i, download_result));
+        indexed_results.push(join_result.map_err(|e| format!("Task join error: {e}"))?);
     }
     indexed_results.sort_by_key(|(i, _)| *i);
 
-    let mut temp_paths: Vec<String> = Vec::with_capacity(total);
+    let mut entries = Vec::with_capacity(total);
     for (i, result) in indexed_results {
-        let local_path = result?;
-        temp_paths.push(local_path.to_string_lossy().into_owned());
+        entries.push(result?);
         let _ = app.emit(
             "clipboard:download_progress",
             serde_json::json!({ "current": i + 1, "total": total }),
@@ -8789,14 +8829,13 @@ pub async fn download_and_copy_to_clipboard(
     }
 
     // Write temp paths to the OS clipboard
-    let paths_for_clipboard = temp_paths.clone();
     tokio::task::spawn_blocking(move || {
-        crate::clipboard::copy_to_clipboard(&paths_for_clipboard, is_cut)
+        crate::clipboard::put_files_on_clipboard(entries, is_cut)
     })
     .await
     .map_err(|e| format!("Task join error: {e}"))??;
 
-    Ok(temp_paths)
+    Ok(())
 }
 
 #[cfg(test)]

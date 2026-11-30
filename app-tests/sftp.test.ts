@@ -7,7 +7,9 @@ import os from 'node:os';
 import path from 'node:path';
 import { isDeepStrictEqual, promisify } from 'node:util';
 import { afterAll, beforeAll, expect, test } from 'vitest';
+import { type Browser } from 'webdriverio';
 import {
+  commandOrControl,
   fileRow,
   freePort,
   openFolder,
@@ -31,6 +33,25 @@ let fingerprint: string;
 let served: string;
 
 const username = os.userInfo().username;
+
+async function waitForCut(browser: Browser, item: string) {
+  await browser.waitUntil(
+    async () => {
+      const contents = (await runCommand(browser, 'clipboard_get_contents')) as {
+        isCut?: boolean;
+        cutItems?: { path: string }[];
+      };
+      return (
+        contents?.isCut === true &&
+        isDeepStrictEqual(
+          contents.cutItems?.map((entry) => entry.path),
+          [item]
+        )
+      );
+    },
+    { timeout: 10_000, timeoutMsg: `the clipboard never held a cut of ${item}` }
+  );
+}
 
 async function sshdLogText(): Promise<string> {
   if (dir === undefined) return '';
@@ -296,27 +317,39 @@ test(
     await fs.writeFile(path.join(served, 'one', '.env'), 'one\n');
     await fs.writeFile(path.join(served, 'two', '.env'), 'two\n');
     await fs.writeFile(path.join(served, 'one', 'notes: draft.txt'), 'draft\n');
-    const clipboardCopies = (await runCommand(browser, 'download_and_copy_to_clipboard', {
+    await runCommand(browser, 'download_and_copy_to_clipboard', {
       paths: [`${remote}/one/.env`, `${remote}/two/.env`, `${remote}/one/notes: draft.txt`],
       isCut: false,
-    })) as string[];
+    });
+    // A paste reads the OS clipboard, so the copies must be there under their own names.
+    let clipboardCopies: string[] = [];
+    await browser.waitUntil(
+      async () => {
+        const contents = (await runCommand(browser, 'clipboard_get_contents')) as {
+          hasFiles?: boolean;
+          hasImage?: boolean;
+          filePaths?: string[];
+          isCut?: boolean;
+          cutItems?: unknown[];
+        };
+        if (contents?.filePaths?.length !== 3) return false;
+        clipboardCopies = contents.filePaths;
+        return isDeepStrictEqual(contents, {
+          hasFiles: true,
+          hasImage: false,
+          filePaths: clipboardCopies,
+          isCut: false,
+          cutItems: [],
+        });
+      },
+      { timeout: 10_000, timeoutMsg: 'the copies never reached the clipboard' }
+    );
     expect(clipboardCopies.map((file) => path.basename(file))).toEqual([
       '.env',
       '.env',
       'notes: draft.txt',
     ]);
     expect(clipboardCopies[0]).not.toBe(clipboardCopies[1]);
-    // A paste reads the OS clipboard, so the copies must be there under their own names.
-    await browser.waitUntil(
-      async () =>
-        isDeepStrictEqual(await runCommand(browser, 'clipboard_get_contents'), {
-          hasFiles: true,
-          hasImage: false,
-          filePaths: clipboardCopies,
-          isCut: false,
-        }),
-      { timeout: 10_000, timeoutMsg: 'the copies never reached the clipboard' }
-    );
     expect(await fs.readFile(clipboardCopies[0], 'utf8')).toBe('one\n');
     expect(await fs.readFile(clipboardCopies[1], 'utf8')).toBe('two\n');
     expect(await fs.readFile(clipboardCopies[2], 'utf8')).toBe('draft\n');
@@ -409,6 +442,149 @@ test(
     expect(notSaved).toContain(
       `[SFTP_NO_CREDENTIALS] No credentials stored for server: 127.0.0.1:${port}`
     );
+  }
+);
+
+// A cut on Linux pastes as a copy until #653.
+test.skipIf(process.platform === 'linux')(
+  'a file cut on an SFTP server in one window moves when another window pastes it',
+  { timeout: 60_000 },
+  async () => {
+    const { browser, files } = app!;
+    const server = {
+      hostname: '127.0.0.1',
+      port,
+      username,
+      authMethod: 'key',
+    };
+    const remote = `sftp://${username}@127.0.0.1:${port}${served}`;
+    await runCommand(browser, 'add_sftp_server', {
+      ...server,
+      password: 'marlin test passphrase',
+      keyPath: path.join(dir!, 'client_key'),
+    });
+    let newHandle = '';
+    try {
+      await fs.writeFile(path.join(served, 'moving.txt'), 'moving\n');
+      await fs.writeFile(path.join(served, 'changed.txt'), 'before\n');
+      // A cut within the second of the write is racy, so both times are one minute in the past.
+      const past = new Date(Date.now() - 60_000);
+      await fs.utimes(path.join(served, 'moving.txt'), past, past);
+      await fs.utimes(path.join(served, 'changed.txt'), past, past);
+
+      // A remote folder never reports a watch, so this types the address instead of openFolder.
+      const pathInput = browser.$('[data-testid="path-input"]');
+      await pathInput.click();
+      await pathInput.setValue(remote);
+      await browser.keys('Enter');
+      await fileRow(browser, 'moving.txt').waitForExist({
+        timeout: 10_000,
+        timeoutMsg: 'moving.txt never appeared',
+      });
+      await fileRow(browser, 'moving.txt').click();
+      await browser.keys([commandOrControl, 'x']);
+      await waitForCut(browser, `${remote}/moving.txt`);
+
+      const dest = path.join(files, 'dest');
+      await fs.mkdir(dest);
+      await fs.writeFile(path.join(dest, 'here.txt'), '');
+      const before = await browser.getWindowHandles();
+      await runCommand(browser, 'new_window', { path: dest });
+      await browser.waitUntil(
+        async () => {
+          const added = (await browser.getWindowHandles()).filter(
+            (handle) => !before.includes(handle)
+          );
+          if (added.length !== 1) return false;
+          newHandle = added[0];
+          return true;
+        },
+        { timeout: 10_000, timeoutMsg: 'the second window never opened' }
+      );
+      await browser.switchWindow(newHandle);
+      await fileRow(browser, 'here.txt').waitForExist({
+        timeout: 10_000,
+        timeoutMsg: 'here.txt never appeared',
+      });
+      await browser.keys([commandOrControl, 'v']);
+
+      const moved = path.join(dest, 'moving.txt');
+      await browser.waitUntil(
+        async () =>
+          fs.readFile(moved, 'utf8').then(
+            (text) => text === 'moving\n',
+            () => false
+          ),
+        { timeout: 10_000, timeoutMsg: 'the paste never wrote moving.txt' }
+      );
+      await browser.waitUntil(
+        async () =>
+          fs.access(path.join(served, 'moving.txt')).then(
+            () => false,
+            () => true
+          ),
+        { timeout: 10_000, timeoutMsg: 'the original stayed on the server' }
+      );
+      // The paste clears the clipboard after it deletes the original.
+      await browser.waitUntil(
+        async () =>
+          isDeepStrictEqual(await runCommand(browser, 'clipboard_get_contents'), {
+            hasFiles: false,
+            hasImage: false,
+            filePaths: [],
+            isCut: false,
+            cutItems: [],
+          }),
+        { timeout: 10_000, timeoutMsg: 'the cut stayed on the clipboard after the paste' }
+      );
+
+      await browser.switchWindow('main');
+      await browser.waitUntil(async () => !(await rowNames(browser)).includes('moving.txt'), {
+        timeout: 10_000,
+        timeoutMsg: 'the first window still lists moving.txt',
+      });
+
+      await fileRow(browser, 'changed.txt').waitForExist({
+        timeout: 10_000,
+        timeoutMsg: 'changed.txt never appeared',
+      });
+      await fileRow(browser, 'changed.txt').click();
+      await browser.keys([commandOrControl, 'x']);
+      await waitForCut(browser, `${remote}/changed.txt`);
+      await fs.writeFile(path.join(served, 'changed.txt'), 'after the cut\n');
+      await browser.switchWindow(newHandle);
+      await browser.keys([commandOrControl, 'v']);
+      const changedCopy = path.join(dest, 'changed.txt');
+      await browser.waitUntil(
+        async () =>
+          fs.readFile(changedCopy, 'utf8').then(
+            (text) => text === 'before\n',
+            () => false
+          ),
+        { timeout: 10_000, timeoutMsg: 'the paste never wrote changed.txt' }
+      );
+      await browser.waitUntil(
+        async () => {
+          const text = await browser.execute(() => document.body.innerText);
+          return String(text).includes('changed after it was cut');
+        },
+        {
+          timeout: 10_000,
+          timeoutMsg: 'the paste did not say the file changed after it was cut',
+        }
+      );
+      expect(await fs.readFile(path.join(served, 'changed.txt'), 'utf8')).toBe('after the cut\n');
+    } finally {
+      if (newHandle && (await browser.getWindowHandles()).includes(newHandle)) {
+        await browser.switchWindow(newHandle);
+        await browser.closeWindow();
+      }
+      await browser.switchWindow('main');
+      await runCommand(browser, 'remove_sftp_server', {
+        hostname: '127.0.0.1',
+        port,
+      });
+    }
   }
 );
 

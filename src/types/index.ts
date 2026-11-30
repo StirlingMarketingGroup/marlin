@@ -326,11 +326,29 @@ export interface SftpConnectInitPayload {
 }
 
 // Clipboard Types
+
+// A remote item's size and modified time (RFC 3339), read just before its copy was downloaded.
+export interface Stamp {
+  size: number;
+  modified: string;
+  // The stamp cannot vouch for the item, so the paste keeps it.
+  racy?: boolean;
+}
+
+// One item of Marlin's cut: its address, and for a remote item its stamp.
+export interface CutItem {
+  path: string;
+  stamp?: Stamp;
+}
+
 export interface ClipboardInfo {
   hasFiles: boolean;
   hasImage: boolean;
   filePaths: string[];
   isCut: boolean;
+  // The items of Marlin's own cut while the clipboard still holds it: a remote item's address for
+  // its temp copy, or a local item itself. A remote item carries its stamp. Empty otherwise.
+  cutItems: CutItem[];
 }
 
 export interface PasteResult {

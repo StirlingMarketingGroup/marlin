@@ -382,7 +382,12 @@ pub fn resolve_location(input: LocationInput) -> Result<(ProviderRef, Location),
 
 /// The path for a temp copy of the file `name`: `<temp dir>/<area>/<key>/<name>`. Makes the folder.
 /// The key keeps two files with one name apart, so the copy keeps the exact name, and a paste, an open, or a drag out shows it.
+/// Its `area` starts with `marlin-`, so `is_temp_copy` knows the copy.
 pub fn temp_copy_path(area: &str, key: &str, name: &str) -> Result<PathBuf, String> {
+    debug_assert!(
+        area.starts_with("marlin-"),
+        "a temp copy area starts with marlin-: {area}"
+    );
     // The key is one folder name: a hash, or an ID that came from the frontend.
     let mut parts = Path::new(key).components();
     if !matches!(
@@ -444,6 +449,19 @@ pub fn temp_copy_path(area: &str, key: &str, name: &str) -> Result<PathBuf, Stri
         .create(&folder)
         .map_err(|e| format!("Failed to create temp directory: {}", e))?;
     Ok(folder.join(name))
+}
+
+/// Whether `path` is a temp copy that `temp_copy_path` made: `<temp dir>/marlin-<area>/<key>/<name>`.
+pub fn is_temp_copy(path: &Path) -> bool {
+    let Ok(rest) = path.strip_prefix(std::env::temp_dir()) else {
+        return false;
+    };
+    let parts: Vec<Component> = rest.components().collect();
+    matches!(
+        parts.as_slice(),
+        [Component::Normal(area), Component::Normal(_), Component::Normal(_)]
+            if area.to_str().is_some_and(|area| area.starts_with("marlin-"))
+    )
 }
 
 /// Delete a temp copy that has a folder of its own, and that folder.
@@ -722,5 +740,22 @@ mod tests {
             assert_eq!(file_name(&path), expected, "{raw}");
         }
         let _ = std::fs::remove_dir_all(std::env::temp_dir().join(AREA).join(&key));
+    }
+
+    #[test]
+    fn a_path_temp_copy_path_made_is_a_temp_copy() {
+        let key = uuid::Uuid::new_v4().to_string();
+        let path = temp_copy_path(AREA, &key, "notes.txt").unwrap();
+        assert!(is_temp_copy(&path));
+        assert!(!is_temp_copy(&std::env::temp_dir().join("notes.txt")));
+        assert!(!is_temp_copy(
+            &std::env::temp_dir()
+                .join("other-downloads")
+                .join(&key)
+                .join("notes.txt")
+        ));
+        assert!(!is_temp_copy(&path.join("inside")));
+        assert!(!is_temp_copy(Path::new("/outside/notes.txt")));
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
     }
 }

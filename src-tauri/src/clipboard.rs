@@ -5,8 +5,10 @@
 //! - Windows: Uses CF_HDROP with Preferred DropEffect for cut/copy intent
 //! - Linux: Uses x-special/gnome-copied-files format
 
+use chrono::{DateTime, SubsecRound, Utc};
 use serde::{Deserialize, Serialize};
 use std::path::Path;
+use std::sync::{Mutex, PoisonError};
 
 use crate::fs_utils::allocate_unique_path;
 
@@ -20,6 +22,66 @@ pub struct ClipboardInfo {
     /// Whether the clipboard contains a "cut" operation (move intent)
     pub is_cut: bool,
 }
+
+/// The clipboard as `clipboard_get_contents` reports it: what the OS clipboard holds, and what
+/// Marlin knows of it.
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ClipboardContents {
+    #[serde(flatten)]
+    pub info: ClipboardInfo,
+    /// The items of Marlin's own cut, while the clipboard still holds that cut. Empty otherwise.
+    pub cut_items: Vec<CutItem>,
+}
+
+/// A remote item's size and modified time, read just before its copy was downloaded.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Stamp {
+    pub size: u64,
+    pub modified: DateTime<Utc>,
+    /// The item's modified time falls in or after the second its copy began downloading. Such a
+    /// stamp cannot vouch that the item is unchanged, so a paste keeps the item.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub racy: bool,
+}
+
+impl Stamp {
+    /// The stamp of an item read when its download began at `started`. A server keeps whole
+    /// seconds, so a change within that second can keep both the size and the time.
+    pub fn new(size: u64, modified: DateTime<Utc>, started: DateTime<Utc>) -> Self {
+        Self {
+            size,
+            modified,
+            racy: modified >= started.trunc_subsecs(0),
+        }
+    }
+
+    /// Whether an item with this size and modified time is the one the stamp was taken of.
+    pub fn matches(&self, size: u64, modified: DateTime<Utc>) -> bool {
+        !self.racy && self.size == size && self.modified == modified
+    }
+}
+
+/// One item of Marlin's cut, as `clipboard_get_contents` reports it: its address, and for a remote
+/// item its stamp. A paste hands the stamp back to `delete_cut_original`.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CutItem {
+    pub path: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub stamp: Option<Stamp>,
+}
+
+/// One path Marlin wrote to the clipboard, and the item it stands for. A remote item is written as
+/// a local temp copy, so the two differ.
+pub struct Written {
+    pub path: String,
+    pub item: CutItem,
+}
+
+/// One for the whole app, so a paste in any window finds the items of a cut made in another.
+static CUT: Mutex<Option<Vec<Written>>> = Mutex::new(None);
 
 /// Result of a paste operation
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -845,6 +907,39 @@ pub fn clear_clipboard() -> Result<(), String> {
     Err("Clipboard not supported on this platform".into())
 }
 
+/// Writes the entries' paths to the OS clipboard, then keeps the entries when this is a cut. A copy
+/// leaves no record.
+pub fn put_files_on_clipboard(entries: Vec<Written>, is_cut: bool) -> Result<(), String> {
+    let mut cut = CUT.lock().unwrap_or_else(PoisonError::into_inner);
+    let paths: Vec<String> = entries.iter().map(|entry| entry.path.clone()).collect();
+    copy_to_clipboard(&paths, is_cut)?;
+    *cut = is_cut.then_some(entries);
+    Ok(())
+}
+
+/// The clipboard as Marlin reports it. Marlin's cut names its items while the clipboard still holds
+/// that cut, and each remote item's stamp. A cut of temp copies whose items Marlin does not know,
+/// as after a restart, reads as a copy: Marlin cannot delete originals it does not know, so moving
+/// their stand-ins would only look like a move.
+fn contents(cut: Option<&[Written]>, mut info: ClipboardInfo) -> ClipboardContents {
+    let own = cut.filter(|entries| {
+        info.is_cut && entries.iter().map(|entry| &entry.path).eq(&info.file_paths)
+    });
+    if own.is_none()
+        && info.is_cut
+        && info
+            .file_paths
+            .iter()
+            .any(|path| crate::locations::is_temp_copy(Path::new(path)))
+    {
+        info.is_cut = false;
+    }
+    let cut_items = own
+        .map(|entries| entries.iter().map(|entry| entry.item.clone()).collect())
+        .unwrap_or_default();
+    ClipboardContents { info, cut_items }
+}
+
 /// Get image data from clipboard as PNG bytes
 #[cfg(target_os = "macos")]
 pub fn get_clipboard_image() -> Result<Vec<u8>, String> {
@@ -909,25 +1004,45 @@ pub fn paste_image(destination: &str, filename: Option<&str>) -> Result<PasteIma
 /// Copy file paths to the system clipboard
 #[tauri::command]
 pub async fn clipboard_copy_files(paths: Vec<String>, is_cut: bool) -> Result<(), String> {
-    tokio::task::spawn_blocking(move || copy_to_clipboard(&paths, is_cut))
-        .await
-        .map_err(|e| format!("Task failed: {}", e))?
+    tokio::task::spawn_blocking(move || {
+        let entries = paths
+            .into_iter()
+            .map(|p| Written {
+                path: p.clone(),
+                item: CutItem { path: p, stamp: None },
+            })
+            .collect();
+        put_files_on_clipboard(entries, is_cut)
+    })
+    .await
+    .map_err(|e| format!("Task failed: {}", e))?
 }
 
 /// Get clipboard contents information
 #[tauri::command]
-pub async fn clipboard_get_contents() -> Result<ClipboardInfo, String> {
-    tokio::task::spawn_blocking(get_clipboard_contents)
-        .await
-        .map_err(|e| format!("Task failed: {}", e))?
+pub async fn clipboard_get_contents() -> Result<ClipboardContents, String> {
+    tokio::task::spawn_blocking(|| {
+        // Read under the lock, so a write cannot land between the read and the record it is
+        // checked against.
+        let cut = CUT.lock().unwrap_or_else(PoisonError::into_inner);
+        let info = get_clipboard_contents()?;
+        Ok(contents(cut.as_deref(), info))
+    })
+    .await
+    .map_err(|e| format!("Task failed: {}", e))?
 }
 
 /// Clear the system clipboard
 #[tauri::command]
 pub async fn clipboard_clear() -> Result<(), String> {
-    tokio::task::spawn_blocking(clear_clipboard)
-        .await
-        .map_err(|e| format!("Task failed: {}", e))?
+    tokio::task::spawn_blocking(|| {
+        let mut cut = CUT.lock().unwrap_or_else(PoisonError::into_inner);
+        clear_clipboard()?;
+        *cut = None;
+        Ok(())
+    })
+    .await
+    .map_err(|e| format!("Task failed: {}", e))?
 }
 
 /// Paste an image from clipboard to destination
@@ -939,4 +1054,297 @@ pub async fn clipboard_paste_image(
     tokio::task::spawn_blocking(move || paste_image(&destination, filename.as_deref()))
         .await
         .map_err(|e| format!("Task failed: {}", e))?
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{contents, ClipboardContents, ClipboardInfo, CutItem, Stamp, Written};
+    use chrono::{DateTime, Utc};
+
+    fn temp_copies(names: &[&str]) -> Vec<String> {
+        names
+            .iter()
+            .map(|name| {
+                std::env::temp_dir()
+                    .join("marlin-test-clipboard")
+                    .join("key")
+                    .join(name)
+                    .to_string_lossy()
+                    .into_owned()
+            })
+            .collect()
+    }
+
+    fn info(file_paths: &[&str], is_cut: bool) -> ClipboardInfo {
+        ClipboardInfo {
+            has_files: !file_paths.is_empty(),
+            has_image: false,
+            file_paths: file_paths.iter().map(|path| (*path).to_string()).collect(),
+            is_cut,
+        }
+    }
+
+    fn item(path: &str) -> CutItem {
+        CutItem {
+            path: path.to_string(),
+            stamp: None,
+        }
+    }
+
+    fn entry(path: &str, item_path: &str) -> Written {
+        Written {
+            path: path.to_string(),
+            item: item(item_path),
+        }
+    }
+
+    fn remote_cut() -> Vec<Written> {
+        vec![entry(
+            "/tmp/marlin-sftp-downloads/1/a.txt",
+            "sftp://host/dir/a.txt",
+        )]
+    }
+
+    fn stamped(path: &str, item_path: &str, stamp: Stamp) -> Written {
+        Written {
+            path: path.to_string(),
+            item: CutItem {
+                path: item_path.to_string(),
+                stamp: Some(stamp),
+            },
+        }
+    }
+
+    #[test]
+    fn a_cut_whose_paths_the_clipboard_holds_returns_its_items() {
+        let cut = remote_cut();
+        let info = info(&["/tmp/marlin-sftp-downloads/1/a.txt"], true);
+
+        assert_eq!(
+            contents(Some(&cut), info).cut_items,
+            vec![item("sftp://host/dir/a.txt")]
+        );
+    }
+
+    #[test]
+    fn a_cut_whose_paths_the_clipboard_holds_as_a_copy_returns_no_items() {
+        let cut = remote_cut();
+        let info = info(&["/tmp/marlin-sftp-downloads/1/a.txt"], false);
+
+        assert!(contents(Some(&cut), info).cut_items.is_empty());
+    }
+
+    #[test]
+    fn other_paths_on_the_clipboard_return_nothing() {
+        let cut = remote_cut();
+        let info = info(&["/home/me/b.txt"], true);
+
+        assert!(contents(Some(&cut), info).cut_items.is_empty());
+    }
+
+    #[test]
+    fn the_same_paths_in_another_order_return_nothing() {
+        let cut = vec![entry("/tmp/a.txt", "/tmp/a.txt"), entry("/tmp/b.txt", "/tmp/b.txt")];
+        let info = info(&["/tmp/b.txt", "/tmp/a.txt"], true);
+
+        assert!(contents(Some(&cut), info).cut_items.is_empty());
+    }
+
+    #[test]
+    fn no_record_returns_nothing() {
+        let info = info(&["/tmp/marlin-sftp-downloads/1/a.txt"], true);
+
+        assert!(contents(None, info).cut_items.is_empty());
+    }
+
+    #[test]
+    fn a_cut_of_temp_copies_with_no_record_reads_as_a_copy() {
+        let paths = temp_copies(&["a.txt", "b.txt"]);
+        let got = contents(None, info(&[paths[0].as_str(), paths[1].as_str()], true));
+
+        assert!(!got.info.is_cut);
+        assert!(got.cut_items.is_empty());
+        assert_eq!(got.info.file_paths, paths);
+    }
+
+    #[test]
+    fn a_cut_of_temp_copies_whose_record_matches_stays_a_cut() {
+        let paths = temp_copies(&["a.txt"]);
+        let cut = vec![entry(&paths[0], "sftp://host/dir/a.txt")];
+        let got = contents(Some(&cut), info(&[paths[0].as_str()], true));
+
+        assert!(got.info.is_cut);
+        assert_eq!(got.cut_items, vec![item("sftp://host/dir/a.txt")]);
+    }
+
+    #[test]
+    fn a_cut_of_temp_copies_with_a_record_of_other_paths_reads_as_a_copy() {
+        let paths = temp_copies(&["a.txt"]);
+        let cut = vec![entry("/home/me/other.txt", "sftp://host/other.txt")];
+        let got = contents(Some(&cut), info(&[paths[0].as_str()], true));
+
+        assert!(!got.info.is_cut);
+        assert!(got.cut_items.is_empty());
+    }
+
+    #[test]
+    fn a_cut_of_local_files_with_no_record_stays_a_cut() {
+        let got = contents(None, info(&["/home/me/a.txt"], true));
+
+        assert!(got.info.is_cut);
+        assert!(got.cut_items.is_empty());
+    }
+
+    #[test]
+    fn a_copy_stays_a_copy() {
+        let paths = temp_copies(&["a.txt"]);
+        let got = contents(None, info(&[paths[0].as_str()], false));
+
+        assert!(!got.info.is_cut);
+        assert!(got.cut_items.is_empty());
+    }
+
+    #[test]
+    fn clipboard_contents_serializes_flat() {
+        let contents = ClipboardContents {
+            info: info(&["/home/me/a.txt"], true),
+            cut_items: vec![item("/home/me/a.txt")],
+        };
+
+        let value = serde_json::to_value(&contents).unwrap();
+        assert!(value["cutItems"][0].get("stamp").is_none());
+        assert_eq!(
+            value,
+            serde_json::json!({
+                "hasFiles": true,
+                "hasImage": false,
+                "filePaths": ["/home/me/a.txt"],
+                "isCut": true,
+                "cutItems": [{ "path": "/home/me/a.txt" }]
+            })
+        );
+    }
+
+    #[test]
+    fn a_matching_remote_cut_reports_its_stamp() {
+        let modified = DateTime::parse_from_rfc3339("2026-01-01T00:00:00Z")
+            .unwrap()
+            .with_timezone(&Utc);
+        let cut = vec![stamped(
+            "/tmp/marlin-sftp-downloads/1/a.txt",
+            "sftp://host/dir/a.txt",
+            Stamp { size: 7, modified, racy: false },
+        )];
+        let got = contents(
+            Some(&cut),
+            info(&["/tmp/marlin-sftp-downloads/1/a.txt"], true),
+        );
+
+        assert_eq!(
+            got.cut_items,
+            vec![CutItem {
+                path: "sftp://host/dir/a.txt".to_string(),
+                stamp: Some(Stamp { size: 7, modified, racy: false }),
+            }]
+        );
+    }
+
+    #[test]
+    fn a_cut_that_does_not_match_reports_no_stamps() {
+        let modified = DateTime::parse_from_rfc3339("2026-01-01T00:00:00Z")
+            .unwrap()
+            .with_timezone(&Utc);
+        let cut = vec![stamped(
+            "/tmp/marlin-sftp-downloads/1/a.txt",
+            "sftp://host/dir/a.txt",
+            Stamp { size: 7, modified, racy: false },
+        )];
+        let got = contents(Some(&cut), info(&["/home/me/b.txt"], true));
+
+        assert!(got.cut_items.is_empty());
+    }
+
+    #[test]
+    fn a_remote_item_serializes_its_stamp() {
+        let modified = DateTime::parse_from_rfc3339("2026-01-01T00:00:00Z")
+            .unwrap()
+            .with_timezone(&Utc);
+        let contents = ClipboardContents {
+            info: info(&["/tmp/marlin-sftp-downloads/1/a.txt"], true),
+            cut_items: vec![CutItem {
+                path: "sftp://host/dir/a.txt".to_string(),
+                stamp: Some(Stamp { size: 7, modified, racy: false }),
+            }],
+        };
+        let time = serde_json::to_value(modified).unwrap();
+
+        assert_eq!(
+            serde_json::to_value(&contents).unwrap(),
+            serde_json::json!({
+                "hasFiles": true,
+                "hasImage": false,
+                "filePaths": ["/tmp/marlin-sftp-downloads/1/a.txt"],
+                "isCut": true,
+                "cutItems": [{
+                    "path": "sftp://host/dir/a.txt",
+                    "stamp": { "size": 7, "modified": time }
+                }]
+            })
+        );
+    }
+
+    fn at(rfc3339: &str) -> DateTime<Utc> {
+        DateTime::parse_from_rfc3339(rfc3339)
+            .unwrap()
+            .with_timezone(&Utc)
+    }
+
+    #[test]
+    fn a_modified_time_one_second_before_the_downloads_second_is_not_racy() {
+        let started = at("2026-01-01T00:00:00.500Z");
+        let modified = at("2025-12-31T23:59:59Z");
+
+        assert!(!Stamp::new(7, modified, started).racy);
+    }
+
+    #[test]
+    fn a_modified_time_in_the_downloads_second_is_racy() {
+        let started = at("2026-01-01T00:00:00.500Z");
+        let later = at("2026-01-01T00:00:00.750Z");
+        let earlier = at("2026-01-01T00:00:00.100Z");
+
+        assert!(Stamp::new(7, later, started).racy);
+        assert!(Stamp::new(7, earlier, started).racy);
+    }
+
+    #[test]
+    fn a_modified_time_after_the_downloads_second_is_racy() {
+        let started = at("2026-01-01T00:00:00.500Z");
+        let modified = at("2026-01-01T00:00:01Z");
+
+        assert!(Stamp::new(7, modified, started).racy);
+    }
+
+    #[test]
+    fn matches_accepts_the_same_size_and_time_only_when_the_stamp_is_not_racy() {
+        let started = at("2026-01-01T00:00:00.500Z");
+        let modified = at("2025-12-31T23:59:59Z");
+        let stamp = Stamp::new(7, modified, started);
+        let racy = Stamp::new(7, at("2026-01-01T00:00:00.750Z"), started);
+
+        assert!(stamp.matches(7, modified));
+        assert!(!stamp.matches(8, modified));
+        assert!(!stamp.matches(7, at("2026-01-01T00:00:00Z")));
+        assert!(!racy.matches(7, at("2026-01-01T00:00:00.750Z")));
+    }
+
+    #[test]
+    fn a_stamp_writes_racy_only_when_it_is_racy() {
+        let started = at("2026-01-01T00:00:00.500Z");
+        let calm = Stamp::new(7, at("2025-12-31T23:59:59Z"), started);
+        let racy = Stamp::new(7, started, started);
+
+        assert!(serde_json::to_value(calm).unwrap().get("racy").is_none());
+        assert_eq!(serde_json::to_value(racy).unwrap()["racy"].as_bool(), Some(true));
+    }
 }

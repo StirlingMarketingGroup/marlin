@@ -248,21 +248,6 @@ type FolderRead =
 // its place (see openFolderInstead).
 type PendingReveal = { paths: string[] } | { name: string };
 
-// Whether the OS clipboard still holds the cut Marlin wrote. A remote cut puts temp copies on
-// the clipboard (`clipboardTempPaths`), and a local cut puts the files themselves.
-const holdsOwnCut = (
-  state: Pick<AppState, 'clipboardMode' | 'clipboardPaths' | 'clipboardTempPaths'>,
-  clipboardInfo: ClipboardInfo
-): boolean => {
-  if (state.clipboardMode !== 'cut' || !clipboardInfo.hasFiles) return false;
-  const written =
-    state.clipboardTempPaths.length > 0 ? state.clipboardTempPaths : state.clipboardPaths;
-  return (
-    written.length === clipboardInfo.filePaths.length &&
-    written.every((path, i) => path === clipboardInfo.filePaths[i])
-  );
-};
-
 /** Why a delete in place is asked: the user chose Delete Permanently, or Move to Trash could not use the Trash. */
 type DeleteReason = 'chosen' | NoTrash;
 
@@ -346,10 +331,7 @@ interface AppState {
   sftpServers: SftpServerInfo[];
 
   // Clipboard state
-  clipboardMode: 'copy' | 'cut' | null;
-  clipboardPaths: string[];
-  clipboardPathsSet: Set<string>; // O(1) lookup for cut state rendering
-  clipboardTempPaths: string[]; // temp local paths written to OS clipboard for remote files
+  cutPaths: Set<string>; // The items this window shows as cut: its own cut, while the clipboard holds it.
   canPasteFiles: boolean;
   canPasteImage: boolean;
 
@@ -460,7 +442,6 @@ interface AppState {
   putSelectionOnClipboard: (mode: 'copy' | 'cut') => Promise<void>;
   pasteFiles: () => Promise<void>;
   syncClipboardState: () => Promise<void>;
-  clearClipboardState: () => void;
   // Rename UX
   justCreatedPath?: string;
   renameTargetPath?: string;
@@ -686,10 +667,7 @@ export const useAppStore = create<AppState>((set, get) => ({
   sftpServers: [],
 
   // Clipboard initial state
-  clipboardMode: null,
-  clipboardPaths: [],
-  clipboardPathsSet: new Set<string>(),
-  clipboardTempPaths: [],
+  cutPaths: new Set<string>(),
   canPasteFiles: false,
   canPasteImage: false,
 
@@ -2425,28 +2403,22 @@ export const useAppStore = create<AppState>((set, get) => ({
 
     let downloadToastId: string | undefined;
     try {
-      let tempPaths: string[] = [];
       if (isRemote) {
         // Download remote files to temp, then write the temp paths to the OS clipboard
         downloadToastId = useToastStore.getState().addToast({
           type: 'info',
           message: 'Downloading files to clipboard\u2026',
-          duration: 30000,
+          duration: 0,
         });
-        tempPaths = await invoke<string[]>('download_and_copy_to_clipboard', { paths, isCut });
+        await invoke('download_and_copy_to_clipboard', { paths, isCut });
         useToastStore.getState().removeToast(downloadToastId);
       } else {
         await invoke('clipboard_copy_files', { paths, isCut });
       }
 
-      // The original paths mark a cut in the view and name the remote originals a cut paste
-      // deletes. The temp paths tell whether the OS clipboard still holds this copy or cut.
-      set({
-        clipboardMode: mode,
-        clipboardPaths: paths,
-        clipboardPathsSet: new Set(paths),
-        clipboardTempPaths: tempPaths,
-      });
+      // The items this window shows as cut. A copy leaves none. The backend keeps what a temp copy
+      // stands for, so a paste in any window finds a remote cut's originals.
+      set({ cutPaths: isCut ? new Set(paths) : new Set<string>() });
 
       const count = items.length;
       useToastStore.getState().addToast({
@@ -2472,7 +2444,7 @@ export const useAppStore = create<AppState>((set, get) => ({
     const toastStore = useToastStore.getState();
     const destinationIsRemote = currentPath.includes('://');
 
-    // Helper to notify other windows when cut+paste completes
+    // Tells every window, this one included, which items a cut-paste moved.
     const emitCutComplete = (movedPaths: string[]) => {
       emit('clipboard:cut_complete', { movedPaths }).catch((err) => {
         console.warn('Failed to emit clipboard:cut_complete:', err);
@@ -2545,6 +2517,9 @@ export const useAppStore = create<AppState>((set, get) => ({
             messageText += ` (${skippedCount} skipped)`;
           }
           toastStore.addToast({ type: 'success', message: messageText, duration: 4000 });
+          if (result.errorMessage) {
+            toastStore.addToast({ type: 'error', message: result.errorMessage });
+          }
         }
         return;
       }
@@ -2617,24 +2592,30 @@ export const useAppStore = create<AppState>((set, get) => ({
 
     const isCut = clipboardInfo.isCut;
     const sourcePaths = clipboardInfo.filePaths.slice();
-    // A cut of remote files puts local temp copies on the OS clipboard, and the paste deletes the
-    // remote originals. They are Marlin's to delete only while the OS clipboard holds that cut:
-    // after a copy in Marlin, or a cut in another app, they are not.
-    const clipboardState = get();
-    const remoteOriginals =
-      isCut && holdsOwnCut(clipboardState, clipboardInfo)
-        ? clipboardState.clipboardPaths.filter((p) => /^[a-zA-Z][a-zA-Z0-9+.-]*:\/\//.test(p))
-        : [];
-    const isRemoteCut = remoteOriginals.length > 0;
+    // What this paste moves: the items of Marlin's cut (a remote item's address, not its temp copy),
+    // or, for another app's cut, the sources themselves.
+    const movedItems =
+      clipboardInfo.cutItems.length > 0
+        ? clipboardInfo.cutItems.map((item) => item.path)
+        : sourcePaths;
+    // A remote original is an item of Marlin's cut with a stamp, and the paste deletes it itself
+    // once every item pasted, only while it is unchanged.
+    const remoteOriginals = clipboardInfo.cutItems.filter((item) => item.stamp);
+    // What this paste does. A remote move copies the temp copies, then deletes the originals itself.
+    const kind: 'copy' | 'move' | 'remoteMove' = !isCut
+      ? 'copy'
+      : remoteOriginals.length > 0
+        ? 'remoteMove'
+        : 'move';
 
     try {
       const task = invoke<PasteResult>('paste_items_to_location', {
         destination: currentPath,
         sourcePaths,
-        isCut,
+        isCut: kind === 'move',
       });
       const result = await runWithClipboardProgress(task, {
-        operation: isCut ? 'Moving items' : 'Copying items',
+        operation: kind === 'copy' ? 'Copying items' : 'Moving items',
         destination: currentPath,
         totalItems: sourcePaths.length,
       });
@@ -2649,27 +2630,36 @@ export const useAppStore = create<AppState>((set, get) => ({
 
       // Delete the originals only when every item pasted, so a skipped item is never lost.
       const allPasted = result.pastedPaths.length === sourcePaths.length && !result.cancelled;
+      // Why each original that stays could not be deleted.
       const failedDeletes: string[] = [];
-      if (isCut && allPasted) {
-        for (const remotePath of remoteOriginals) {
-          try {
-            await invoke('delete_file', { path: remotePath });
-          } catch (err) {
-            console.warn(`Failed to delete remote original after cut: ${remotePath}`, err);
-            failedDeletes.push(remotePath);
+      if (kind === 'remoteMove' && allPasted) {
+        const removingToastId = toastStore.addToast({
+          type: 'info',
+          message: 'Removing the originals\u2026',
+          duration: 0,
+        });
+        try {
+          for (const original of remoteOriginals) {
+            try {
+              await invoke('delete_cut_original', { path: original.path, stamp: original.stamp });
+            } catch (err) {
+              console.warn(`Failed to delete remote original after cut: ${original.path}`, err);
+              failedDeletes.push(err instanceof Error ? err.message : String(err));
+            }
           }
+        } finally {
+          toastStore.removeToast(removingToastId);
         }
         if (failedDeletes.length > 0) {
           toastStore.addToast({
             type: 'error',
-            message: `Cut complete, but ${failedDeletes.length} source file${failedDeletes.length > 1 ? 's' : ''} could not be deleted.`,
+            message: `Cut complete, but ${failedDeletes.length} source file${failedDeletes.length > 1 ? 's' : ''} could not be deleted. ${failedDeletes[0]}`,
             duration: 6000,
           });
         }
-        get().clearClipboardState();
-        emitCutComplete(clipboardState.clipboardPaths);
-        // The moved items are no longer where the clipboard says, so a second paste would fail.
-        // Clear it, unless something else was copied while the paste ran.
+      }
+      if (kind !== 'copy' && allPasted) {
+        // A second paste of this cut would fail or copy again: a moved item has left its place, and a remote original is gone or was kept on purpose. Clear it, unless something else was copied while the paste ran.
         try {
           const after = await invoke<ClipboardInfo>('clipboard_get_contents');
           if (
@@ -2682,12 +2672,18 @@ export const useAppStore = create<AppState>((set, get) => ({
         } catch (error) {
           console.warn('Failed to clear the clipboard after a cut:', error);
         }
+        // This window, and every other one once the event reaches it, drops a cut look the clipboard
+        // no longer holds, so a cut made while this paste ran keeps its look. A window that lists a
+        // folder the moved items left lists it again.
+        await get().syncClipboardState();
+        emitCutComplete(movedItems);
       }
 
       // A remote cut has no undo: its sources are temp copies, and its originals may be deleted.
-      const undoInfo = isRemoteCut ? undefined : { sourcePaths };
+      const undoInfo = kind === 'remoteMove' ? undefined : { sourcePaths };
       // A remote cut moves only once its originals are deleted.
-      const moved = isCut && (!isRemoteCut || (allPasted && failedDeletes.length === 0));
+      const moved =
+        kind === 'move' || (kind === 'remoteMove' && allPasted && failedDeletes.length === 0);
       showPasteResultToast(result, moved, undoInfo);
       if (result.errorMessage) {
         console.warn('Paste error:', result.errorMessage);
@@ -2854,14 +2850,14 @@ export const useAppStore = create<AppState>((set, get) => ({
     try {
       const clipboardInfo = await invoke<ClipboardInfo>('clipboard_get_contents');
 
-      // If clipboard changed externally (user copied something else), clear cut state.
-      if (get().clipboardMode === 'cut' && !holdsOwnCut(get(), clipboardInfo)) {
-        set({
-          clipboardMode: null,
-          clipboardPaths: [],
-          clipboardPathsSet: new Set<string>(),
-          clipboardTempPaths: [],
-        });
+      // This window's cut keeps its look while cutItems names exactly those items.
+      const { cutPaths } = get();
+      const cutItemPaths = clipboardInfo.cutItems.map((item) => item.path);
+      if (
+        cutPaths.size > 0 &&
+        !(cutPaths.size === cutItemPaths.length && cutItemPaths.every((path) => cutPaths.has(path)))
+      ) {
+        set({ cutPaths: new Set<string>() });
       }
 
       set({
@@ -2875,15 +2871,6 @@ export const useAppStore = create<AppState>((set, get) => ({
         canPasteImage: false,
       });
     }
-  },
-
-  clearClipboardState: () => {
-    set({
-      clipboardMode: null,
-      clipboardPaths: [],
-      clipboardPathsSet: new Set<string>(),
-      clipboardTempPaths: [],
-    });
   },
 
   // Rename state
