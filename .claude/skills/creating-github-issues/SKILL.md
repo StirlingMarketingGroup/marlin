@@ -52,33 +52,26 @@ EOF
 )"
 ```
 
-### Step 3: Add Labels
+### Step 3: Set the Type and Add Labels
 
-Discover current labels and apply appropriate ones:
-
-```bash
-gh label list --limit 50
-```
-
-**Common label categories:**
-
-1. **Type** (pick one):
-   - `enhancement` - New feature or improvement
-   - `bug` - Something isn't working
-   - `documentation` - Documentation improvements
-   - `question` - Further information requested
-
-2. **Priority** (if applicable):
-   - `priority: critical` - Production broken, blocking issue
-   - `priority: high` - Important bug fix, urgent feature
-   - `priority: low` - Nice to have, can wait
-
-3. **Area** (if applicable):
-   - Labels indicating which part of the codebase is affected
+Every issue carries a native GitHub issue type: **Bug**, **Feature** or **Task**. The type is the only bug or feature signal. The org has no `bug` or `enhancement` label.
 
 ```bash
-gh issue edit <number> --add-label "enhancement"
+gh api -X PATCH repos/StirlingMarketingGroup/marlin/issues/<number> -f type=Feature
 ```
+
+Every repository in the org has the same labels. The StirlingMarketingGroup monorepo's labels are the set, and its `docs/github-workflow.md` says what each one means. Read the list and add the ones that fit:
+
+```bash
+gh label list --limit 100
+gh issue edit <number> --add-label "infra"
+```
+
+- `security` - the issue closes a way in: a hole that lets someone reach data, money, a credential or a system they should not.
+- `documentation` - the work is documentation.
+- `infra` - the work is CI, the release build, or setup.
+
+Priority is the org's native issue field, never a label.
 
 ### Step 4: Add to Project (if applicable)
 
@@ -135,5 +128,5 @@ gh issue edit <number> --add-project "Project Name"
 | Create issue without researching code first | Use Explore agent to find relevant files |
 | Generic issue description | Include specific file paths, line numbers, code snippets |
 | Missing acceptance criteria | Always include testable requirements |
-| No labels | Always add at least a type label |
+| No type | Always set the native issue type |
 | Vague title | Make titles specific and searchable |
