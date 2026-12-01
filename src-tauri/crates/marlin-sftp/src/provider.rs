@@ -19,7 +19,6 @@ use russh_sftp::client::RawSftpSession;
 use russh_sftp::extensions::{LIMITS, STATVFS};
 use russh_sftp::protocol::{FileAttributes, FileType, Handle, OpenFlags, Packet, StatusCode};
 use tokio::io::{AsyncRead, ReadBuf};
-use tokio::sync::OnceCell;
 use tokio_util::sync::CancellationToken;
 
 use crate::connect::{open_sftp_channel, ConnectError, SshHandler};
@@ -30,7 +29,7 @@ use crate::servers::{server_credentials, SignIn};
 /// The app downloads one file at a time per server, because some servers fail on parallel reads. The mount core's default of 16 is for Google Drive, and one read here already keeps [`IN_FLIGHT`] requests going. Nobody has measured how fast either number is.
 pub const MAX_CALLS: usize = 4;
 
-/// How many requests one call keeps going at once: the pieces of a read, or the link lookups of a listing.
+/// How many requests one call keeps going at once: the pieces of a read and the writes of an upload.
 const IN_FLIGHT: usize = 8;
 
 /// The piece a read asks for from a server without `limits@openssh.com`. Every server takes 32 KiB.
@@ -488,26 +487,27 @@ async fn open_handle(
     }))
 }
 
-/// The item a mount shows, or `None` for a kind it cannot show: a link, a FIFO, a socket, a device. A read of a FIFO would hang the server.
+/// The item a mount shows, or `None` for a kind it cannot show: a FIFO, a socket, a device. A read of a FIFO would hang the server.
 fn item_of(id: String, attrs: &FileAttributes) -> Option<Item> {
     // Not `is_dir()` or `is_regular()`: they test bits with `contains`, so a link reads as a regular file and a socket as a folder.
     let kind = match attrs.file_type() {
         FileType::Dir => Kind::Folder,
         FileType::File => Kind::File,
-        FileType::Symlink | FileType::Other => return None,
+        FileType::Symlink => Kind::Link,
+        FileType::Other => return None,
     };
     Some(Item {
         name: id.rsplit_once('/').map_or("", |(_, name)| name).to_string(),
         attributes: Attributes {
             kind,
             size: match kind {
-                Kind::File => attrs.size.unwrap_or(0),
+                Kind::File | Kind::Link => attrs.size.unwrap_or(0),
                 Kind::Folder => 0,
             },
             modified: UNIX_EPOCH + Duration::from_secs(attrs.mtime.unwrap_or(0).into()),
             revision: match kind {
                 Kind::File => Some(revision_of(attrs)),
-                Kind::Folder => None,
+                Kind::Folder | Kind::Link => None,
             },
             read_only: false,
         },
@@ -530,6 +530,29 @@ fn child(folder: &str, name: &str) -> String {
         "/" => format!("/{name}"),
         _ => format!("{folder}/{name}"),
     }
+}
+
+/// Resolves `target` against `folder` by the text of the path, so a `..` after a link in the target goes up from the link's name and can differ from the server's own walk. An absolute target starts with no names. An empty part and `.` are skipped. A `..` at the top stays at the top.
+fn resolve_link(folder: &str, target: &str) -> Vec<String> {
+    let mut names = if target.starts_with('/') {
+        Vec::new()
+    } else {
+        folder
+            .split('/')
+            .filter(|name| !name.is_empty())
+            .map(str::to_string)
+            .collect()
+    };
+    for part in target.split('/') {
+        match part {
+            "" | "." => {}
+            ".." => {
+                names.pop();
+            }
+            _ => names.push(part.to_string()),
+        }
+    }
+    names
 }
 
 /// The folder part of a path. `/` for an item in the top folder.
@@ -897,8 +920,8 @@ impl Provider for SftpProvider {
 
     async fn item(&self, id: &ItemId) -> Result<Item, VfsError> {
         self.call(|conn| async move {
-            // `stat` follows links.
-            let attrs = ask(&conn.ended, conn.sftp.stat(id.0.as_str()))
+            // `lstat` does not follow a link, so a link is itself.
+            let attrs = ask(&conn.ended, conn.sftp.lstat(id.0.as_str()))
                 .await??
                 .attrs;
             item_of(id.0.clone(), &attrs).ok_or(Failure::Error(VfsError::NotSupported))
@@ -913,7 +936,7 @@ impl Provider for SftpProvider {
                 Ok(handle) => handle,
                 // OpenSSH answers `NoSuchFile` for a file, and other servers answer `Failure` for a file or a folder that is not there. Only a stat tells which, and its status says more than the generic one.
                 Err(status @ (StatusCode::NoSuchFile | StatusCode::Failure)) => {
-                    return match ask(&conn.ended, conn.sftp.stat(folder)).await? {
+                    return match ask(&conn.ended, conn.sftp.lstat(folder)).await? {
                         Ok(attrs) if attrs.attrs.file_type() != FileType::Dir => {
                             Err(Failure::Error(VfsError::NotAFolder))
                         }
@@ -933,58 +956,30 @@ impl Provider for SftpProvider {
             }
             drop(handle);
 
-            // A link to a folder shows only in a folder reached with no link on the way, and only when it points neither at that folder nor above it. A walk then crosses at most one folder link, so links that point into each other's folders cannot make an endless tree. Asked once per listing, and only when it holds a link to a folder.
-            let reached_directly = OnceCell::new();
-            let (conn, reached_directly) = (&conn, &reached_directly);
-            stream::iter(entries.into_iter().filter(|entry| {
-                // russh-sftp 2.1.2 decodes names lossily, so a name with U+FFFD may stand for bytes that are not UTF-8, and two names could get one id (#637).
-                entry.filename != "."
-                    && entry.filename != ".."
-                    && !entry.filename.contains('\u{FFFD}')
-            }))
-            .map(|entry| async move {
-                let path = child(folder, &entry.filename);
-                if entry.attrs.file_type() != FileType::Symlink {
-                    return Ok(item_of(path, &entry.attrs));
-                }
-                // A link shows what it points to, under its own name. A broken link, a loop, and a link this user may not follow are left out.
-                let Ok(target) = ask(&conn.ended, conn.sftp.stat(path.as_str())).await? else {
-                    return Ok(None);
-                };
-                if target.attrs.file_type() == FileType::Dir {
-                    let reached = reached_directly
-                        .get_or_try_init(|| async {
-                            let real = ask(&conn.ended, conn.sftp.realpath(folder)).await?;
-                            Ok::<_, Failure>(real.is_ok_and(|real| {
-                                real.files
-                                    .first()
-                                    .is_some_and(|real| real.filename == folder)
-                            }))
-                        })
-                        .await?;
-                    if !*reached {
-                        return Ok(None);
-                    }
-                    let Ok(real) = ask(&conn.ended, conn.sftp.realpath(path.as_str())).await?
-                    else {
-                        return Ok(None);
-                    };
-                    let shown = real.files.first().is_some_and(|to| {
-                        let to = to.filename.as_str();
-                        to != "/" && to != folder && !folder.starts_with(&format!("{to}/"))
-                    });
-                    if !shown {
-                        return Ok(None);
-                    }
-                }
-                Ok(item_of(path, &target.attrs))
-            })
-            .buffered(IN_FLIGHT)
-            .try_filter_map(|item| async move { Ok(item) })
-            .try_collect()
-            .await
+            Ok(entries
+                .into_iter()
+                // A name that would not be the item it stands for is left out, as `check_name` refuses it for a change. A server that sends a name holding `/` would give an item an id below the folder that shows it, and a link there a target from the wrong folder.
+                .filter(|entry| check_name(&entry.filename).is_ok())
+                .filter_map(|entry| item_of(child(folder, &entry.filename), &entry.attrs))
+                .collect())
         })
         .await
+    }
+
+    /// The server's target, resolved against the link's folder. The top of the mount is the server's `/`, so an absolute target keeps its meaning.
+    async fn read_link(&self, id: &ItemId) -> Result<Vec<String>, VfsError> {
+        let path = id.0.as_str();
+        let target = self
+            .call(|conn| async move {
+                let name = ask(&conn.ended, conn.sftp.readlink(path)).await??;
+                name.files
+                    .into_iter()
+                    .next()
+                    .map(|file| file.filename)
+                    .ok_or_else(|| Failure::Error(VfsError::Other(COULD_NOT_READ.into())))
+            })
+            .await?;
+        Ok(resolve_link(parent(&id.0), &target))
     }
 
     async fn read(&self, id: &ItemId, offset: u64, length: u32) -> Result<Vec<u8>, VfsError> {
@@ -1082,7 +1077,7 @@ impl Provider for SftpProvider {
         let folder = parent.0.as_str();
         // Asked in a call of its own, which runs once more on a new connection when the old one died while idle: nothing has changed yet.
         let attrs = self
-            .call(|conn| async move { Ok(ask(&conn.ended, conn.sftp.stat(folder)).await??.attrs) })
+            .call(|conn| async move { Ok(ask(&conn.ended, conn.sftp.lstat(folder)).await??.attrs) })
             .await?;
         if attrs.file_type() != FileType::Dir {
             return Err(VfsError::NotAFolder);
@@ -1098,7 +1093,7 @@ impl Provider for SftpProvider {
                 Err(StatusCode::Failure) => return Err(name_failure(&conn, &path).await),
                 Err(status) => return Err(status.into()),
             }
-            let attrs = ask(&conn.ended, conn.sftp.stat(path.as_str()))
+            let attrs = ask(&conn.ended, conn.sftp.lstat(path.as_str()))
                 .await??
                 .attrs;
             item_of(path, &attrs).ok_or(Failure::Error(VfsError::NotSupported))
@@ -1179,7 +1174,7 @@ impl Provider for SftpProvider {
                     new_name
                 }
             };
-            let attrs = ask(&conn.ended, conn.sftp.stat(published.as_str()))
+            let attrs = ask(&conn.ended, conn.sftp.lstat(published.as_str()))
                 .await??
                 .attrs;
             item_of(published, &attrs).ok_or(Failure::Error(VfsError::NotSupported))
@@ -1240,52 +1235,26 @@ impl Provider for SftpProvider {
             if !conn.posix_rename {
                 return Err(Failure::Error(VfsError::NotSupported));
             }
-            // A replace is a new file renamed over the old one, so it does by hand what a write in place gets from the server: it follows a link, checks the user may write the file, and carries the owner, the group, and the access bits over. The revision is checked before the upload, to send nothing for a stale file, and after it, to overwrite nothing newer.
+            // A replace is a new file renamed over the old one, so it does by hand what a write in place gets from the server: it checks the user may write the file, and carries the owner, the group, and the access bits over. The revision is checked before the upload, to send nothing for a stale file, and after it, to overwrite nothing newer.
             let current = ask(&conn.ended, conn.sftp.lstat(path)).await??.attrs;
-            let is_link = current.file_type() == FileType::Symlink;
-            // A server whose `realpath` only tidies the path gives the link back, and its `lstat` then sees a link, not a file.
-            let (target, target_attrs) = if is_link {
-                let real = ask(&conn.ended, conn.sftp.realpath(path)).await??;
-                let target = real
-                    .files
-                    .first()
-                    .map(|file| file.filename.clone())
-                    .unwrap_or_default();
-                let attrs = ask(&conn.ended, conn.sftp.lstat(target.as_str()))
-                    .await??
-                    .attrs;
-                (target, attrs)
-            } else {
-                (path.to_string(), current)
-            };
-            // A lossy name could be another file.
-            if target_attrs.file_type() != FileType::File || target.contains('\u{FFFD}') {
+            if current.file_type() != FileType::File {
                 return Err(Failure::Error(VfsError::NotSupported));
             }
-            if revision_of(&target_attrs) != *base {
+            if revision_of(&current) != *base {
                 return Err(Failure::Error(VfsError::Conflict));
             }
             // The rename that publishes the new bytes needs only the folder's permission. This open is what keeps a file the user may not change from being changed.
             let open = conn
                 .sftp
-                .open(target.as_str(), OpenFlags::WRITE, FileAttributes::empty());
+                .open(path, OpenFlags::WRITE, FileAttributes::empty());
             open_handle(&conn, open).await??.close().await??;
             let (temporary, handle, attrs) =
-                upload(&conn, parent(&target), from, modified, true, progress).await?;
-            // For a link, the item keeps the link's path and shows the new bytes.
+                upload(&conn, parent(path), from, modified, true, progress).await?;
             let item =
                 item_of(id.0.clone(), &attrs).ok_or(Failure::Error(VfsError::NotSupported))?;
-            // The file as it is now decides: another client may have pointed the link elsewhere, or changed the file's bytes, its owner, or its mode during the upload. The link comes first, because its old target may be gone.
-            if is_link {
-                let real = ask(&conn.ended, conn.sftp.realpath(path)).await??;
-                if real.files.first().map(|file| file.filename.as_str()) != Some(target.as_str()) {
-                    return Err(Failure::Error(VfsError::Conflict));
-                }
-            }
-            let now = ask(&conn.ended, conn.sftp.lstat(target.as_str()))
-                .await??
-                .attrs;
-            if revision_of(&now) != *base {
+            // The file as it is now decides: another client may have changed the file's bytes, its owner, or its mode during the upload.
+            let now = ask(&conn.ended, conn.sftp.lstat(path)).await??.attrs;
+            if now.file_type() != FileType::File || revision_of(&now) != *base {
                 return Err(Failure::Error(VfsError::Conflict));
             }
             // The group goes first, so the access bits never open the file to a group it was not meant for. A server that refuses it refuses the replace, because the new file would let other people read it. The owner stays the signed-in user, as with an editor's safe save: only root may give a file away, and with the old group and access bits nobody can read the new file who could not read the old one. SFTP sends the owner and the group together, and one without the other would go as 0, which is root, so the new file's own owner goes with the old group.
@@ -1310,7 +1279,7 @@ impl Provider for SftpProvider {
             )
             .await??;
             handle.close().await??;
-            swap(&conn, &temporary.path, &target).await??;
+            swap(&conn, &temporary.path, path).await??;
             temporary.keep();
             Ok(item)
         })

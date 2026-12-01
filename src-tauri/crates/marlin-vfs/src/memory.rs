@@ -10,6 +10,8 @@ struct Stored {
     item: Item,
     parent: Option<ItemId>,
     contents: Vec<u8>,
+    /// The target names of a link, from the top of the mount down. Empty for anything else.
+    link: Vec<String>,
     thumbnail: Option<Thumbnail>,
     /// A folder that takes no new item ([`MemoryProvider::refuse_new_items`]).
     takes_nothing_new: bool,
@@ -91,6 +93,7 @@ impl MemoryProvider {
             },
             parent: None,
             contents: Vec::new(),
+            link: Vec::new(),
             thumbnail: None,
             takes_nothing_new: false,
         };
@@ -123,12 +126,19 @@ impl MemoryProvider {
 
     /// Adds a folder under `parent` and returns its new ID.
     pub fn add_folder(&self, parent: &ItemId, name: &str) -> ItemId {
-        self.add(parent, name, Kind::Folder, &[])
+        self.add(parent, name, Kind::Folder, &[], &[])
     }
 
     /// Adds a file under `parent` and returns its new ID.
     pub fn add_file(&self, parent: &ItemId, name: &str, contents: &[u8]) -> ItemId {
-        self.add(parent, name, Kind::File, contents)
+        self.add(parent, name, Kind::File, contents, &[])
+    }
+
+    /// Adds a link under `parent` that points at `target`, the names from the top of the mount down, and returns its new ID.
+    pub fn add_link(&self, parent: &ItemId, name: &str, target: &[&str]) -> ItemId {
+        // A remote stores a link as the text of the path it names, and its size is that text's length.
+        let text = format!("/{}", target.join("/"));
+        self.add(parent, name, Kind::Link, text.as_bytes(), target)
     }
 
     /// Replaces a file's bytes. Its size follows, its modified time moves forward, and it gets a new revision.
@@ -311,7 +321,14 @@ impl MemoryProvider {
             .clone()
     }
 
-    fn add(&self, parent: &ItemId, name: &str, kind: Kind, contents: &[u8]) -> ItemId {
+    fn add(
+        &self,
+        parent: &ItemId,
+        name: &str,
+        kind: Kind,
+        contents: &[u8],
+        link: &[&str],
+    ) -> ItemId {
         let mut inner = self.inner.lock().unwrap();
         let taken = self.paths && find(&inner.stored, &path_of(parent, name)).is_ok();
         assert!(!taken, "a test added a name twice");
@@ -319,7 +336,7 @@ impl MemoryProvider {
             !self.paths || fits_a_path(name),
             "a path cannot hold this name"
         );
-        allocate(
+        let id = allocate(
             &mut inner,
             Some(parent.clone()),
             name,
@@ -327,7 +344,10 @@ impl MemoryProvider {
             contents,
             self.paths,
         )
-        .id
+        .id;
+        let added = inner.stored.last_mut().expect("allocate stores the item");
+        added.link = link.iter().map(|name| (*name).to_string()).collect();
+        id
     }
 
     /// Runs one provider call: works out the answer now, then returns it after the delay.
@@ -445,6 +465,7 @@ fn allocate(
         item: item.clone(),
         parent,
         contents: contents.to_vec(),
+        link: Vec::new(),
         thumbnail: None,
         takes_nothing_new: false,
     });
@@ -515,12 +536,25 @@ impl Provider for MemoryProvider {
         .await
     }
 
+    async fn read_link(&self, id: &ItemId) -> Result<Vec<String>, VfsError> {
+        self.answer(|inner| {
+            let stored = find(&inner.stored, id)?;
+            if stored.item.attributes.kind != Kind::Link {
+                return Err(VfsError::NotSupported);
+            }
+            Ok(stored.link.clone())
+        })
+        .await
+    }
+
     async fn read(&self, id: &ItemId, offset: u64, length: u32) -> Result<Vec<u8>, VfsError> {
         self.answer(|inner| {
             inner.largest_read = inner.largest_read.max(length);
             let file = find(&inner.stored, id)?;
-            if file.item.attributes.kind != Kind::File {
-                return Err(VfsError::IsAFolder);
+            match file.item.attributes.kind {
+                Kind::File => {}
+                Kind::Link => return Err(VfsError::NotSupported),
+                Kind::Folder => return Err(VfsError::IsAFolder),
             }
             let size = file.contents.len() as u64;
             let start = offset.min(size) as usize;
@@ -585,8 +619,10 @@ impl Provider for MemoryProvider {
             }
             let contents = {
                 let source = find(&inner.stored, id)?;
-                if source.item.attributes.kind != Kind::File {
-                    return Err(VfsError::IsAFolder);
+                match source.item.attributes.kind {
+                    Kind::File => {}
+                    Kind::Link => return Err(VfsError::NotSupported),
+                    Kind::Folder => return Err(VfsError::IsAFolder),
                 }
                 source.contents.clone()
             };
@@ -733,8 +769,10 @@ impl Provider for MemoryProvider {
         self.upload(from, progress, |inner| {
             let bytes = std::fs::read(from).map_err(|error| VfsError::Other(error.to_string()))?;
             let stored = find(&inner.stored, id)?;
-            if stored.item.attributes.kind != Kind::File {
-                return Err(VfsError::IsAFolder);
+            match stored.item.attributes.kind {
+                Kind::File => {}
+                Kind::Link => return Err(VfsError::NotSupported),
+                Kind::Folder => return Err(VfsError::IsAFolder),
             }
             if stored.item.attributes.read_only {
                 return Err(VfsError::AccessDenied);

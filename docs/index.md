@@ -48,6 +48,7 @@ Start here. Each line says what a page answers. The rules for keeping these page
 | [0015: SMB asks the server's maximal access](decisions/0015-smb-asks-the-servers-maximal-access.md)                                | How an SMB mount learns whether a folder takes new files, why only `smbcacls` gives the server's answer, and what a folder it cannot read, or an older Samba, gets.                                                        |
 | [0016: A second link file of one name keeps its ending](decisions/0016-a-second-link-file-of-one-name-keeps-its-ending.md)         | Why the second Google Doc of one name shows as `Notes (2).document.html`, so a move under that name keeps it a Doc, from Marlin and from Finder, and so does a copy through Marlin's paste.                                |
 | [0017: An item keeps its shown name while the name is held](decisions/0017-an-item-keeps-its-shown-name-while-the-name-is-held.md) | Why a duplicate's ` (2)` stays with its item while the core's listing or the OS holds that name, so a batch move or delete reaches the items it named, and why a mark can outlive its duplicate.                           |
+| [0018: A mount shows a link as a link](decisions/0018-a-mount-shows-a-link-as-a-link.md)                                           | Why a mount shows a remote link as a symbolic link, how the core keeps its target inside the mount, and what each call does with a link.                                                                                   |
 
 ## Frozen history
 

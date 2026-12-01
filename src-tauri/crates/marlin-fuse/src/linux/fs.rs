@@ -16,7 +16,7 @@ use crate::Shown;
 /// The core keeps no parent for a node. This is the value libfuse sends (`FUSE_UNKNOWN_INO`) when a filesystem does not know an entry's inode.
 const UNKNOWN_INODE: INodeNo = INodeNo(0xffff_ffff);
 
-/// Serves one `Vfs` to the kernel. A callback that may reach the provider answers from a tokio task, so a slow call never holds up the `fuser` thread. `forget`, `opendir`, `readdir` past offset 0, and the two releases answer in place. They touch the core's own state, and the last writer's release also writes the file's small spool record, with no sync. `flush` is left out: every write is in the spool before it answers, so a close has nothing to flush, and after the first `ENOSYS` the kernel stops sending it. `release` starts the settle time. `mknod` is left out because the kernel uses `create` for a regular file. `fsyncdir`, `fallocate`, `copy_file_range`, `lseek`, `ioctl`, the xattr calls, `getlk`/`setlk`, `statx`, `tmpfile`, and `syncfs` are left out. `link` and `symlink` stay at `fuser`'s `EPERM`.
+/// Serves one `Vfs` to the kernel. A callback that may reach the provider answers from a tokio task, so a slow call never holds up the `fuser` thread. `forget`, `opendir`, `readdir` past offset 0, and the two releases answer in place. They touch the core's own state, and the last writer's release also writes the file's small spool record, with no sync. `flush` is left out: every write is in the spool before it answers, so a close has nothing to flush, and after the first `ENOSYS` the kernel stops sending it. `release` starts the settle time. `mknod` is left out because the kernel uses `create` for a regular file. `fsyncdir`, `fallocate`, `copy_file_range`, `lseek`, `ioctl`, the xattr calls, `getlk`/`setlk`, `statx`, `tmpfile`, and `syncfs` are left out. `link` and `symlink` get `fuser`'s `EPERM`: a mount never makes a link.
 pub(crate) struct Fs {
     pub(crate) vfs: Arc<Vfs>,
     pub(crate) runtime: tokio::runtime::Handle,
@@ -79,6 +79,16 @@ impl Filesystem for Fs {
                     let attr = shown.file_attr(node, &attributes);
                     reply.attr(&crate::TTL, &attr);
                 }
+                Err(error) => reply.error(Errno::from_i32(crate::errno(&error))),
+            }
+        });
+    }
+
+    fn readlink(&self, _req: &Request, ino: INodeNo, reply: ReplyData) {
+        let vfs = Arc::clone(&self.vfs);
+        self.runtime.spawn(async move {
+            match vfs.read_link(NodeId(ino.0)).await {
+                Ok(target) => reply.data(target.as_bytes()),
                 Err(error) => reply.error(Errno::from_i32(crate::errno(&error))),
             }
         });
@@ -462,6 +472,7 @@ fn fill_dir(
             let kind = match entry.attributes.kind {
                 Kind::Folder => FileType::Directory,
                 Kind::File => FileType::RegularFile,
+                Kind::Link => FileType::Symlink,
             };
             if reply.add(INodeNo(entry.node.0), offset, kind, entry.name) {
                 return reply.ok();
@@ -476,6 +487,7 @@ impl Shown {
         let kind = match attributes.kind {
             Kind::Folder => FileType::Directory,
             Kind::File => FileType::RegularFile,
+            Kind::Link => FileType::Symlink,
         };
         FileAttr {
             ino: INodeNo(node.0),
@@ -571,6 +583,20 @@ mod tests {
         let mut read_only = attributes(Kind::Folder, 40);
         read_only.read_only = true;
         assert_eq!(shown(true).file_attr(NodeId(4), &read_only).perm, 0o500);
+    }
+
+    #[test]
+    fn file_attr_for_a_link() {
+        let attr = shown(true).file_attr(NodeId(8), &attributes(Kind::Link, 5));
+        assert_eq!(attr.kind, FileType::Symlink);
+        assert_eq!(attr.perm, 0o777);
+        assert_eq!(attr.nlink, 1);
+        assert_eq!(
+            shown(false)
+                .file_attr(NodeId(8), &attributes(Kind::Link, 5))
+                .perm,
+            0o777
+        );
     }
 
     #[test]

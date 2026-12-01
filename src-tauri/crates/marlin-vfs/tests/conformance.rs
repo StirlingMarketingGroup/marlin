@@ -5,7 +5,8 @@ use std::time::{Duration, UNIX_EPOCH};
 
 use marlin_vfs::{
     finder_files, Access, Attributes, Copied, CopyFailed, IfExists, Item, ItemId, Kind,
-    MemoryProvider, NodeId, Options, Provider, Space, Spool, UnsentState, Vfs, VfsError, POSIX,
+    MemoryProvider, NodeId, Options, Provider, Space, Spool, Thumbnail, Thumbnailed, UnsentState,
+    Vfs, VfsError, POSIX,
 };
 
 fn never_local(_name: &str) -> bool {
@@ -6217,4 +6218,210 @@ async fn an_unanswered_make_inside_the_copy_keeps_its_folder() {
             ("Album/a.jpg".into(), b"aaa".to_vec()),
         ]
     );
+}
+
+/// `real/photo.jpg` holds `keep`, and `rel/link` points at `real`.
+fn add_the_link_tree(provider: &MemoryProvider) {
+    let root = provider.root();
+    let real = provider.add_folder(&root, "real");
+    provider.add_file(&real, "photo.jpg", b"keep");
+    let rel = provider.add_folder(&root, "rel");
+    provider.add_link(&rel, "link", &["real"]);
+}
+
+#[tokio::test]
+async fn a_link_lists_as_a_link_and_its_target_stays_inside_the_mount() {
+    let (provider, vfs) = path_mount(Options::default());
+    add_the_link_tree(&provider);
+    let rel = vfs.lookup(Vfs::ROOT, "rel").await.unwrap();
+    let link = vfs.lookup(rel.node, "link").await.unwrap();
+    assert_eq!(link.attributes.kind, Kind::Link);
+    assert_eq!(link.attributes.size, "/real".len() as u64);
+    assert_eq!(link.attributes.revision, None);
+    assert_eq!(vfs.read_link(link.node).await.unwrap(), "../real");
+
+    let cases = [
+        ("deeper", &["rel", "sub", "x"][..], "sub/x"),
+        ("top", &[][..], ".."),
+        ("here", &["rel"][..], "."),
+        ("slash", &["a/b"][..], "../a%2Fb"),
+        // An empty name names nothing: kept, it would make the path start with `/`.
+        ("empty", &["", "real"][..], "../real"),
+    ];
+    for (name, target, _) in cases {
+        provider.add_link(&path("/rel"), name, target);
+    }
+    vfs.refresh();
+    for (name, _, shown) in cases {
+        let found = vfs.lookup(rel.node, name).await.unwrap();
+        assert_eq!(vfs.read_link(found.node).await.unwrap(), shown);
+    }
+
+    // The deploy layout: the link and its target share a folder above them.
+    provider.add_folder(&path("/rel"), "sub");
+    provider.add_link(&path("/rel/sub"), "deep", &["rel", "other", "x"]);
+    vfs.refresh();
+    let sub = vfs.lookup(rel.node, "sub").await.unwrap();
+    let deep = vfs.lookup(sub.node, "deep").await.unwrap();
+    assert_eq!(vfs.read_link(deep.node).await.unwrap(), "../other/x");
+
+    provider.add_link(&provider.root(), "root-link", &[]);
+    vfs.refresh();
+    let root_link = vfs.lookup(Vfs::ROOT, "root-link").await.unwrap();
+    assert_eq!(vfs.read_link(root_link.node).await.unwrap(), ".");
+
+    let real = vfs.lookup(Vfs::ROOT, "real").await.unwrap();
+    let photo = vfs.lookup(real.node, "photo.jpg").await.unwrap();
+    assert_eq!(vfs.read_link(photo.node).await, Err(VfsError::NotSupported));
+    assert_eq!(vfs.read_link(rel.node).await, Err(VfsError::NotSupported));
+    assert_eq!(vfs.read_link(real.node).await, Err(VfsError::NotSupported));
+}
+
+#[tokio::test]
+async fn unlink_removes_a_link_and_leaves_its_target() {
+    let (provider, vfs, _dir) = spooled_path_mount(Options::default(), 1024, never_local);
+    add_the_link_tree(&provider);
+    let rel = vfs.lookup(Vfs::ROOT, "rel").await.unwrap();
+    let link = vfs.lookup(rel.node, "link").await.unwrap();
+    assert_eq!(
+        vfs.remove(rel.node, "link", Kind::Folder).await,
+        Err(VfsError::NotAFolder)
+    );
+    assert_eq!(vfs.open_folder(link.node), Err(VfsError::NotAFolder));
+    // macOS opens a link itself to copy its extended attributes. Nothing reads through it.
+    let opened = vfs.open(link.node, Access::Read).await.unwrap();
+    // A provider read of the link's path would read what it points to, so the core asks nothing.
+    let calls = provider.calls();
+    assert_eq!(vfs.read(opened, 0, 10).await, Err(VfsError::NotSupported));
+    assert_eq!(provider.calls(), calls);
+    vfs.release(opened);
+    assert_eq!(
+        vfs.open(link.node, Access::Write).await,
+        Err(VfsError::NotSupported)
+    );
+    vfs.remove(rel.node, "link", Kind::File).await.unwrap();
+    assert!(provider
+        .list(&path("/rel"))
+        .await
+        .unwrap()
+        .iter()
+        .all(|item| item.name != "link"));
+    assert_eq!(provider.contents(&path("/real/photo.jpg")), b"keep");
+}
+
+#[tokio::test]
+async fn a_link_moves_and_a_file_and_a_link_replace_each_other() {
+    let (provider, vfs, _dir) = spooled_path_mount(Options::default(), 1024, never_local);
+    add_the_link_tree(&provider);
+    let rel = vfs.lookup(Vfs::ROOT, "rel").await.unwrap();
+    vfs.rename(rel.node, "link", Vfs::ROOT, "link", IfExists::Replace)
+        .await
+        .unwrap();
+    vfs.refresh();
+    assert_eq!(
+        provider.read_link(&path("/link")).await.unwrap(),
+        vec!["real".to_string()]
+    );
+
+    let real = vfs.lookup(Vfs::ROOT, "real").await.unwrap();
+    vfs.rename(real.node, "photo.jpg", Vfs::ROOT, "link", IfExists::Replace)
+        .await
+        .unwrap();
+    vfs.refresh();
+    let replaced = provider.item(&path("/link")).await.unwrap();
+    assert_eq!(replaced.attributes.kind, Kind::File);
+    assert_eq!(provider.contents(&path("/link")), b"keep");
+
+    provider.add_link(&path("/rel"), "other", &["real"]);
+    vfs.refresh();
+    let rel = vfs.lookup(Vfs::ROOT, "rel").await.unwrap();
+    vfs.rename(rel.node, "other", Vfs::ROOT, "link", IfExists::Replace)
+        .await
+        .unwrap();
+    vfs.refresh();
+    assert_eq!(
+        provider.item(&path("/link")).await.unwrap().attributes.kind,
+        Kind::Link
+    );
+    assert_eq!(
+        provider.read_link(&path("/link")).await.unwrap(),
+        vec!["real".to_string()]
+    );
+
+    assert_eq!(
+        vfs.rename(Vfs::ROOT, "rel", Vfs::ROOT, "link", IfExists::Replace)
+            .await,
+        Err(VfsError::NotAFolder)
+    );
+    provider.add_link(&provider.root(), "side", &["real"]);
+    vfs.refresh();
+    assert_eq!(
+        vfs.rename(Vfs::ROOT, "side", Vfs::ROOT, "rel", IfExists::Replace)
+            .await,
+        Err(VfsError::IsAFolder)
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_new_file_renamed_over_a_link_replaces_the_link() {
+    let (provider, vfs, dir) = spooled_path_mount(Options::default(), 1024, never_local);
+    let _uploads = start_uploads(&vfs);
+    add_the_link_tree(&provider);
+    let rel = vfs.lookup(Vfs::ROOT, "rel").await.unwrap();
+    let (_made, handle) = vfs.create(rel.node, "tmp", Access::Write).await.unwrap();
+    vfs.write(handle, 0, b"new").await.unwrap();
+    vfs.release(handle);
+    vfs.rename(rel.node, "tmp", rel.node, "link", IfExists::Replace)
+        .await
+        .unwrap();
+    assert_eq!(
+        provider.item(&path("/rel/link")).await,
+        Err(VfsError::NotFound)
+    );
+    assert!(provider
+        .list(&path("/rel"))
+        .await
+        .unwrap()
+        .iter()
+        .all(|item| item.attributes.kind != Kind::Link));
+
+    advance(settle()).await;
+    yield_until("the new file did not upload", || spool_files(&dir) == 0).await;
+    let uploaded = provider.item(&path("/rel/link")).await.unwrap();
+    assert_eq!(uploaded.attributes.kind, Kind::File);
+    assert_eq!(provider.contents(&uploaded.id), b"new");
+    assert_eq!(provider.contents(&path("/real/photo.jpg")), b"keep");
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_link_gets_no_picture_and_no_remote_copy_and_keeps_its_time() {
+    let (provider, vfs, _dir) = spooled_path_mount(Options::default(), 1024, never_local);
+    add_the_link_tree(&provider);
+    // The provider has a picture for the link, so only the core's own rule keeps it from asking.
+    provider.set_thumbnail(
+        &path("/rel/link"),
+        Some(Thumbnail {
+            image: vec![1, 2, 3],
+            dimensions: None,
+        }),
+    );
+    assert_eq!(
+        vfs.thumbnail("rel/link", 64).await.unwrap(),
+        Thumbnailed::NoPicture
+    );
+    let rel = vfs.lookup(Vfs::ROOT, "rel").await.unwrap();
+    let link = vfs.lookup(rel.node, "link").await.unwrap();
+    let before = vfs.attributes(link.node).await.unwrap();
+    let after = spawnable(vfs.set_modified(link.node, UNIX_EPOCH + Duration::from_secs(9)))
+        .await
+        .unwrap();
+    assert_eq!(after, before);
+
+    let tree = remote_tree(&provider).await;
+    assert_eq!(
+        vfs.copy("rel", "rel copy").await.unwrap(),
+        Copied::NotEligible
+    );
+    assert_eq!(remote_tree(&provider).await, tree);
+    assert_eq!(vfs.identify("rel/link/x").await, Err(VfsError::NotAFolder));
 }

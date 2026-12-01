@@ -9,7 +9,7 @@ use crate::VfsError;
 #[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct ItemId(pub String);
 
-/// Whether an item is a file or a folder.
+/// Whether an item is a file, a folder, or a link.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Kind {
     /// A file, with a byte length.
@@ -17,6 +17,9 @@ pub enum Kind {
 
     /// A folder, which can be listed.
     Folder,
+
+    /// A symbolic link. It has no bytes of its own and points at a place in the mount, which [`Provider::read_link`] gives. The OS shows it as a link, so a recursive delete removes the link and never what it points to (decision 0018).
+    Link,
 }
 
 /// A value the provider changes whenever the item's bytes change.
@@ -30,13 +33,13 @@ pub struct Revision(pub String);
 pub struct Attributes {
     pub kind: Kind,
 
-    /// Byte length. A folder's length is the provider's own choice.
+    /// Byte length. A folder's length is the provider's own choice. A link's length is the length of the target the remote holds.
     pub size: u64,
 
     /// When the remote last changed the item. When a file's bytes change, this time or the size must change too, because an adapter may keep bytes it already read until one of the two changes.
     pub modified: SystemTime,
 
-    /// The revision of a file's bytes. `None` for a folder, and for a provider without the byte calls.
+    /// The revision of a file's bytes. `None` for a folder and a link, and for a provider without the byte calls.
     pub revision: Option<Revision>,
 
     /// For a file, the provider knows the account may not give it new bytes. For a folder, the provider knows the account may not add an item to it. `false` when the provider does not know. The core refuses what would put bytes in the spool for such a file, and a new file in such a folder. Name changes still go to the provider, whose answer decides.
@@ -89,6 +92,12 @@ pub trait Provider: Send + Sync + 'static {
 
     /// Up to `length` bytes from `offset`. Shorter only at the end of the file, and empty at or past the end.
     async fn read(&self, id: &ItemId, offset: u64, length: u32) -> Result<Vec<u8>, VfsError>;
+
+    /// Where the link `id` points: the remote names from the top of the mount down to the place the link names, which need not exist. Empty for the top of the mount. The provider reads the target the remote holds and resolves an absolute target, `.`, and `..` to names from the top of the mount, where a `..` at the top stays at the top. The core turns the names into a path from the link's folder that stays inside the mount (decision 0018). The core asks only about an item that a listing or a lookup showed as a link. A provider whose remote has no links leaves this out, and it answers [`VfsError::NotSupported`].
+    async fn read_link(&self, id: &ItemId) -> Result<Vec<String>, VfsError> {
+        let _ = id;
+        Err(VfsError::NotSupported)
+    }
 
     /// The account's total and free space, in bytes.
     async fn space(&self) -> Result<Space, VfsError>;

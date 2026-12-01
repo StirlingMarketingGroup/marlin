@@ -170,7 +170,7 @@ async fn wait_for_uploads(vfs: &Vfs) {
     }
 }
 
-/// The provider's tree. A file's value is its bytes. A folder's value is `None`.
+/// The provider's tree. A file's value is its bytes. A folder's value is `None`. A link's value is `-> ` and its target names.
 async fn remote_files(provider: &MemoryProvider) -> BTreeMap<String, Option<Vec<u8>>> {
     let mut files = BTreeMap::new();
     let mut pending = vec![(provider.root(), String::new())];
@@ -191,6 +191,18 @@ async fn remote_files(provider: &MemoryProvider) -> BTreeMap<String, Option<Vec<
                 }
                 Kind::File => {
                     files.insert(path, Some(provider.contents(&item.id)));
+                }
+                Kind::Link => {
+                    files.insert(
+                        path,
+                        Some(
+                            format!(
+                                "-> {}",
+                                provider.read_link(&item.id).await.unwrap().join("/")
+                            )
+                            .into_bytes(),
+                        ),
+                    );
                 }
             }
         }
@@ -1738,6 +1750,74 @@ async fn names_change_through_the_mount() {
             Some(unsupported),
             Some(unsupported),
         ]
+    );
+
+    mount.unmount().await.unwrap();
+}
+
+#[ignore = "mounts for real: run crates/marlin-fuse/test-in-docker.sh on Linux, crates/marlin-fuse/test-on-mac.sh on a Mac"]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_recursive_delete_removes_a_link_and_not_what_it_points_to() {
+    let provider = Arc::new(MemoryProvider::with_path_ids());
+    let root = provider.root();
+    let real = provider.add_folder(&root, "real");
+    provider.add_file(&real, "photo.jpg", b"keep");
+    let rel = provider.add_folder(&root, "rel");
+    provider.add_link(&rel, "link", &["real"]);
+    provider.add_link(&rel, "top", &[]);
+    provider.add_link(&rel, "broken", &["missing"]);
+    let (vfs, _spool) = spooled_vfs(
+        Arc::clone(&provider),
+        1024 * 1024 * 1024,
+        Options::default(),
+    );
+    let (_dir, point) = empty_dir();
+    let mut mount = marlin_fuse::mount(vfs.clone(), &point).await.unwrap();
+
+    let at = point.clone();
+    tokio::task::spawn_blocking(move || {
+        let link = at.join("rel/link");
+        assert!(std::fs::symlink_metadata(&link)
+            .unwrap()
+            .file_type()
+            .is_symlink());
+        assert_eq!(std::fs::read_link(&link).unwrap(), PathBuf::from("../real"));
+        assert_eq!(
+            std::fs::read_link(at.join("rel/top")).unwrap(),
+            PathBuf::from("..")
+        );
+        assert_eq!(
+            std::fs::read_link(at.join("rel/broken")).unwrap(),
+            PathBuf::from("../missing")
+        );
+        assert_eq!(
+            std::fs::read(at.join("rel/link/photo.jpg")).unwrap(),
+            b"keep"
+        );
+    })
+    .await
+    .unwrap();
+
+    // A copy out of the mount keeps the link. macOS's `cp` opens the link itself to copy its extended attributes, as Finder does.
+    let copied = tempfile::tempdir().unwrap();
+    sh(&format!(
+        "cp -R {} {}",
+        shell(&point.join("rel")),
+        shell(&copied.path().join("rel"))
+    ))
+    .await;
+    assert_eq!(
+        std::fs::read_link(copied.path().join("rel/link")).unwrap(),
+        PathBuf::from("../real")
+    );
+
+    sh(&format!("rm -r {}", shell(&point.join("rel")))).await;
+    assert_eq!(
+        remote_files(&provider).await,
+        BTreeMap::from([
+            ("real".to_string(), None),
+            ("real/photo.jpg".to_string(), Some(b"keep".to_vec())),
+        ])
     );
 
     mount.unmount().await.unwrap();

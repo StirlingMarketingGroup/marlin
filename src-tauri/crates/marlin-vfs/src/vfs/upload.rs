@@ -40,23 +40,11 @@ pub struct Unsent {
 
 /// The path of the file at `place`, from the nodes the core holds: see [`Unsent::path`].
 fn mount_path(state: &State, rules: &NameRules, place: &Place) -> Option<String> {
-    let mut names = vec![escape(&place.name, rules)];
-    let mut folder = &place.folder;
-    loop {
-        let node = state.nodes.get(state.by_item.get(folder)?)?;
-        match &node.identity {
-            // Only the root has no place.
-            Identity::Item { place: None, .. } => break,
-            Identity::Item {
-                place: Some(above), ..
-            } => {
-                names.push(escape(&above.name, rules));
-                folder = &above.folder;
-            }
-            _ => return None,
-        }
-    }
-    names.reverse();
+    let mut names: Vec<String> = super::places_above(state, &place.folder)?
+        .iter()
+        .map(|above| escape(&above.name, rules))
+        .collect();
+    names.push(escape(&place.name, rules));
     Some(names.join("/"))
 }
 

@@ -88,7 +88,7 @@ pub(super) struct FuseLowlevelOps {
     pub forget: Option<extern "C" fn(Req, u64, u64)>,
     pub getattr: Option<extern "C" fn(Req, u64, *mut FuseFileInfo)>,
     pub setattr: Option<extern "C" fn(Req, u64, *mut libc::stat, libc::c_int, *mut FuseFileInfo)>,
-    pub readlink: Option<extern "C" fn()>,
+    pub readlink: Option<extern "C" fn(Req, u64)>,
     pub mknod: Option<extern "C" fn()>,
     pub mkdir: Option<extern "C" fn(Req, u64, *const libc::c_char, libc::mode_t)>,
     pub unlink: Option<extern "C" fn(Req, u64, *const libc::c_char)>,
@@ -140,6 +140,7 @@ type ReplyErr = unsafe extern "C" fn(Req, libc::c_int) -> libc::c_int;
 type ReplyNone = unsafe extern "C" fn(Req);
 type ReplyEntry = unsafe extern "C" fn(Req, *const FuseEntryParam) -> libc::c_int;
 type ReplyAttr = unsafe extern "C" fn(Req, *const libc::stat, f64) -> libc::c_int;
+type ReplyReadlink = unsafe extern "C" fn(Req, *const libc::c_char) -> libc::c_int;
 type ReplyOpen = unsafe extern "C" fn(Req, *const FuseFileInfo) -> libc::c_int;
 type ReplyData = unsafe extern "C" fn(Req, *mut FuseBufvec, libc::c_int) -> libc::c_int;
 type ReplyStatfs = unsafe extern "C" fn(Req, *const libc::statvfs) -> libc::c_int;
@@ -168,6 +169,7 @@ pub(super) struct Sys {
     pub reply_none: ReplyNone,
     pub reply_entry: ReplyEntry,
     pub reply_attr: ReplyAttr,
+    pub reply_readlink: ReplyReadlink,
     pub reply_open: ReplyOpen,
     pub reply_data: ReplyData,
     pub reply_statfs: ReplyStatfs,
@@ -203,6 +205,7 @@ pub(super) fn load(path: &Path) -> Result<&'static Sys, ()> {
         reply_none: symbol(&lib, b"fuse_reply_none\0")?,
         reply_entry: symbol(&lib, b"fuse_reply_entry\0")?,
         reply_attr: symbol(&lib, b"fuse_reply_attr\0")?,
+        reply_readlink: symbol(&lib, b"fuse_reply_readlink\0")?,
         reply_open: symbol(&lib, b"fuse_reply_open\0")?,
         reply_data: symbol(&lib, b"fuse_reply_data\0")?,
         reply_statfs: symbol(&lib, b"fuse_reply_statfs\0")?,

@@ -3279,6 +3279,9 @@ mod tests {
                     marlin_vfs::Kind::File => {
                         files.insert(path, memory.contents(&item.id));
                     }
+                    marlin_vfs::Kind::Link => {
+                        panic!("the test tree holds no links, but {path} is one")
+                    }
                 }
             }
         }
