@@ -491,7 +491,7 @@ impl Vfs {
     }
 
     /// The spool file of a node that has unsent bytes, and where they go.
-    fn unsent_spool(&self, state: &State, node: NodeId) -> Option<(SpoolId, Place)> {
+    pub(super) fn unsent_spool(&self, state: &State, node: NodeId) -> Option<(SpoolId, Place)> {
         let Bytes::Spooled(spool_id) = state.nodes.get(&node)?.bytes else {
             return None;
         };
