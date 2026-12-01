@@ -298,7 +298,14 @@ impl Respond for FakeGoogle {
             return ResponseTemplate::new(404);
         };
         if query.get("alt").map(String::as_str) != Some("media") {
-            return ResponseTemplate::new(200).set_body_json(file_json(file));
+            let mut body = file_json(file);
+            // Google names the parents the account can see, and the helper's `locate` climbs them. The shared folder has none, as a folder from another user's My Drive. Listings leave parents out, so the Shared with me listing keeps only that folder.
+            if state.files.iter().any(|item| item.id == id) {
+                body["parents"] = json!(["root"]);
+            } else if state.shared_files.iter().any(|item| item.id == id) {
+                body["parents"] = json!([state.shared_folder.id]);
+            }
+            return ResponseTemplate::new(200).set_body_json(body);
         }
         if file.mime.starts_with("application/vnd.google-apps.") {
             return ResponseTemplate::new(403)

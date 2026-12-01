@@ -61,6 +61,55 @@ describe.skipIf(!canMount && !process.env.CI)('a Google account in a mount', () 
       timeoutMsg: 'big.bin from the fake Google never appeared',
     });
 
+    // The resolver against the real helper, so a ` (2)` name, an escaped `/`, and an item with no visible parent each map both ways.
+    const mp = status.mountPoint;
+    const root = `gdrive://${email}`;
+    expect(
+      await runCommand(browser, 'address_of_mount_path', {
+        path: path.join(mp, 'My Drive', 'same (2).txt'),
+      })
+    ).toBe(`${root}/id/same-2`);
+    expect(
+      await runCommand(browser, 'address_of_mount_path', {
+        path: path.join(mp, 'My Drive', 'a%2Fb.txt'),
+      })
+    ).toBe(`${root}/id/slash`);
+    expect(
+      await runCommand(browser, 'address_of_mount_path', {
+        path: path.join(mp, 'My Drive'),
+      })
+    ).toBe(`${root}/My Drive`);
+    expect(await runCommand(browser, 'address_of_mount_path', { path: mp })).toBe(`${root}/`);
+    expect(
+      await runCommand(browser, 'address_of_mount_path', {
+        path: path.join(mp, 'Shared with me', 'Plans'),
+      })
+    ).toBe(`${root}/id/shared-folder`);
+    expect(
+      await runCommand(browser, 'mount_path_of_address', { address: `${root}/id/same-2` })
+    ).toEqual({ kind: 'path', path: path.join(mp, 'My Drive', 'same (2).txt') });
+    expect(
+      await runCommand(browser, 'mount_path_of_address', { address: `${root}/id/slash` })
+    ).toEqual({ kind: 'path', path: path.join(mp, 'My Drive', 'a%2Fb.txt') });
+    expect(
+      await runCommand(browser, 'mount_path_of_address', { address: `${root}/id/shared-folder` })
+    ).toEqual({ kind: 'path', path: path.join(mp, 'Shared with me', 'Plans') });
+    expect(
+      await runCommand(browser, 'mount_path_of_address', { address: `${root}/My Drive/big.bin` })
+    ).toEqual({ kind: 'path', path: path.join(mp, 'My Drive', 'big.bin') });
+    expect(
+      await runCommand(browser, 'mount_path_of_address', { address: `${root}/Starred` })
+    ).toMatchObject({ kind: 'missing' });
+    expect(
+      await runCommand(browser, 'mount_path_of_drive_link', { id: 'nested', accounts: [email] })
+    ).toEqual({
+      kind: 'path',
+      path: path.join(mp, 'Shared with me', 'Plans', 'nested.txt'),
+    });
+    expect(
+      await runCommand(browser, 'mount_path_of_address', { address: `${root}/id/no-such-file` })
+    ).toMatchObject({ kind: 'missing' });
+
     // A file written into the mount shows in the sidebar's list as being written, then waiting, then uploading, then leaves it.
     const waitForText = async (element: ReturnType<Browser['$']>, text: string) => {
       await browser.waitUntil(async () => (await element.getText()).includes(text), {

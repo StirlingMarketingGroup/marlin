@@ -464,3 +464,10 @@ export interface MountedPath {
   mount: MountStatus;
   path: string;
 }
+
+// Where an address opens, as the mount resolver answers it.
+export type ResolvedAddress =
+  | { kind: 'path'; path: string }
+  | { kind: 'notMounted'; provider: string; account: string }
+  | { kind: 'missing'; reason: string }
+  | { kind: 'asIs' };
