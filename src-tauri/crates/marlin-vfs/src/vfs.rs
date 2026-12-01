@@ -20,7 +20,7 @@ use record::save_record;
 use upload::Attempt;
 pub use upload::{Unsent, UnsentState};
 
-/// A file or folder. It lives while the OS holds a lookup on it or a handle is open on it, and while it owns a spool file as an item or a new file. The number is never reused in a mount.
+/// A file, a folder, or a link. It lives while the OS holds a lookup on it or a handle is open on it, and while it owns a spool file as an item or a new file. The number is never reused in a mount.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct NodeId(pub u64);
 
@@ -651,13 +651,76 @@ impl Vfs {
         }
     }
 
-    /// Opens a folder. The handle holds no listing until [`Self::rewind_folder`] takes one: an adapter calls it for every read from offset 0. The folder keeps a handle reference until `release`. A file is [`VfsError::NotAFolder`].
+    /// The target of the link `node`, as the OS gets it: a path from the link's folder that stays inside the mount (decision 0018). A link whose target is missing still has one. The provider names the place from the top of the mount down, and this turns those names into `..` for each folder above the part they share, then the rest of the target, with each name escaped as the mount shows it. No parts gives `.`. The path never starts with `/` and never climbs above the top of the mount, and this is the one place that keeps that rule. Each call asks the provider: the core keeps no target. A node that is not a link is [`VfsError::NotSupported`]. A node that is gone, or that is no longer an item in a folder, is [`VfsError::StaleHandle`]. A folder on the way that the core holds no node for is [`VfsError::NotFound`].
+    pub async fn read_link(&self, node: NodeId) -> Result<String, VfsError> {
+        loop {
+            let id = {
+                let state = self.state.lock().unwrap();
+                let Some(found) = state.nodes.get(&node) else {
+                    return Err(VfsError::StaleHandle);
+                };
+                if held_kind(node, found) != Some(Kind::Link) {
+                    return Err(VfsError::NotSupported);
+                }
+                let Identity::Item { id, .. } = &found.identity else {
+                    return Err(VfsError::StaleHandle);
+                };
+                id.clone()
+            };
+            let target = self.call(self.provider.read_link(&id)).await;
+            let state = self.state.lock().unwrap();
+            // The node's path moved while this call waited, so the answer, or the error, is about the old path.
+            if !holds_id(&state, node, &id) {
+                continue;
+            }
+            let target = target?;
+            // The answer names a place from the top of the mount, so only the folder the link is in now decides the path to it.
+            let Identity::Item {
+                place: Some(place), ..
+            } = &state.nodes[&node].identity
+            else {
+                return Err(VfsError::StaleHandle);
+            };
+            let Some(above) = places_above(&state, &place.folder) else {
+                return Err(VfsError::NotFound);
+            };
+            // The provider names the target by remote names, so the folders compare by theirs.
+            let folder: Vec<&str> = above
+                .iter()
+                .map(|above| above.remote.as_deref().unwrap_or(&above.name))
+                .collect();
+            // An empty name names nothing, and kept it would make the path start with `/`.
+            let target: Vec<&str> = target
+                .iter()
+                .map(String::as_str)
+                .filter(|name| !name.is_empty())
+                .collect();
+            let shared = folder
+                .iter()
+                .zip(&target)
+                .take_while(|(name, wanted)| name == wanted)
+                .count();
+            let mut parts = Vec::new();
+            for _ in shared..folder.len() {
+                parts.push("..".to_string());
+            }
+            for name in &target[shared..] {
+                parts.push(escape(name, &self.rules));
+            }
+            if parts.is_empty() {
+                return Ok(".".to_string());
+            }
+            return Ok(parts.join("/"));
+        }
+    }
+
+    /// Opens a folder. The handle holds no listing until [`Self::rewind_folder`] takes one: an adapter calls it for every read from offset 0. The folder keeps a handle reference until `release`. A file or a link is [`VfsError::NotAFolder`].
     pub fn open_folder(&self, node: NodeId) -> Result<HandleId, VfsError> {
         let mut state = self.state.lock().unwrap();
         let Some(opened) = state.nodes.get_mut(&node) else {
             return Err(VfsError::StaleHandle);
         };
-        if held_kind(node, opened) == Some(Kind::File) {
+        if matches!(held_kind(node, opened), Some(Kind::File | Kind::Link)) {
             return Err(VfsError::NotAFolder);
         }
         opened.handles += 1;
@@ -720,7 +783,7 @@ impl Vfs {
         Ok(entries[start..end].to_vec())
     }
 
-    /// Opens a file for `access`. A folder is [`VfsError::IsAFolder`]. A write on a mount with no spool is [`VfsError::ReadOnly`]. A file the provider marks read-only is [`VfsError::AccessDenied`], and nothing is spooled. Opening for write asks the provider nothing: it decides the kind from what the node holds.
+    /// Opens a file for `access`. A folder is [`VfsError::IsAFolder`]. A link opens for reading only, and a read through it is [`VfsError::NotSupported`]: macOS opens a link itself (`O_SYMLINK`) when a copy reads the link's extended attributes, and Finder's copy of a link fails without that open (decision 0018). A write on a mount with no spool is [`VfsError::ReadOnly`]. A file the provider marks read-only is [`VfsError::AccessDenied`], and nothing is spooled. Opening for write asks the provider nothing: it decides the kind from what the node holds.
     pub async fn open(&self, node: NodeId, access: Access) -> Result<HandleId, VfsError> {
         if access == Access::Write {
             self.check_writable(node)?;
@@ -744,7 +807,7 @@ impl Vfs {
         Ok(insert_handle(&mut state, Opened::File { node, access }))
     }
 
-    /// Reads one byte range. A spooled file is read from the spool, for every handle on it. The size a node holds never limits a read, so a file that grows can be read to its new end.
+    /// Reads one byte range. A spooled file is read from the spool, for every handle on it. The size a node holds never limits a read, so a file that grows can be read to its new end. A link has no bytes: [`VfsError::NotSupported`].
     pub async fn read(
         &self,
         handle: HandleId,
@@ -760,6 +823,10 @@ impl Vfs {
                 let Some(found) = state.nodes.get(node) else {
                     return Err(VfsError::StaleHandle);
                 };
+                // A link has no bytes of its own. A read of the remote's would read what it points to.
+                if held_kind(*node, found) == Some(Kind::Link) {
+                    return Err(VfsError::NotSupported);
+                }
                 match &found.bytes {
                     Bytes::Spooled(id) => ReadSource::Spool {
                         id: *id,
@@ -829,7 +896,7 @@ impl Vfs {
         self.edit(node, Edit::Write { offset, data }).await
     }
 
-    /// Cuts or grows a file. A mount with no spool answers [`VfsError::ReadOnly`], a folder is [`VfsError::IsAFolder`], and a file the provider marks read-only is [`VfsError::AccessDenied`]. Nothing is spooled for that file. Cutting a clean file to zero reads nothing from the provider.
+    /// Cuts or grows a file. A mount with no spool answers [`VfsError::ReadOnly`], a folder is [`VfsError::IsAFolder`], a link is [`VfsError::NotSupported`], and a file the provider marks read-only is [`VfsError::AccessDenied`]. Nothing is spooled for that file. Cutting a clean file to zero reads nothing from the provider.
     pub async fn truncate(&self, node: NodeId, size: u64) -> Result<Attributes, VfsError> {
         self.check_writable(node)?;
         self.edit(node, Edit::SetLen(size)).await?;
@@ -839,7 +906,7 @@ impl Vfs {
 
     /// Sets the modified time of a spooled file. The upload sends that time with the file's bytes.
     ///
-    /// A clean or fetching file, and a folder, are left as they are: no provider call sets only a time, and fetching a whole file to send a time is not worth it. A mount with no spool is [`VfsError::ReadOnly`]. A node that is gone is [`VfsError::StaleHandle`].
+    /// A clean or fetching file, a folder, and a link are left as they are: no provider call sets only a time, and fetching a whole file to send a time is not worth it. A mount with no spool is [`VfsError::ReadOnly`]. A node that is gone is [`VfsError::StaleHandle`].
     pub async fn set_modified(
         &self,
         node: NodeId,
@@ -1127,7 +1194,7 @@ impl Vfs {
         Ok(Some(names.join("/")))
     }
 
-    /// What is at `path`: names as the mount shows them, joined with `/`, from the top of the mount. The empty path is the top. A name that is not there is [`VfsError::NotFound`], and a path through a file [`VfsError::NotAFolder`]. It reads the listings the core holds while they are fresh, as a lookup does.
+    /// What is at `path`: names as the mount shows them, joined with `/`, from the top of the mount. The empty path is the top. A name that is not there is [`VfsError::NotFound`], and a path through a file or a link [`VfsError::NotAFolder`]. It reads the listings the core holds while they are fresh, as a lookup does.
     pub async fn identify(&self, path: &str) -> Result<Identified, VfsError> {
         match self.item_at(path).await? {
             Some((id, _)) => Ok(Identified::Remote(self.provider.reference(&id))),
@@ -1146,7 +1213,7 @@ impl Vfs {
                     .await?
                     .1
                     .ok_or(VfsError::NotFound)?;
-                // The core knows a file is no folder: no listing is asked for it.
+                // The core knows a file or a link is no folder: no listing is asked for it.
                 if names.peek().is_some() && holder.kind() != Kind::Folder {
                     return Err(VfsError::NotAFolder);
                 }
@@ -1159,12 +1226,12 @@ impl Vfs {
         Ok(Some(found))
     }
 
-    /// The remote's picture of the file at `path`, read as [`Self::identify`] reads a path, with `size` as the longer side the caller asks for. [`Provider::thumbnail`] is asked only when the remote has the file's current bytes: a folder is [`Thumbnailed::NoPicture`], and a new file, a file with bytes in the spool, or a file a write is fetching is [`Thumbnailed::NotEligible`]. Reading the path can still list a folder, as a lookup does. The picture shows the bytes the remote had when it was asked, so a caller that keys it by the file's size and time reads those before it asks.
+    /// The remote's picture of the file at `path`, read as [`Self::identify`] reads a path, with `size` as the longer side the caller asks for. [`Provider::thumbnail`] is asked only when the remote has the file's current bytes: a folder or a link is [`Thumbnailed::NoPicture`], and a new file, a file with bytes in the spool, or a file a write is fetching is [`Thumbnailed::NotEligible`]. Reading the path can still list a folder, as a lookup does. The picture shows the bytes the remote had when it was asked, so a caller that keys it by the file's size and time reads those before it asks.
     pub async fn thumbnail(&self, path: &str, size: u32) -> Result<Thumbnailed, VfsError> {
         let Some((id, kind)) = self.item_at(path).await? else {
             return Ok(Thumbnailed::NotEligible);
         };
-        if kind == Kind::Folder {
+        if kind != Kind::File {
             return Ok(Thumbnailed::NoPicture);
         }
         if has_unsent_bytes(&self.state.lock().unwrap(), &id) {
@@ -1176,7 +1243,7 @@ impl Vfs {
         }
     }
 
-    /// Copies the item at `from` to `to` with the provider's own copy, so no bytes pass through this computer. Both are paths read as [`Self::identify`] reads a path, and `to` ends with the copy's name. A folder copies as a new folder and a provider copy of each file inside it, at every depth. One place decides, before anything changes, whether the copy may use the provider's copy, and answers [`Copied::NotEligible`] when it may not: the provider has no copy, the mount takes no writes, the copy's name stays on this computer, the destination takes no new item there, or a file has bytes the remote does not have or is only in the spool. The destination is checked first, so a copy that may not go there lists nothing of the source. A new file inside a folder whose name stays on this computer is left out: it never reaches the remote, and it is gone after an unmount (decision 0005, choice 14). An item already holding the name is [`VfsError::Conflict`].
+    /// Copies the item at `from` to `to` with the provider's own copy, so no bytes pass through this computer. Both are paths read as [`Self::identify`] reads a path, and `to` ends with the copy's name. A folder copies as a new folder and a provider copy of each file inside it, at every depth. One place decides, before anything changes, whether the copy may use the provider's copy, and answers [`Copied::NotEligible`] when it may not: the provider has no copy, the mount takes no writes, the copy's name stays on this computer, the destination takes no new item there, a file has bytes the remote does not have or is only in the spool, or a link. The provider has no copy of a link, and a filesystem copy fails at the link, because a mount never makes one. The destination is checked first, so a copy that may not go there lists nothing of the source. A new file inside a folder whose name stays on this computer is left out: it never reaches the remote, and it is gone after an unmount (decision 0005, choice 14). An item already holding the name is [`VfsError::Conflict`].
     ///
     /// Which items are copied, and under which names, is fixed when they are listed, before anything is made, so a folder copied into itself copies what it held before. Each file copies the bytes the remote has when the provider copies it: a file edited after it was listed copies them, as a filesystem copy that read it just before the edit would. Each item is made under the changes lock, one at a time, so a long copy never holds up the mount's other changes for its whole length. A copy that fails partway removes what it made, by item ID and newest first, before it answers, so the caller removes nothing. An item already gone counts as removed. A folder that still holds an item stays, and so does a file with bytes in the spool, from an edit through the mount since the copy made it. Any other failed removal stops the removing with the older items still there: [`CopyFailed::left_part`] says so. An item whose make call got no answer stays too, because nothing tells it from another program's.
     pub async fn copy(&self, from: &str, to: &str) -> Result<Copied, CopyFailed> {
@@ -1231,6 +1298,10 @@ impl Vfs {
         let mut at = 0;
         while at < plan.len() {
             let planned_id = plan[at].id.clone();
+            // The provider has no copy of a link.
+            if plan[at].kind == Kind::Link {
+                return Ok(Copied::NotEligible);
+            }
             if plan[at].kind == Kind::File {
                 if has_unsent_bytes(&self.state.lock().unwrap(), &planned_id) {
                     return Ok(Copied::NotEligible);
@@ -1283,6 +1354,7 @@ impl Vfs {
                         let work = self.provider.copy_file(&planned.id, &parent, &planned.name);
                         self.make_item(&parent, work).await?
                     }
+                    Kind::Link => unreachable!("the plan answers NotEligible for a link"),
                 };
                 made.push(item.id);
             }
@@ -1357,7 +1429,7 @@ impl Vfs {
         })
     }
 
-    /// Removes `name` from `parent`. `kind` is what the OS call removes: [`Kind::File`] for unlink, [`Kind::Folder`] for rmdir. The wrong kind is [`VfsError::IsAFolder`] or [`VfsError::NotAFolder`]. A new file is found in the folder listing and removed from the spool, with no change call. A folder that holds a new file is [`VfsError::NotEmpty`].
+    /// Removes `name` from `parent`. `kind` is what the OS call removes: [`Kind::Folder`] for rmdir, and [`Kind::File`] for unlink, which also removes a link. The wrong kind is [`VfsError::IsAFolder`] or [`VfsError::NotAFolder`]. A new file is found in the folder listing and removed from the spool, with no change call. A folder that holds a new file is [`VfsError::NotEmpty`].
     pub async fn remove(&self, parent: NodeId, name: &str, kind: Kind) -> Result<(), VfsError> {
         let _changes = self.lock_changes().await?;
         let parent_item = self.folder_of(parent)?;
@@ -1365,10 +1437,10 @@ impl Vfs {
         let Some(found) = found else {
             return Err(VfsError::NotFound);
         };
-        if found.kind() == Kind::Folder && kind == Kind::File {
+        if found.kind() == Kind::Folder && kind != Kind::Folder {
             return Err(VfsError::IsAFolder);
         }
-        if found.kind() == Kind::File && kind == Kind::Folder {
+        if found.kind() != Kind::Folder && kind == Kind::Folder {
             return Err(VfsError::NotAFolder);
         }
         let item = match found {
@@ -1427,7 +1499,7 @@ impl Vfs {
         Ok(())
     }
 
-    /// Renames `name` in `parent` to `new_name` in `new_parent`. The names are the names the OS sent, and the provider gets `new_name` unescaped: moving a duplicate shown as `a (2).txt` names the remote item `a (2).txt`. `if_exists` says what to do when `new_name` is taken. A rename of an item onto a name that another item in the destination also holds on the remote is [`VfsError::Conflict`]. A new file renamed over an item keeps its own node and bytes and takes that item's id. A new file renamed over an item the provider marks read-only is [`VfsError::AccessDenied`], and nothing is spooled for that item. Replacing a folder that holds a new file is [`VfsError::NotEmpty`]. On a provider whose ids are paths, a rename moves every node, new file, and place at or under the old path to the new one. A new file renamed or moved to a name the remote cannot hold there is the error [`Provider::check_new_item`] gives, and one moved into a folder the provider marks read-only, or the provider's answer to [`Provider::ask_may_add`] is no, is [`VfsError::AccessDenied`]. Nothing changes in either case, unless the new file takes an item's place or its new name stays on this computer.
+    /// Renames `name` in `parent` to `new_name` in `new_parent`. The names are the names the OS sent, and the provider gets `new_name` unescaped: moving a duplicate shown as `a (2).txt` names the remote item `a (2).txt`. `if_exists` says what to do when `new_name` is taken. A file and a link may replace each other, as `rename(2)` allows. A folder over anything that is not a folder is [`VfsError::NotAFolder`], and anything that is not a folder over a folder is [`VfsError::IsAFolder`]. A rename of an item onto a name that another item in the destination also holds on the remote is [`VfsError::Conflict`]. A new file renamed over a file keeps its own node and bytes and takes that file's id. A new file renamed over a link removes the link first, then takes the name as a new file, because a link has no bytes for it to take. A new file renamed over a file the provider marks read-only is [`VfsError::AccessDenied`], and nothing is spooled for that file. Replacing a folder that holds a new file is [`VfsError::NotEmpty`]. On a provider whose ids are paths, a rename moves every node, new file, and place at or under the old path to the new one. A new file renamed or moved to a name the remote cannot hold there is the error [`Provider::check_new_item`] gives, and one moved into a folder the provider marks read-only, or the provider's answer to [`Provider::ask_may_add`] is no, is [`VfsError::AccessDenied`]. Nothing changes in either case, unless the new file takes a file's place or its new name stays on this computer.
     pub async fn rename(
         &self,
         parent: NodeId,
@@ -1462,10 +1534,10 @@ impl Vfs {
             if if_exists == IfExists::Refuse {
                 return Err(VfsError::Conflict);
             }
-            if source.kind() == Kind::Folder && target.kind() == Kind::File {
+            if source.kind() == Kind::Folder && target.kind() != Kind::Folder {
                 return Err(VfsError::NotAFolder);
             }
-            if source.kind() == Kind::File && target.kind() == Kind::Folder {
+            if source.kind() != Kind::Folder && target.kind() == Kind::Folder {
                 return Err(VfsError::IsAFolder);
             }
         }
@@ -1724,7 +1796,7 @@ impl Vfs {
         }
     }
 
-    /// Whether `node` may be opened for write or cut: the mount has a spool, the node is a file by [`held_kind`], and the provider has not marked that file read-only. A node with no answer is [`VfsError::StaleHandle`]: this asks the provider nothing. A read-only file is [`VfsError::AccessDenied`].
+    /// Whether `node` may be opened for write or cut: the mount has a spool, the node is a file by [`held_kind`], and the provider has not marked that file read-only. A link is [`VfsError::NotSupported`]: a link opens for reading only. A node with no answer is [`VfsError::StaleHandle`]: this asks the provider nothing. A read-only file is [`VfsError::AccessDenied`].
     fn check_writable(&self, node: NodeId) -> Result<(), VfsError> {
         self.spool()?;
         let state = self.state.lock().unwrap();
@@ -1736,6 +1808,7 @@ impl Vfs {
             Some(Kind::File) if read_only(found) => Err(VfsError::AccessDenied),
             Some(Kind::File) => Ok(()),
             Some(Kind::Folder) => Err(VfsError::IsAFolder),
+            Some(Kind::Link) => Err(VfsError::NotSupported),
             None => Err(VfsError::StaleHandle),
         }
     }
@@ -2028,7 +2101,7 @@ impl Vfs {
         }
     }
 
-    /// Renames a new file. Its name and bytes stay in the spool. When it takes a new place, the core checks the new folder as it does for a create, which can ask the provider. A new file renamed over an item takes that item's id, so its bytes become the item's next bytes and the item keeps its id (decision 0005, choice 9). The node the item had is retired. A spooled handle on it reads its own bytes. On a provider whose ids stay with their items, a clean handle on it reads the item by id, so it reads the new bytes once they upload. On a provider whose ids are paths, a clean handle on it is [`VfsError::StaleHandle`] at once. An item the provider marks read-only is [`VfsError::AccessDenied`]: the new file stays as it is. A new file that does not take an item's id fails first with the error [`Provider::check_new_item`] gives for its new folder and name, or with [`VfsError::AccessDenied`] when that folder is marked read-only, or the provider's answer to [`Provider::ask_may_add`] is no, and nothing changes, unless its new name stays on this computer.
+    /// Renames a new file. Its name and bytes stay in the spool. When it takes a new place, the core checks the new folder as it does for a create, which can ask the provider. A new file renamed over a file takes that file's id, so its bytes become the file's next bytes and the file keeps its id (decision 0005, choice 9). A new file renamed over a link removes the link first, then takes the name as a new file, because a link has no bytes for it to take. The node the file had is retired. A spooled handle on it reads its own bytes. On a provider whose ids stay with their items, a clean handle on it reads the item by id, so it reads the new bytes once they upload. On a provider whose ids are paths, a clean handle on it is [`VfsError::StaleHandle`] at once. A file the provider marks read-only is [`VfsError::AccessDenied`]: the new file stays as it is. A new file that does not take a file's id fails first with the error [`Provider::check_new_item`] gives for its new folder and name, or with [`VfsError::AccessDenied`] when that folder is marked read-only, or the provider's answer to [`Provider::ask_may_add`] is no, and nothing changes, unless its new name stays on this computer.
     async fn rename_new(
         &self,
         node: NodeId,
@@ -2038,10 +2111,21 @@ impl Vfs {
         target: Option<Holder>,
         asked: Asked,
     ) -> Result<(), VfsError> {
-        // A new file renamed over an item takes that item's id and place, which the remote already holds. Any other rename gives the new file a place of its own.
-        if !matches!(target, Some(Holder::Item { .. })) {
-            self.check_new_file(new_parent, to, new_name).await?;
-        }
+        let target = match target {
+            // A link has no bytes for the new file to take, so the link goes and the new file takes the name as a new file. A refused name, or a failed remove, leaves the new file where it was.
+            Some(Holder::Item { item, .. }) if item.attributes.kind == Kind::Link => {
+                self.check_new_file(new_parent, to, new_name).await?;
+                self.remove_item(to, item.id).await?;
+                None
+            }
+            // A file: the new file takes its id and place, which the remote already holds.
+            Some(file @ Holder::Item { .. }) => Some(file),
+            // Any other rename gives the new file a place of its own.
+            target => {
+                self.check_new_file(new_parent, to, new_name).await?;
+                target
+            }
+        };
         let mut state = self.state.lock().unwrap();
         // A new file is always spooled.
         let Bytes::Spooled(spool_id) = state.nodes[&node].bytes else {
@@ -2609,6 +2693,28 @@ fn moved_path(moves: &[(ItemId, ItemId)], id: &ItemId) -> ItemId {
         }
     }
     current
+}
+
+/// The places of `folder` and of each folder above it, from the top of the mount down. Empty for the top. `None` when the core holds no node for a folder on the way.
+fn places_above<'a>(state: &'a State, folder: &'a ItemId) -> Option<Vec<&'a Place>> {
+    let mut places = Vec::new();
+    let mut folder = folder;
+    loop {
+        let node = state.nodes.get(state.by_item.get(folder)?)?;
+        match &node.identity {
+            // Only the root has no place.
+            Identity::Item { place: None, .. } => break,
+            Identity::Item {
+                place: Some(above), ..
+            } => {
+                places.push(above);
+                folder = &above.folder;
+            }
+            _ => return None,
+        }
+    }
+    places.reverse();
+    Some(places)
 }
 
 /// Whether `node` still has the id a call asked the provider about. On a provider whose ids are paths, a rename can move the node, or retire it, while the call waits.

@@ -15,7 +15,7 @@ use super::Life;
 /// The core keeps no parent for a node. libfuse uses this inode (`FUSE_UNKNOWN_INO`) when a filesystem does not know an entry's inode.
 const UNKNOWN_INODE: u64 = 0xffff_ffff;
 
-/// Serves one `Vfs`. A callback that may reach the provider answers from a tokio task, so a slow call never holds up the session thread. `forget`, `opendir`, `readdir` past offset 0, and the two releases answer in place. They touch the core's own state, and the last writer's release also writes the file's small spool record, with no sync. `flush` is left out: every write is in the spool before it answers, and macFUSE closes fine without it. `mknod` is left out because FSKit uses `create`. `fsyncdir` is left out. `access` is left out: macOS asks it for `W_OK` before it renames or removes a file too, so an answer from the mode would stop a rename or a trash of a read-only file. The xattr calls are left out: macFUSE then keeps extended attributes in `._name` files, which the core keeps on this computer, and answering `ENOTSUP` does not stop those files. `readlink` is left out: a mount shows no symbolic links.
+/// Serves one `Vfs`. A callback that may reach the provider answers from a tokio task, so a slow call never holds up the session thread. `forget`, `opendir`, `readdir` past offset 0, and the two releases answer in place. They touch the core's own state, and the last writer's release also writes the file's small spool record, with no sync. `flush` is left out: every write is in the spool before it answers, and macFUSE closes fine without it. `mknod` is left out because FSKit uses `create`. `fsyncdir` is left out. `access` is left out: macOS asks it for `W_OK` before it renames or removes a file too, so an answer from the mode would stop a rename or a trash of a read-only file. The xattr calls are left out: macFUSE then keeps extended attributes in `._name` files, which the core keeps on this computer, and answering `ENOTSUP` does not stop those files. `readlink` gives a link's target from the core. `link` and `symlink` answer `ENOTSUP`: a mount never makes a link.
 pub(super) struct Fs {
     pub(super) vfs: Arc<Vfs>,
     pub(super) runtime: tokio::runtime::Handle,
@@ -68,6 +68,16 @@ impl Reply {
     fn attr(mut self, attr: &libc::stat) {
         // SAFETY: this request has not been answered. `attr` is the system `struct stat`.
         unsafe { (self.sys.reply_attr)(self.req, attr, crate::TTL.as_secs_f64()) };
+        self.answered = true;
+    }
+
+    fn readlink(mut self, target: &str) {
+        // A target the core builds never holds a NUL. One that does cannot be sent.
+        let Ok(link) = CString::new(target) else {
+            return self.err(libc::EIO);
+        };
+        // SAFETY: this request has not been answered. libfuse copies `link` before it returns.
+        unsafe { (self.sys.reply_readlink)(self.req, link.as_ptr()) };
         self.answered = true;
     }
 
@@ -156,7 +166,7 @@ pub(super) static OPS: FuseLowlevelOps = FuseLowlevelOps {
     forget: Some(ll_forget),
     getattr: Some(ll_getattr),
     setattr: Some(ll_setattr),
-    readlink: None,
+    readlink: Some(ll_readlink),
     mknod: None,
     mkdir: Some(ll_mkdir),
     unlink: Some(ll_unlink),
@@ -221,6 +231,19 @@ extern "C" fn ll_getattr(req: Req, ino: u64, _fi: *mut FuseFileInfo) {
         let node = NodeId(ino);
         match vfs.attributes(node).await {
             Ok(attributes) => reply.attr(&shown.stat(node, &attributes)),
+            Err(error) => reply.err(crate::errno(&error)),
+        }
+    });
+}
+
+extern "C" fn ll_readlink(req: Req, ino: u64) {
+    // SAFETY: libfuse calls this with a request for this session.
+    let fs = unsafe { session(req) };
+    let reply = Reply::new(fs, req);
+    let vfs = Arc::clone(&fs.vfs);
+    fs.runtime.spawn(async move {
+        match vfs.read_link(NodeId(ino)).await {
+            Ok(target) => reply.readlink(&target),
             Err(error) => reply.err(crate::errno(&error)),
         }
     });
@@ -460,6 +483,7 @@ fn add(
     st.st_mode = match kind {
         Kind::Folder => libc::S_IFDIR,
         Kind::File => libc::S_IFREG,
+        Kind::Link => libc::S_IFLNK,
     };
     let free = &mut buf[*used..];
     // SAFETY: `free` is the unused tail of this reply's buffer, and `name` is NUL-terminated. libfuse writes the entry only when it fits, and returns the bytes it needs either way.
@@ -721,6 +745,7 @@ impl Shown {
         st.st_mode = match attributes.kind {
             Kind::Folder => libc::S_IFDIR,
             Kind::File => libc::S_IFREG,
+            Kind::Link => libc::S_IFLNK,
         } | perm;
         st.st_nlink = nlink as libc::nlink_t;
         st.st_uid = self.uid;
@@ -851,6 +876,19 @@ mod tests {
         assert_eq!(
             shown(true).stat(NodeId(4), &read_only).st_mode & 0o777,
             0o500
+        );
+    }
+
+    #[test]
+    fn stat_for_a_link() {
+        let st = shown(true).stat(NodeId(8), &attributes(Kind::Link, 5));
+        assert_eq!(st.st_mode, libc::S_IFLNK | 0o777);
+        assert_eq!(st.st_nlink, 1);
+        assert_eq!(
+            shown(false)
+                .stat(NodeId(8), &attributes(Kind::Link, 5))
+                .st_mode,
+            libc::S_IFLNK | 0o777
         );
     }
 

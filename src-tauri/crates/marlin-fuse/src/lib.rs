@@ -90,7 +90,7 @@ pub(crate) async fn set_attributes(
 }
 
 impl Shown {
-    /// The mode and link count of a node. A node has write permission when the mount takes writes and the provider has not marked it read-only: a folder `0o700` or `0o500`, a file `0o600` or `0o400`. A folder has 2 links. A file has 1.
+    /// The mode and link count of a node. A node has write permission when the mount takes writes and the provider has not marked it read-only: a folder `0o700` or `0o500`, a file `0o600` or `0o400`. A link's own mode means nothing to the OS, and `0o777` is what Linux shows. A folder has 2 links. A file and a link have 1.
     pub(crate) fn mode_and_links(self, attributes: &Attributes) -> (u16, u32) {
         let writable = self.writable && !attributes.read_only;
         match (attributes.kind, writable) {
@@ -98,6 +98,7 @@ impl Shown {
             (Kind::Folder, false) => (0o500, 2),
             (Kind::File, true) => (0o600, 1),
             (Kind::File, false) => (0o400, 1),
+            (Kind::Link, _) => (0o777, 1),
         }
     }
 }

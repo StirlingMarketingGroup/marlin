@@ -191,6 +191,7 @@ The provider call counts toward the mount's [health](#health), and it has the ti
 - The copy's name stays on this computer, such as a `._name` file on macOS.
 - The folder of `to` takes no new file under that name: a read-only folder, a folder the remote says no for ([decision 0014](decisions/0014-the-core-asks-once-whether-a-folder-takes-new-files.md)), or a place the provider refuses, such as `Shared drives`.
 - A file to copy, at any depth inside a folder, is only in the spool, has bytes in the spool, or has bytes a write is fetching. The remote's copy would hold old bytes or none.
+- A link, at any depth inside a folder. The provider has no copy of a link ([decision 0018](decisions/0018-a-mount-shows-a-link-as-a-link.md)).
 
 The helper checks `to` first, so a copy that may not go there, or onto a taken name, answers before it lists anything of `from`.
 

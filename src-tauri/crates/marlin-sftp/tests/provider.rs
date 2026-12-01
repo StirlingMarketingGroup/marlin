@@ -2,7 +2,7 @@
 
 #![cfg(unix)]
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fs;
 use std::future::Future;
 use std::os::unix::fs::{symlink, MetadataExt, PermissionsExt};
@@ -14,9 +14,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use marlin_sftp::{add_server, Config, SftpAccount, SftpProvider};
 use marlin_test_sshd::{Proxy, Sshd};
-use marlin_vfs::{
-    Access, ItemId, Kind, Options, Provider, Revision, Space, Spool, Vfs, VfsError, POSIX,
-};
+use marlin_vfs::{Access, ItemId, Kind, Options, Provider, Space, Spool, Vfs, VfsError, POSIX};
 use russh::keys::{Algorithm, PrivateKey};
 use russh::server::{Auth, Handler, Msg, Server, Session};
 use russh::{Channel, ChannelId};
@@ -111,17 +109,6 @@ impl Harness {
     }
 }
 
-/// Lists `folder` and every folder under it, and adds each path under `folder` to `out`.
-async fn walk(provider: &SftpProvider, folder: &str, depth: usize, out: &mut BTreeSet<String>) {
-    assert!(depth <= 10, "the walk passed depth 10 at {folder}");
-    for item in provider.list(&ItemId(folder.to_string())).await.unwrap() {
-        out.insert(item.id.0.clone());
-        if item.attributes.kind == Kind::Folder {
-            Box::pin(walk(provider, &item.id.0, depth + 1, out)).await;
-        }
-    }
-}
-
 #[tokio::test]
 async fn sshd_shows_listings_reads_links_and_failures() {
     marlin_test_keychain::install();
@@ -192,15 +179,22 @@ async fn sshd_shows_listings_reads_links_and_failures() {
         fs::create_dir_all(links.join("dir")).unwrap();
         fs::write(links.join("target.txt"), b"target-bytes").unwrap();
         fs::write(links.join("dir/inner.txt"), b"inner").unwrap();
-        for (name, to) in [
-            ("link-file", "target.txt"),
-            ("link-dir", "dir"),
-            ("broken", "missing"),
-            ("loop-a", "loop-b"),
-            ("loop-b", "loop-a"),
-            ("self", "."),
-            ("parent", ".."),
-        ] {
+        let absolute = links.join("dir");
+        let above = "../../../../../../../../../../../../../../../../../../../../etc";
+        let made = [
+            ("link-file", "target.txt".to_string()),
+            ("link-dir", "dir".to_string()),
+            ("broken", "missing".to_string()),
+            ("loop-a", "loop-b".to_string()),
+            ("loop-b", "loop-a".to_string()),
+            ("self", ".".to_string()),
+            ("parent", "..".to_string()),
+            ("absolute", absolute.to_string_lossy().into_owned()),
+            ("above", above.to_string()),
+            ("slash", "dir/".to_string()),
+            ("middle", "dir/../target.txt".to_string()),
+        ];
+        for (name, to) in &made {
             symlink(to, links.join(name)).unwrap();
         }
         let shown = provider.list(&id_of(&links)).await.unwrap();
@@ -208,63 +202,78 @@ async fn sshd_shows_listings_reads_links_and_failures() {
             .iter()
             .map(|item| (item.name.as_str(), item))
             .collect();
+        let mut listed = by_name.keys().copied().collect::<BTreeSet<_>>();
+        assert!(listed.remove("dir"));
+        assert!(listed.remove("target.txt"));
         assert_eq!(
-            by_name.keys().copied().collect::<BTreeSet<_>>(),
-            BTreeSet::from(["dir", "link-dir", "link-file", "target.txt"])
+            listed,
+            made.iter().map(|(name, _)| *name).collect::<BTreeSet<_>>()
         );
-        assert_eq!(
-            (
-                by_name["link-file"].attributes.kind,
-                by_name["link-file"].attributes.size
-            ),
-            (Kind::File, 12)
-        );
-        assert_eq!(by_name["link-dir"].attributes.kind, Kind::Folder);
-        let inner = provider
-            .list(&id_of(&links.join("link-dir")))
-            .await
-            .unwrap();
-        assert_eq!(
-            inner
-                .iter()
-                .map(|item| item.name.as_str())
-                .collect::<Vec<_>>(),
-            ["inner.txt"]
-        );
-
-        // Links from b to c and from c back to b. Through a's link to b, no link of b or c points at the folder listed or above it, so only the rule that a folder reached through a link shows no folder link keeps the walk finite.
-        let tree = harness.root.join("tree");
-        let links = [("a", "b"), ("b", "c"), ("c", "b")];
-        for (folder, to) in links {
-            fs::create_dir_all(tree.join(folder)).unwrap();
-            fs::write(tree.join(folder).join("file"), folder).unwrap();
-            symlink(
-                format!("../{to}"),
-                tree.join(folder).join(format!("to-{to}")),
-            )
-            .unwrap();
+        for (name, to) in &made {
+            let item = by_name[name];
+            assert_eq!(item.attributes.kind, Kind::Link, "{name}");
+            assert_eq!(item.attributes.size, to.len() as u64, "{name}");
+            assert_eq!(item.attributes.revision, None, "{name}");
         }
-        let mut walked = BTreeSet::new();
-        walk(&provider, &tree.to_string_lossy(), 0, &mut walked).await;
-        let tree = tree.to_string_lossy();
-        let expected: BTreeSet<_> = [
-            "a",
-            "a/file",
-            "a/to-b",
-            "a/to-b/file",
-            "b",
-            "b/file",
-            "b/to-c",
-            "b/to-c/file",
-            "c",
-            "c/file",
-            "c/to-b",
-            "c/to-b/file",
-        ]
-        .iter()
-        .map(|path| format!("{tree}/{path}"))
-        .collect();
-        assert_eq!(walked, expected);
+        assert_eq!(
+            provider
+                .item(&by_name["link-dir"].id)
+                .await
+                .unwrap()
+                .attributes
+                .kind,
+            Kind::Link
+        );
+        // The same text the symlink was made from. On a Mac a temp folder sits under `/var`, a link to `/private/var`, and the server resolves that text the same way.
+        let parts = |path: &Path| {
+            path.to_string_lossy()
+                .split('/')
+                .filter(|part| !part.is_empty())
+                .map(str::to_string)
+                .collect::<Vec<_>>()
+        };
+        let link_names = parts(&links);
+        let plus = |name: &str| {
+            let mut names = link_names.clone();
+            names.push(name.to_string());
+            names
+        };
+        assert_eq!(
+            provider.read_link(&by_name["link-file"].id).await.unwrap(),
+            plus("target.txt")
+        );
+        assert_eq!(
+            provider.read_link(&by_name["link-dir"].id).await.unwrap(),
+            plus("dir")
+        );
+        assert_eq!(
+            provider.read_link(&by_name["broken"].id).await.unwrap(),
+            plus("missing")
+        );
+        assert_eq!(
+            provider.read_link(&by_name["self"].id).await.unwrap(),
+            link_names
+        );
+        assert_eq!(
+            provider.read_link(&by_name["parent"].id).await.unwrap(),
+            parts(links.parent().unwrap())
+        );
+        assert_eq!(
+            provider.read_link(&by_name["absolute"].id).await.unwrap(),
+            parts(&absolute)
+        );
+        assert_eq!(
+            provider.read_link(&by_name["above"].id).await.unwrap(),
+            vec!["etc".to_string()]
+        );
+        assert_eq!(
+            provider.read_link(&by_name["slash"].id).await.unwrap(),
+            plus("dir")
+        );
+        assert_eq!(
+            provider.read_link(&by_name["middle"].id).await.unwrap(),
+            plus("target.txt")
+        );
 
         assert_eq!(
             provider.list(&id_of(&data)).await,
@@ -389,7 +398,7 @@ async fn a_connection_that_goes_silent_ends_and_the_call_runs_again() {
     .await;
 }
 
-/// An SSH server inside the test, with password sign-in. Its SFTP server offers only `posix-rename@openssh.com` (and `statvfs@openssh.com` when asked), so no `limits`, and it answers one request at a time.
+/// An SSH server inside the test, with password sign-in. Its SFTP server offers `statvfs@openssh.com` when asked and no other extension, so no `limits`, and it answers one request at a time.
 struct Fake {
     port: u16,
     server: FakeServer,
@@ -418,8 +427,6 @@ struct FakeServer {
     statvfs_asked: Arc<AtomicUsize>,
     /// How many `mkdir` requests came.
     mkdirs: Arc<AtomicUsize>,
-    /// How many opens asked to write.
-    writes: Arc<AtomicUsize>,
     channels: Arc<Mutex<HashMap<ChannelId, Channel<Msg>>>>,
 }
 
@@ -489,7 +496,7 @@ impl Handler for FakeServer {
                 offers_statvfs: Arc::clone(&self.offers_statvfs),
                 statvfs_asked: Arc::clone(&self.statvfs_asked),
                 mkdirs: Arc::clone(&self.mkdirs),
-                writes: Arc::clone(&self.writes),
+                listed: HashSet::new(),
             },
         )
         .await;
@@ -497,7 +504,7 @@ impl Handler for FakeServer {
     }
 }
 
-/// `/` is a folder. `/short` is the 100,000 bytes of `pattern`, read at most 1,000 bytes per answer. `/denied` is a path the user may not read. Listing `/gone` or `/hidden` answers a generic failure: a stat says `/gone` is not there and `/hidden` may not be read.
+/// `/` is a folder. `/short` is the 100,000 bytes of `pattern`, read at most 1,000 bytes per answer. `/denied` is a path the user may not read. Listing `/gone` or `/hidden` answers a generic failure: a stat says `/gone` is not there and `/hidden` may not be read. Listing `/odd` gives a folder `real` and a link named `a/link`, a name no real server sends.
 struct FakeSftp {
     hang: Arc<Notify>,
     /// The first stat of `/lost` answers that the connection was lost. Every later one answers a folder.
@@ -505,7 +512,8 @@ struct FakeSftp {
     offers_statvfs: Arc<AtomicBool>,
     statvfs_asked: Arc<AtomicUsize>,
     mkdirs: Arc<AtomicUsize>,
-    writes: Arc<AtomicUsize>,
+    /// The folder handles already read to their end.
+    listed: HashSet<String>,
 }
 
 impl russh_sftp::server::Handler for FakeSftp {
@@ -521,9 +529,6 @@ impl russh_sftp::server::Handler for FakeSftp {
         _extensions: HashMap<String, String>,
     ) -> Result<Version, Self::Error> {
         let mut version = Version::new();
-        // So a replace gets past its first check, to the link rule the fake's `/link` tests.
-        let posix_rename = ("posix-rename@openssh.com".to_string(), "1".to_string());
-        version.extensions.extend([posix_rename]);
         if self.offers_statvfs.load(Ordering::SeqCst) {
             let statvfs = ("statvfs@openssh.com".to_string(), "2".to_string());
             version.extensions.extend([statvfs]);
@@ -541,23 +546,9 @@ impl russh_sftp::server::Handler for FakeSftp {
         Err(StatusCode::PermissionDenied)
     }
 
+    // The fake holds no links, so a path's own attributes are the ones `stat` gives.
     async fn lstat(&mut self, id: u32, path: String) -> Result<Attrs, Self::Error> {
-        if path == "/link" {
-            let mut attrs = FileAttributes::empty();
-            attrs.set_symlink(true);
-            return Ok(Attrs { id, attrs });
-        }
         self.stat(id, path).await
-    }
-
-    async fn realpath(&mut self, id: u32, path: String) -> Result<Name, Self::Error> {
-        if path == "/link" {
-            return Ok(Name {
-                id,
-                files: vec![File::dummy("/link")],
-            });
-        }
-        Err(self.unimplemented())
     }
 
     async fn mkdir(
@@ -584,24 +575,40 @@ impl russh_sftp::server::Handler for FakeSftp {
         }
     }
 
-    async fn opendir(&mut self, _id: u32, path: String) -> Result<Handle, Self::Error> {
+    async fn opendir(&mut self, id: u32, path: String) -> Result<Handle, Self::Error> {
         match path.as_str() {
             "/denied" => Err(StatusCode::PermissionDenied),
             "/gone" | "/hidden" => Err(StatusCode::Failure),
+            "/odd" => Ok(Handle { id, handle: path }),
             _ => Err(StatusCode::OpUnsupported),
         }
+    }
+
+    async fn readdir(&mut self, id: u32, handle: String) -> Result<Name, Self::Error> {
+        if !self.listed.insert(handle) {
+            return Err(StatusCode::Eof);
+        }
+        let mut folder = FileAttributes::default();
+        folder.set_dir(true);
+        let mut link = FileAttributes::default();
+        link.set_symlink(true);
+        let mut real = File::dummy("real");
+        real.attrs = folder;
+        let mut odd = File::dummy("a/link");
+        odd.attrs = link;
+        Ok(Name {
+            id,
+            files: vec![real, odd],
+        })
     }
 
     async fn open(
         &mut self,
         id: u32,
         filename: String,
-        flags: OpenFlags,
+        _flags: OpenFlags,
         _attrs: FileAttributes,
     ) -> Result<Handle, Self::Error> {
-        if flags.contains(OpenFlags::WRITE) {
-            self.writes.fetch_add(1, Ordering::SeqCst);
-        }
         match filename.as_str() {
             "/hang" => {
                 self.hang.notify_one();
@@ -668,7 +675,6 @@ impl Fake {
             offers_statvfs: Arc::new(AtomicBool::new(false)),
             statvfs_asked: Arc::new(AtomicUsize::new(0)),
             mkdirs: Arc::new(AtomicUsize::new(0)),
-            writes: Arc::new(AtomicUsize::new(0)),
             channels: Arc::new(Mutex::new(HashMap::new())),
         };
         let fake = server.clone();
@@ -861,6 +867,23 @@ async fn a_denied_path_is_access_denied() {
             provider.read(&denied, 0, 1).await,
             Err(VfsError::AccessDenied)
         );
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_listed_name_holding_a_slash_is_left_out() {
+    marlin_test_keychain::install();
+    within(async {
+        let (_fake, provider) = Fake::signed_in().await;
+        let listed: Vec<String> = provider
+            .list(&ItemId("/odd".into()))
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|item| item.id.0)
+            .collect();
+        assert_eq!(listed, ["/odd/real"]);
     })
     .await;
 }
@@ -1244,6 +1267,24 @@ async fn sshd_makes_moves_and_removes_folders_and_files() {
             .unwrap();
         assert!(!folder.join("the-link").exists());
         assert_eq!(fs::read(folder.join("target.txt")).unwrap(), b"keep");
+
+        symlink("missing", folder.join("broken")).unwrap();
+        let moved_link = provider
+            .rename(
+                &id_of(&folder.join("broken")),
+                &parent,
+                &parent,
+                "broken-moved",
+                None,
+            )
+            .await
+            .unwrap();
+        assert_eq!(moved_link.attributes.kind, Kind::Link);
+        assert_eq!(moved_link.id, id_of(&folder.join("broken-moved")));
+        assert!(fs::symlink_metadata(folder.join("broken-moved"))
+            .unwrap()
+            .file_type()
+            .is_symlink());
     })
     .await;
 }
@@ -1380,51 +1421,79 @@ async fn sshd_uploads_through_a_temporary_name_and_keeps_permissions() {
 
         fs::write(folder.join("link-target.bin"), b"target-old").unwrap();
         symlink("link-target.bin", folder.join("the-link")).unwrap();
-        let link = id_of(&folder.join("the-link"));
-        let link_item = provider.item(&link).await.unwrap();
-        let link_base = link_item.attributes.revision.unwrap();
-        let link_bytes = scratch.path().join("link-bytes.bin");
-        fs::write(&link_bytes, b"target-new").unwrap();
-        provider
-            .replace_bytes(&link, &link_bytes, &link_base, next_modified, &|_| {})
+        let target = provider
+            .item(&id_of(&folder.join("link-target.bin")))
             .await
             .unwrap();
         assert_eq!(
-            fs::read(folder.join("link-target.bin")).unwrap(),
-            b"target-new"
+            provider
+                .replace_bytes(
+                    &id_of(&folder.join("the-link")),
+                    &source,
+                    target.attributes.revision.as_ref().unwrap(),
+                    next_modified,
+                    &|_| {}
+                )
+                .await,
+            Err(VfsError::NotSupported)
         );
+        assert!(names_of(&folder)
+            .iter()
+            .all(|name| !name.starts_with(".marlin-")));
         assert!(fs::symlink_metadata(folder.join("the-link"))
             .unwrap()
             .file_type()
             .is_symlink());
+        assert_eq!(
+            fs::read(folder.join("link-target.bin")).unwrap(),
+            b"target-old"
+        );
 
-        // A link pointed elsewhere during the upload, and its old target removed, is a conflict, and the new target does not change.
-        fs::write(folder.join("other-target.bin"), b"other").unwrap();
-        let link_item = provider.item(&link).await.unwrap();
-        let progress = {
+        // Another client swaps the file for a link during the upload. The link has the file's size and modified second, so only its kind tells the two apart.
+        let swapped = folder.join("swapped.bin");
+        fs::write(&swapped, b"ten bytes!").unwrap();
+        let swapped_base = provider
+            .item(&id_of(&swapped))
+            .await
+            .unwrap()
+            .attributes
+            .revision
+            .unwrap();
+        let swap = {
             let folder = folder.clone();
+            let done = AtomicBool::new(false);
             move |_n: u64| {
-                if fs::read_link(folder.join("the-link")).unwrap() == Path::new("link-target.bin") {
-                    fs::remove_file(folder.join("the-link")).unwrap();
-                    symlink("other-target.bin", folder.join("the-link")).unwrap();
-                    fs::remove_file(folder.join("link-target.bin")).unwrap();
+                if done.swap(true, Ordering::SeqCst) {
+                    return;
                 }
+                let link = folder.join("swap-link");
+                // Ten characters, as the file holds ten bytes.
+                symlink("link-ten.b", &link).unwrap();
+                let touched = std::process::Command::new("touch")
+                    .arg("-h")
+                    .arg("-r")
+                    .arg(folder.join("swapped.bin"))
+                    .arg(&link)
+                    .status()
+                    .unwrap();
+                assert!(touched.success());
+                fs::rename(&link, folder.join("swapped.bin")).unwrap();
             }
         };
         assert_eq!(
             provider
                 .replace_bytes(
-                    &link,
-                    &link_bytes,
-                    link_item.attributes.revision.as_ref().unwrap(),
+                    &id_of(&swapped),
+                    &source,
+                    &swapped_base,
                     next_modified,
-                    &progress,
+                    &swap
                 )
                 .await,
             Err(VfsError::Conflict)
         );
-        assert!(!folder.join("link-target.bin").exists());
-        assert_eq!(fs::read(folder.join("other-target.bin")).unwrap(), b"other");
+        assert_eq!(fs::read_link(&swapped).unwrap(), Path::new("link-ten.b"));
+        wait_until_no_temporary(&folder).await;
 
         let locked = folder.join("locked.bin");
         fs::write(&locked, b"locked").unwrap();
@@ -1662,31 +1731,6 @@ async fn a_change_runs_once_more_only_while_nothing_changed() {
             Err(VfsError::Offline)
         );
         assert_eq!(fake.server.mkdirs.load(Ordering::SeqCst), 1);
-    })
-    .await;
-}
-
-#[tokio::test]
-async fn a_link_the_server_does_not_resolve_is_not_replaced() {
-    marlin_test_keychain::install();
-    within(async {
-        let (fake, provider) = Fake::signed_in().await;
-        let scratch = tempfile::tempdir().unwrap();
-        let source = scratch.path().join("source.bin");
-        fs::write(&source, b"bytes").unwrap();
-        assert_eq!(
-            provider
-                .replace_bytes(
-                    &ItemId("/link".into()),
-                    &source,
-                    &Revision("0:0".into()),
-                    UNIX_EPOCH,
-                    &|_| {}
-                )
-                .await,
-            Err(VfsError::NotSupported)
-        );
-        assert_eq!(fake.server.writes.load(Ordering::SeqCst), 0);
     })
     .await;
 }
