@@ -26,7 +26,7 @@ import SymlinkBadge from './SymlinkBadge';
 import UnsentFiles from './UnsentFiles';
 import type { IconProps } from 'phosphor-react';
 import { useAppStore } from '../store/useAppStore';
-import { useCallback, useEffect, useState, MouseEvent, useRef } from 'react';
+import { useCallback, useEffect, useMemo, useState, MouseEvent, useRef } from 'react';
 import { invoke } from '@tauri-apps/api/core';
 import {
   SystemDrive,
@@ -37,7 +37,7 @@ import {
 } from '../types';
 import { getCurrentWindow } from '@tauri-apps/api/window';
 import { useToastStore } from '../store/useToastStore';
-import { followMounts } from '../store/useMountStore';
+import { commandError, followMounts, unmountBeforeRemoval } from '../store/useMountStore';
 import { useDragStore } from '../store/useDragStore';
 import { useSidebarDropZone } from '../hooks/useDragDetector';
 import { usePlatform } from '@/hooks/usePlatform';
@@ -216,7 +216,7 @@ export default function Sidebar() {
     }
   }, []);
 
-  // Fetch system drives, Google accounts, and SMB servers on component mount
+  // Loads the system drives and the saved Google, SMB, and SFTP accounts when the sidebar first shows.
   useEffect(() => {
     void fetchSystemDrives();
     loadGoogleAccounts();
@@ -224,11 +224,20 @@ export default function Sidebar() {
     loadSftpServers();
   }, [fetchSystemDrives, loadGoogleAccounts, loadSmbServers, loadSftpServers]);
 
-  // With a saved account the window lists the helper's mounts, which starts the helper. With none, it sends no mount command and starts no helper.
+  // With a saved account the window lists the helper's mounts, which starts the helper, and mounts each saved Google account. SFTP and SMB servers mount in #692 and #695. With no saved account, it sends no mount command and starts no helper.
   const hasSavedAccount = googleAccounts.length + smbServers.length + sftpServers.length > 0;
+  const savedMounts = useMemo(
+    () =>
+      googleAccounts.flatMap((account) =>
+        account.mountName === null
+          ? []
+          : [{ provider: 'gdrive', account: account.email, name: account.mountName }]
+      ),
+    [googleAccounts]
+  );
   useEffect(() => {
-    void followMounts(hasSavedAccount);
-  }, [hasSavedAccount]);
+    void followMounts(hasSavedAccount, savedMounts);
+  }, [hasSavedAccount, savedMounts]);
 
   // Removable drives can mount after the sidebar is already rendered.
   useEffect(() => {
@@ -311,6 +320,7 @@ export default function Sidebar() {
     setDisconnectingAccounts((prev) => new Set(prev).add(account.email));
 
     try {
+      await unmountBeforeRemoval('gdrive', account.email);
       await removeGoogleAccount(account.email);
       addToast({
         type: 'success',
@@ -321,7 +331,7 @@ export default function Sidebar() {
       console.error('Failed to disconnect Google account:', error);
       addToast({
         type: 'error',
-        message: 'Failed to disconnect Google account',
+        message: `Could not disconnect ${account.displayName || account.email}: ${commandError(error).message}`,
         duration: 5000,
       });
     } finally {

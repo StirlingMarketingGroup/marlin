@@ -2,10 +2,10 @@
 
 `marlin-fuse` serves one [mount core](mount-core.md) `Vfs` to Linux as a FUSE mount. The [mount helper](mount-helper.md) uses it on Linux. The same crate serves macOS through macFUSE: see [macOS mount adapter](mount-macos.md). The adapter serves writes when `Vfs::writable()` is true, and mounts read-only otherwise. [Decision 0005](decisions/0005-mount-writes.md) says how a write works. A mount the helper makes takes writes when the helper gives it a spool: see [Unsent files](mount-helper.md#unsent-files).
 
-The helper mounts a Google account, a saved SFTP server, or a saved SMB server through it: see [Providers](mount-helper.md#providers). No part of the UI asks for a mount yet (#377).
+The helper mounts a Google account, a saved SFTP server, or a saved SMB server through it: see [Providers](mount-helper.md#providers). Marlin mounts each saved Google account by itself when it opens ([The window](mount-helper.md#the-window)); #692 and #695 add saved SFTP and SMB servers.
 
 **Covers:** `src-tauri/crates/marlin-fuse/` except its macOS half (`src/macos.rs`, `src/macos/`, `test-on-mac.sh`), and the adapter wiring in `src-tauri/crates/marlin-mount/src/adapter.rs`
-**Checked against the code:** 2026-11-30
+**Checked against the code:** 2026-12-01
 
 The design is in [decision 0001](decisions/0001-mount-architecture.md), choices 2 and 6.
 

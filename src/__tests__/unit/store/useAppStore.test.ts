@@ -797,6 +797,31 @@ describe('useAppStore', () => {
       ]);
     });
 
+    it('emits google-accounts:changed after an account is added or removed', async () => {
+      mockInvoke.mockResolvedValue({
+        email: 'a@example.com',
+        displayName: 'A',
+        mountName: 'gdrive-a@example.com',
+      });
+
+      await useAppStore.getState().addGoogleAccount();
+
+      expect(mockEmit).toHaveBeenCalledWith('google-accounts:changed');
+
+      mockEmit.mockClear();
+      mockInvoke.mockResolvedValue(undefined);
+      await useAppStore.getState().removeGoogleAccount('a@example.com');
+
+      expect(mockEmit).toHaveBeenCalledWith('google-accounts:changed');
+
+      mockEmit.mockClear();
+      mockInvoke.mockRejectedValue(new Error('still mounted'));
+      await expect(useAppStore.getState().removeGoogleAccount('a@example.com')).rejects.toThrow(
+        'still mounted'
+      );
+      expect(mockEmit).not.toHaveBeenCalled();
+    });
+
     it('sends the email as loginHint when signing in to a named account', async () => {
       mockInvoke.mockResolvedValue({
         email: 'a@example.com',
