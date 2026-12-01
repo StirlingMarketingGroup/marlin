@@ -14,12 +14,12 @@ use std::ffi::OsStr;
 #[cfg(any(target_os = "windows", target_os = "linux"))]
 use std::ffi::OsString;
 use std::fs;
-use std::io::{ErrorKind, Read, Seek, Write};
+use std::io::{ErrorKind, Read, Seek};
 use std::path::Path;
 use std::path::PathBuf;
 use std::process::Command as OsCommand;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 use tauri::{command, AppHandle, Emitter, Manager};
 use tokio::process::Command as TokioCommand;
@@ -7295,56 +7295,98 @@ fn read_prefs_value() -> Result<Value, String> {
     Ok(v)
 }
 
+/// Held by each command that changes `preferences.json`, from its read of the file to its write. Some of these commands are async and run on several threads at once, so without it one could write back a file it read before another's change.
+static PREFS_WRITE: Mutex<()> = Mutex::new(());
+
 fn write_prefs_value(v: &Value) -> Result<(), String> {
     let path = preferences_path()?;
-    let mut file =
-        fs::File::create(&path).map_err(|e| format!("Failed to create preferences: {}", e))?;
     let s = serde_json::to_string_pretty(v).map_err(|e| e.to_string())?;
-    file.write_all(s.as_bytes())
-        .map_err(|e| format!("Failed to write preferences: {}", e))?;
-    Ok(())
+    replace_file(&path, &s).map_err(|e| format!("Failed to write preferences: {}", e))
 }
 
-#[tauri::command]
-pub fn get_dir_prefs(path: String) -> Result<String, String> {
-    let norm = normalize_path(path);
-    let v = read_prefs_value()?;
-    let dirs = v
-        .get("directoryPreferences")
-        .and_then(|d| d.as_object())
-        .cloned()
-        .unwrap_or_default();
-    let out = dirs.get(&norm).cloned().unwrap_or(json!({}));
-    Ok(out.to_string())
+/// Replaces the saved file at `path` with `contents`. A reader sees the old file or the new one, never half of one, and a failed write leaves the old one whole: rename replaces it only once the new one is written. The caller holds the file's lock, so one save at a time uses the temporary name.
+fn replace_file(path: &Path, contents: &str) -> std::io::Result<()> {
+    use std::io::Write;
+
+    // A file kept elsewhere through a link stays there: the rename replaces the file the link names.
+    let path = fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    let tmp_path = path.with_extension("json.tmp");
+    let mut options = fs::OpenOptions::new();
+    options.write(true).create(true).truncate(true);
+    // The file names the user's folders and accounts, and a rename gives the new file's mode to it.
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+    options
+        .open(&tmp_path)
+        .and_then(|mut file| file.write_all(contents.as_bytes()))?;
+    fs::rename(&tmp_path, &path)
 }
 
-#[tauri::command]
-pub fn set_dir_prefs(path: String, prefs: String) -> Result<(), String> {
-    let norm = normalize_path(path);
-    let mut v = read_prefs_value()?;
-    let dirs = v
-        .get("directoryPreferences")
-        .and_then(|d| d.as_object())
-        .cloned()
-        .unwrap_or_default();
-    let incoming: Value =
-        serde_json::from_str(&prefs).map_err(|e| format!("Invalid prefs JSON: {}", e))?;
-    let mut merged = dirs.get(&norm).cloned().unwrap_or(json!({}));
-    if let (Some(obj_in), Some(obj_existing)) = (incoming.as_object(), merged.as_object_mut()) {
+/// The key a folder's view settings are saved under, and the keys of its other addresses: a folder in a Google Drive mount has more than one.
+async fn dir_prefs_keys(path: String) -> (String, Vec<String>) {
+    let stored = crate::mount_address::stored_address(&path).await;
+    (
+        normalize_path(stored.address),
+        stored.also.into_iter().map(normalize_path).collect(),
+    )
+}
+
+/// A folder's saved view settings: the fields under `key`, with those under the `also` keys over them. Every save moves the fields under the `also` keys into `key`'s entry, so any found there were saved later: through another `gdrive://` address of the folder, or while the helper could not identify it.
+fn saved_dir_prefs(v: &Value, key: &str, also: &[String]) -> Value {
+    let dirs = v.get("directoryPreferences").and_then(Value::as_object);
+    let mut merged = serde_json::Map::new();
+    for entry in std::iter::once(key).chain(also.iter().map(String::as_str)) {
+        if let Some(Value::Object(fields)) = dirs.and_then(|dirs| dirs.get(entry)) {
+            merged.extend(fields.clone());
+        }
+    }
+    Value::Object(merged)
+}
+
+/// Saves `incoming` over a folder's view settings under `key`, and moves the fields under the `also` keys into that entry first, so one folder keeps one entry.
+fn save_dir_prefs(v: &mut Value, key: String, also: &[String], incoming: Value) {
+    let mut existing = saved_dir_prefs(v, &key, also);
+    if let (Some(obj_in), Some(obj_existing)) = (incoming.as_object(), existing.as_object_mut()) {
         for (k, val) in obj_in.iter() {
             obj_existing.insert(k.clone(), val.clone());
         }
     } else {
-        merged = incoming;
+        existing = incoming;
     }
-    let mut new_dirs = serde_json::Map::from_iter(dirs.into_iter());
-    new_dirs.insert(norm, merged);
-    v["directoryPreferences"] = Value::Object(new_dirs);
+    if !v.get("directoryPreferences").is_some_and(Value::is_object) {
+        v["directoryPreferences"] = json!({});
+    }
+    let dirs = v
+        .get_mut("directoryPreferences")
+        .and_then(Value::as_object_mut)
+        .unwrap();
+    for other in also {
+        dirs.remove(other);
+    }
+    dirs.insert(key, existing);
+}
+
+#[tauri::command]
+pub async fn get_dir_prefs(path: String) -> Result<String, String> {
+    let (key, also) = dir_prefs_keys(path).await;
+    let v = read_prefs_value()?;
+    Ok(saved_dir_prefs(&v, &key, &also).to_string())
+}
+
+#[tauri::command]
+pub async fn set_dir_prefs(path: String, prefs: String) -> Result<(), String> {
+    let (key, also) = dir_prefs_keys(path).await;
+    let incoming: Value =
+        serde_json::from_str(&prefs).map_err(|e| format!("Invalid prefs JSON: {}", e))?;
+    let _write = PREFS_WRITE.lock().unwrap_or_else(PoisonError::into_inner);
+    let mut v = read_prefs_value()?;
+    save_dir_prefs(&mut v, key, &also, incoming);
     write_prefs_value(&v)
 }
 
 #[tauri::command]
 pub fn set_global_prefs(prefs: String) -> Result<(), String> {
+    let _write = PREFS_WRITE.lock().unwrap_or_else(PoisonError::into_inner);
     let mut v = read_prefs_value()?;
     let incoming: Value =
         serde_json::from_str(&prefs).map_err(|e| format!("Invalid prefs JSON: {}", e))?;
@@ -7362,15 +7404,18 @@ pub fn set_global_prefs(prefs: String) -> Result<(), String> {
 
 #[tauri::command]
 pub fn clear_all_dir_prefs() -> Result<(), String> {
+    let _write = PREFS_WRITE.lock().unwrap_or_else(PoisonError::into_inner);
     let mut v = read_prefs_value()?;
     v["directoryPreferences"] = json!({});
     write_prefs_value(&v)
 }
 
 #[tauri::command]
-pub fn set_last_dir(path: String) -> Result<(), String> {
+pub async fn set_last_dir(path: String) -> Result<(), String> {
+    let address = crate::mount_address::stored_address(&path).await.address;
+    let _write = PREFS_WRITE.lock().unwrap_or_else(PoisonError::into_inner);
     let mut v = read_prefs_value()?;
-    v["lastDir"] = Value::String(normalize_path(path));
+    v["lastDir"] = Value::String(normalize_path(address));
     write_prefs_value(&v)
 }
 
@@ -7481,6 +7526,9 @@ pub struct PinnedDirectory {
     pub is_symlink: bool,
 }
 
+/// Held by each command that changes `pinned_directories.json`, from its read of the file to its write, as `PREFS_WRITE` is for the preferences.
+static PINS_WRITE: Mutex<()> = Mutex::new(());
+
 fn pinned_directories_path() -> Result<PathBuf, String> {
     let base =
         dirs::config_dir().ok_or_else(|| "Could not resolve config directory".to_string())?;
@@ -7562,7 +7610,11 @@ fn compute_pin_metadata(path: &Path) -> (bool, bool) {
 
 #[command]
 pub fn get_pinned_directories() -> Result<Vec<PinnedDirectory>, String> {
-    let stored = load_stored_pinned_directories()?;
+    // Loading can save the cleaned pins.
+    let stored = {
+        let _write = PINS_WRITE.lock().unwrap_or_else(PoisonError::into_inner);
+        load_stored_pinned_directories()?
+    };
 
     // Enrich with computed metadata
     let enriched: Vec<PinnedDirectory> = stored
@@ -7600,7 +7652,7 @@ pub async fn add_pinned_directory(
         .into_location()
         .map_err(|e| format!("Invalid path: {e}"))?;
 
-    let (stored_path, local_path_opt, resolved_name_opt) = if parsed.scheme() == "file" {
+    let (stored_path, resolved_name_opt) = if parsed.scheme() == "file" {
         let expanded = expand_path(&parsed.to_path_string())?;
         if !expanded.exists() {
             return Err("Path does not exist".to_string());
@@ -7613,23 +7665,29 @@ pub async fn add_pinned_directory(
             .file_name()
             .and_then(|n| n.to_str())
             .map(|s| s.to_string());
-        (expanded_str, Some(expanded), filename)
+        (expanded_str, filename)
     } else {
         let (provider, location) = resolve_location(input)?;
         let metadata = provider.get_file_metadata(&location).await?;
         if !metadata.is_directory {
             return Err("Path is not a directory".to_string());
         }
-        (location.raw().to_string(), None, Some(metadata.name))
+        (location.raw().to_string(), Some(metadata.name))
     };
 
-    // Normalize path by removing trailing slashes for consistent storage and comparison
-    // (preserves "/" for root path)
-    let stored_path = normalize_trailing_slash(&stored_path);
+    // A folder in a mount, or an archive whose source is in one, is pinned by its address, so the pin still opens after the mount folder moves.
+    let stored = crate::mount_address::stored_address(&stored_path).await;
+    // A Google Drive folder may already be pinned under any of its addresses. The first is the one to store.
+    let addresses: Vec<String> = std::iter::once(stored.address)
+        .chain(stored.also)
+        .map(|address| normalize_trailing_slash(&address))
+        .collect();
+    let stored_path = addresses[0].clone();
 
+    let _write = PINS_WRITE.lock().unwrap_or_else(PoisonError::into_inner);
     let mut stored_pins = load_stored_pinned_directories()?;
 
-    if stored_pins.iter().any(|p| p.path == stored_path) {
+    if stored_pins.iter().any(|p| addresses.contains(&p.path)) {
         return Err("Directory is already pinned".to_string());
     }
 
@@ -7660,11 +7718,7 @@ pub async fn add_pinned_directory(
     // Notify all windows that pinned directories changed
     let _ = app.emit(PINNED_DIRECTORIES_CHANGED_EVENT, ());
 
-    // Compute metadata for the response (only for local filesystem pins)
-    let (is_git_repo, is_symlink) = local_path_opt
-        .as_deref()
-        .map(compute_pin_metadata)
-        .unwrap_or((false, false));
+    let (is_git_repo, is_symlink) = compute_pin_metadata(Path::new(&stored_path));
 
     Ok(PinnedDirectory {
         name: dir_name,
@@ -7676,21 +7730,20 @@ pub async fn add_pinned_directory(
 }
 
 #[command]
-pub fn remove_pinned_directory(app: AppHandle, path: String) -> Result<bool, String> {
-    // Handle remote URIs (smb://, gdrive://) differently from local paths
-    let normalized_path = if path.starts_with("smb://") || path.starts_with("gdrive://") {
-        // For remote URIs, use the path as-is (just normalize trailing slashes)
-        normalize_trailing_slash(&path)
-    } else {
-        // For local paths, expand ~ and resolve the path
-        let expanded_path = expand_path(&path)?;
-        normalize_trailing_slash(&expanded_path.to_string_lossy())
-    };
+pub async fn remove_pinned_directory(app: AppHandle, path: String) -> Result<bool, String> {
+    let path = expand_path(&path)?.to_string_lossy().to_string();
+    // A Google Drive folder may be pinned under any of its addresses.
+    let stored = crate::mount_address::stored_address(&path).await;
+    let addresses: Vec<String> = std::iter::once(stored.address)
+        .chain(stored.also)
+        .map(|address| normalize_trailing_slash(&address))
+        .collect();
 
+    let _write = PINS_WRITE.lock().unwrap_or_else(PoisonError::into_inner);
     let mut stored_pins = load_stored_pinned_directories()?;
 
     let initial_len = stored_pins.len();
-    stored_pins.retain(|p| p.path != normalized_path);
+    stored_pins.retain(|p| !addresses.contains(&p.path));
 
     if stored_pins.len() < initial_len {
         save_pinned_directories(&stored_pins)?;
@@ -7702,17 +7755,20 @@ pub fn remove_pinned_directory(app: AppHandle, path: String) -> Result<bool, Str
     }
 }
 
-/// Normalize trailing slashes for path comparison, preserving root "/"
+/// Normalize trailing slashes for path comparison, preserving a root's: "/", and a Windows drive's "C:/"
 fn normalize_trailing_slash(path: &str) -> String {
-    if path == "/" {
-        path.to_string()
+    let trimmed = path.trim_end_matches('/');
+    // Without its slash, "C:" is the drive's current folder, not its root.
+    if trimmed.is_empty() || (trimmed.len() == 2 && trimmed.ends_with(':')) {
+        format!("{trimmed}/")
     } else {
-        path.trim_end_matches('/').to_string()
+        trimmed.to_string()
     }
 }
 
 #[command]
 pub fn reorder_pinned_directories(paths: Vec<String>) -> Result<(), String> {
+    let _write = PINS_WRITE.lock().unwrap_or_else(PoisonError::into_inner);
     let current_pins = load_stored_pinned_directories()?;
     let mut reordered = Vec::new();
 
@@ -7738,13 +7794,7 @@ fn save_pinned_directories(pinned_dirs: &[StoredPinnedDirectory]) -> Result<(), 
     let json = serde_json::to_string_pretty(pinned_dirs)
         .map_err(|e| format!("Failed to serialize pinned directories: {}", e))?;
 
-    let mut file = fs::File::create(&path)
-        .map_err(|e| format!("Failed to create pinned directories file: {}", e))?;
-
-    file.write_all(json.as_bytes())
-        .map_err(|e| format!("Failed to write pinned directories: {}", e))?;
-
-    Ok(())
+    replace_file(&path, &json).map_err(|e| format!("Failed to write pinned directories: {}", e))
 }
 
 // ============================================================================
@@ -9067,6 +9117,135 @@ mod connect_window_tests {
     }
 }
 
+#[cfg(all(test, unix))]
+mod replace_file_tests {
+    use std::os::unix::fs::PermissionsExt;
+
+    #[test]
+    fn a_saved_file_is_whole_and_readable_by_its_user_only() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("preferences.json");
+        std::fs::write(&path, "old").unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+
+        super::replace_file(&path, "new").unwrap();
+
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "new");
+        let mode = std::fs::metadata(&path).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o600);
+        assert!(!dir.path().join("preferences.json.tmp").exists());
+    }
+
+    #[test]
+    fn a_saved_file_kept_through_a_link_stays_where_the_link_points() {
+        let dir = tempfile::tempdir().unwrap();
+        let kept = dir.path().join("dotfiles");
+        std::fs::create_dir(&kept).unwrap();
+        std::fs::write(kept.join("preferences.json"), "old").unwrap();
+        let link = dir.path().join("preferences.json");
+        std::os::unix::fs::symlink(kept.join("preferences.json"), &link).unwrap();
+
+        super::replace_file(&link, "new").unwrap();
+
+        assert!(std::fs::symlink_metadata(&link)
+            .unwrap()
+            .file_type()
+            .is_symlink());
+        assert_eq!(
+            std::fs::read_to_string(kept.join("preferences.json")).unwrap(),
+            "new"
+        );
+    }
+}
+
+#[cfg(test)]
+mod dir_prefs_tests {
+    use super::{save_dir_prefs, saved_dir_prefs};
+    use serde_json::json;
+
+    #[test]
+    fn settings_under_another_address_are_found_and_go_over_the_key() {
+        let name_only = json!({
+            "directoryPreferences": {
+                "gdrive://ana@example.com/My Drive/Projects": {"view": "list", "sort": "name"}
+            }
+        });
+        assert_eq!(
+            saved_dir_prefs(
+                &name_only,
+                "gdrive://ana@example.com/id/P",
+                &["gdrive://ana@example.com/My Drive/Projects".to_string()],
+            ),
+            json!({"view": "list", "sort": "name"})
+        );
+
+        // A change saved while the folder could not be identified is newer than the fields under its ID.
+        let both = json!({
+            "directoryPreferences": {
+                "name": {"view": "icons"},
+                "key": {"view": "list", "sort": "name"}
+            }
+        });
+        assert_eq!(
+            saved_dir_prefs(&both, "key", &["name".to_string()]),
+            json!({"view": "icons", "sort": "name"})
+        );
+    }
+
+    #[test]
+    fn saving_moves_another_address_into_the_one_entry() {
+        let mut v = json!({
+            "directoryPreferences": {
+                "name": {"view": "list", "sort": "name"},
+                "key": {"view": "icons", "width": 1},
+                "other": {"view": "columns"}
+            }
+        });
+        save_dir_prefs(
+            &mut v,
+            "key".to_string(),
+            &["name".to_string()],
+            json!({"sort": "date", "hidden": false}),
+        );
+        assert_eq!(
+            v,
+            json!({
+                "directoryPreferences": {
+                    "key": {"view": "list", "width": 1, "sort": "date", "hidden": false},
+                    "other": {"view": "columns"}
+                }
+            })
+        );
+    }
+
+    #[test]
+    fn saving_with_no_other_key_merges_and_a_non_object_replaces() {
+        let mut v = json!({
+            "directoryPreferences": {
+                "key": {"view": "list"}
+            }
+        });
+        save_dir_prefs(&mut v, "key".to_string(), &[], json!({"sort": "name"}));
+        assert_eq!(
+            v["directoryPreferences"]["key"],
+            json!({"view": "list", "sort": "name"})
+        );
+
+        save_dir_prefs(&mut v, "key".to_string(), &[], json!("replaced"));
+        assert_eq!(v["directoryPreferences"]["key"], json!("replaced"));
+    }
+
+    #[test]
+    fn saving_creates_directory_preferences() {
+        let mut v = json!({});
+        save_dir_prefs(&mut v, "key".to_string(), &[], json!({"view": "list"}));
+        assert_eq!(
+            v,
+            json!({"directoryPreferences": {"key": {"view": "list"}}})
+        );
+    }
+}
+
 #[cfg(test)]
 mod pinned_directory_tests {
     use super::{kept_pins, StoredPinnedDirectory};
@@ -9123,6 +9302,21 @@ mod pinned_directory_tests {
                 pin("nas", "smb://nas"),
             ]),
             vec![pin("nas", "smb://nas")]
+        );
+    }
+
+    #[test]
+    fn a_drive_root_keeps_its_slash() {
+        use super::normalize_trailing_slash;
+
+        assert_eq!(normalize_trailing_slash("C:/"), "C:/");
+        assert_eq!(normalize_trailing_slash("C:"), "C:/");
+        assert_eq!(normalize_trailing_slash("/"), "/");
+        assert_eq!(normalize_trailing_slash("//"), "/");
+        assert_eq!(normalize_trailing_slash("C:/Users/"), "C:/Users");
+        assert_eq!(
+            normalize_trailing_slash("gdrive://ana@example.com/"),
+            "gdrive://ana@example.com"
         );
     }
 

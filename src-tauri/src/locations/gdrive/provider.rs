@@ -2149,6 +2149,15 @@ pub async fn get_folder_id_by_path(email: &str, path: &str) -> Result<String, St
     }
 }
 
+/// The name Google Drive gives the file `file_id`.
+pub async fn file_name_by_id(email: &str, file_id: &str) -> Result<String, String> {
+    let provider = GoogleDriveProvider::default();
+    let hub = provider.create_hub(email).await?;
+    let file = provider.get_file_by_id(&hub, file_id).await?;
+    file.name
+        .ok_or_else(|| format!("Google Drive gave no name for the file {file_id}"))
+}
+
 /// Get the file ID for a Google Drive path (file or folder).
 /// This is used when we need to operate on items referenced by `gdrive://` paths (e.g. download/delete).
 pub async fn get_file_id_by_path(email: &str, path: &str) -> Result<String, String> {

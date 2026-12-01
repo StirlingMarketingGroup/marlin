@@ -125,6 +125,19 @@ impl MountTable {
                 })
             })
     }
+
+    /// The status of the mount of `provider` and `account` while it is up.
+    fn up(&self, provider: &str, account: &str) -> Option<MountStatus> {
+        self.mounts
+            .get(&(provider.to_owned(), account.to_owned()))
+            .filter(|known| known.status.state.is_up())
+            .map(|known| known.status.clone())
+    }
+
+    /// Whether any mount is up.
+    fn any_up(&self) -> bool {
+        self.mounts.values().any(|known| known.status.state.is_up())
+    }
 }
 
 /// A path in a mount: the mount, and the path inside it.
@@ -132,14 +145,14 @@ impl MountTable {
 #[serde(rename_all = "camelCase")]
 pub struct MountedPath {
     pub(crate) mount: MountStatus,
-    path: String,
+    pub(crate) path: String,
 }
 
 /// Why a mount command failed. `code` is the helper's own error code, and is missing when the failure was not an answer from the helper.
 #[derive(Debug, Serialize)]
 pub struct MountCommandError {
     #[serde(skip_serializing_if = "Option::is_none")]
-    code: Option<i32>,
+    pub(crate) code: Option<i32>,
     message: String,
 }
 
@@ -152,10 +165,31 @@ impl MountCommandError {
     }
 }
 
+/// A helper error as a mount command's failure. An answer from the helper keeps its code.
+#[cfg(unix)]
+fn answer_error(error: marlin_mount_client::ClientError) -> MountCommandError {
+    use marlin_mount_client::ClientError;
+
+    match error {
+        ClientError::Rpc(error) => MountCommandError {
+            code: Some(error.code),
+            message: error.message,
+        },
+        error => MountCommandError::message(error),
+    }
+}
+
 /// The app's one connection to the helper.
 #[cfg(unix)]
 static CLIENT: tokio::sync::Mutex<Option<std::sync::Arc<marlin_mount_client::Client>>> =
     tokio::sync::Mutex::const_new(None);
+
+/// The connection to the helper while it is open. It never starts a helper.
+#[cfg(unix)]
+async fn open_client() -> Option<std::sync::Arc<marlin_mount_client::Client>> {
+    let slot = CLIENT.lock().await;
+    slot.as_ref().filter(|client| !client.is_closed()).cloned()
+}
 
 /// Sends one request to the helper. Connects first when there is no open connection, which starts the helper when none is running.
 #[cfg(unix)]
@@ -166,7 +200,7 @@ async fn call<T: DeserializeOwned>(
 ) -> Result<T, MountCommandError> {
     use std::sync::Arc;
 
-    use marlin_mount_client::{Client, ClientError, Event, Start};
+    use marlin_mount_client::{Client, Event, Start};
     use tauri::{Emitter, Manager};
 
     let client = {
@@ -221,16 +255,7 @@ async fn call<T: DeserializeOwned>(
             }
         }
     };
-    client
-        .call(method, params)
-        .await
-        .map_err(|error| match error {
-            ClientError::Rpc(error) => MountCommandError {
-                code: Some(error.code),
-                message: error.message,
-            },
-            error => MountCommandError::message(error),
-        })
+    client.call(method, params).await.map_err(answer_error)
 }
 
 #[cfg(not(unix))]
@@ -411,10 +436,7 @@ pub(crate) async fn remote_thumbnail(path: &Path, size: u32) -> Option<RemotePic
         return None;
     }
     // The table holds a mount only while a connection is open, or at the end of a connect, which keeps this lock until it has listed the mounts. So this never waits for a helper to start.
-    let client = {
-        let slot = CLIENT.lock().await;
-        std::sync::Arc::clone(slot.as_ref().filter(|client| !client.is_closed())?)
-    };
+    let client = open_client().await?;
     // The folder is the app's own, and only this user may list it. A cancelled thumbnail drops it before the helper answers, and a helper that writes later finds no folder and leaves nothing behind.
     let folder = tempfile::Builder::new()
         .prefix("marlin-thumbnail-")
@@ -452,10 +474,45 @@ pub fn find_mount(path: String) -> Option<MountedPath> {
     MOUNTS.lock().unwrap().holding(Path::new(&path))
 }
 
+/// The mount of `provider` and `account` when the app's mount table holds it up. It reads the table only, so it never starts a helper, and it answers `None` before the first command that sends the helper a request.
+pub(crate) fn mount_up(provider: &str, account: &str) -> Option<MountStatus> {
+    MOUNTS.lock().unwrap().up(provider, account)
+}
+
+/// Sends one request over the open connection. It never starts a helper, so ask only about a mount the table holds up: the table holds a mount only while a connection is open.
+#[cfg(unix)]
+pub(crate) async fn ask<T: DeserializeOwned>(
+    method: &str,
+    params: impl Serialize,
+) -> Result<T, MountCommandError> {
+    let client = open_client()
+        .await
+        .ok_or_else(|| MountCommandError::message(marlin_mount_client::ClientError::Closed))?;
+    client.call(method, params).await.map_err(answer_error)
+}
+
+/// Sends one request over the open connection. This OS has no mount helper.
+#[cfg(not(unix))]
+pub(crate) async fn ask<T: DeserializeOwned>(
+    _method: &str,
+    _params: impl Serialize,
+) -> Result<T, MountCommandError> {
+    Err(MountCommandError::message(
+        "Marlin cannot mount on this OS yet.",
+    ))
+}
+
 /// The mount that holds `path`, as `MountTable::holding` gives it. When the path as given is in no mount, the folder that holds it is resolved on the disk and tried again, so a link on the way to a mount still finds it. The item itself is never followed. It never asks the helper.
 pub(crate) fn holding_on_disk(path: &Path) -> Option<MountedPath> {
-    if let Some(mounted) = MOUNTS.lock().unwrap().holding(path) {
-        return Some(mounted);
+    {
+        let table = MOUNTS.lock().unwrap();
+        if let Some(mounted) = table.holding(path) {
+            return Some(mounted);
+        }
+        // With no mount up, nothing on the disk can lead into one, so a path on a slow disk is never touched for nothing.
+        if !table.any_up() {
+            return None;
+        }
     }
     // The table's lock is dropped before this: `canonicalize` can touch a mount.
     let real = std::fs::canonicalize(path.parent()?)
@@ -506,12 +563,8 @@ pub(crate) fn copy_in_mount(from: &Path, to: &Path) -> MountCopy {
         to: to_mounted.path,
     };
     runtime.block_on(async move {
-        let client = {
-            let slot = CLIENT.lock().await;
-            match slot.as_ref().filter(|client| !client.is_closed()) {
-                Some(client) => std::sync::Arc::clone(client),
-                None => return MountCopy::Failed(ClientError::Closed.to_string()),
-            }
+        let Some(client) = open_client().await else {
+            return MountCopy::Failed(ClientError::Closed.to_string());
         };
         match client.call::<Copied>(methods::COPY, params).await {
             // The folder stays as the caller named it, which may be through a link, so the window finds the copy where it looks.
@@ -593,6 +646,11 @@ pub(crate) mod testing {
             error: None,
             read_only: None,
         });
+    }
+
+    /// Puts `status` in the app's mount table, as a `mountChanged` would, in whatever state it names.
+    pub(crate) fn status_changed(status: &MountStatus) {
+        super::MOUNTS.lock().unwrap().changed(status);
     }
 
     /// A fake helper's answer to one request: `{"result": ...}` or `{"error": {"code", "message"}}`.

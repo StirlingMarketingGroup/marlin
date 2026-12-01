@@ -6,7 +6,9 @@ use url::Url;
 use urlencoding::encode;
 
 use crate::fs_utils::{expand_path, is_hidden_file, FileItem};
-use crate::locations::gdrive::provider::{download_file_to_temp, get_file_id_by_path};
+use crate::locations::gdrive::provider::{
+    download_file_to_temp, file_name_by_id, get_file_id_by_path,
+};
 use crate::locations::LocationInput;
 use crate::locations::{
     Location, LocationCapabilities, LocationProvider, LocationSummary, ProviderDirectoryEntries,
@@ -21,12 +23,12 @@ mod reader;
 use reader::{normalize_internal_path, ArchiveEntry};
 
 #[derive(Debug, Clone)]
-pub(super) struct ArchiveLocation {
-    pub(super) src: String,
-    pub(super) path: String,
+pub(crate) struct ArchiveLocation {
+    pub(crate) src: String,
+    pub(crate) path: String,
 }
 
-pub(super) fn parse_archive_uri(raw: &str) -> Result<ArchiveLocation, String> {
+pub(crate) fn parse_archive_uri(raw: &str) -> Result<ArchiveLocation, String> {
     let url = Url::parse(raw).map_err(|e| format!("Invalid archive URI: {e}"))?;
     if url.scheme() != "archive" {
         return Err("Not an archive URI".to_string());
@@ -50,7 +52,7 @@ pub(super) fn parse_archive_uri(raw: &str) -> Result<ArchiveLocation, String> {
     Ok(ArchiveLocation { src, path })
 }
 
-pub(super) fn build_archive_uri(src: &str, internal_path: &str) -> String {
+pub(crate) fn build_archive_uri(src: &str, internal_path: &str) -> String {
     let encoded_src = encode(src);
     let encoded_path = encode(internal_path);
     format!("archive:///?src={encoded_src}&path={encoded_path}")
@@ -119,8 +121,12 @@ async fn resolve_non_archive_source(src: &str) -> Result<PathBuf, String> {
             let email = crate::locations::gdrive::account(&location)?;
             let path = location.path().to_string();
             let file_id = get_file_id_by_path(email, &path).await?;
-            let file_name = path.rsplit('/').next().unwrap_or_default();
-            let temp_path = download_file_to_temp(email, &file_id, file_name).await?;
+            // The reader tells an archive's format by its name, and an ID address names no file.
+            let file_name = match path.strip_prefix("/id/") {
+                Some(id) if !id.contains('/') => file_name_by_id(email, &file_id).await?,
+                _ => path.rsplit('/').next().unwrap_or_default().to_string(),
+            };
+            let temp_path = download_file_to_temp(email, &file_id, &file_name).await?;
             Ok(PathBuf::from(temp_path))
         }
         scheme => Err(format!("Unsupported archive source scheme: {scheme}")),
@@ -189,8 +195,16 @@ async fn extract_to_cache(
     Ok(extracted)
 }
 
+/// `raw` with its source's mount path when the source is in a mount that is up, so the archive is read from the mount with no download, and each entry listed from it names the mount path. Otherwise `raw` as it is, and a Google Drive source downloads, until #690 and #691.
+async fn opened(raw: &str) -> String {
+    match crate::mount_address::mount_path(raw).await {
+        Ok(crate::mount_address::Resolved::Path { path }) => path,
+        _ => raw.to_string(),
+    }
+}
+
 pub async fn extract_archive_entry_to_temp(archive_uri: &str) -> Result<PathBuf, String> {
-    let archive_location = parse_archive_uri(archive_uri)?;
+    let archive_location = parse_archive_uri(&opened(archive_uri).await)?;
     let archive_path = resolve_archive_source(&archive_location.src).await?;
     extract_to_cache(archive_path, &archive_location).await
 }
@@ -212,7 +226,8 @@ impl LocationProvider for ArchiveProvider {
         &self,
         location: &Location,
     ) -> Result<ProviderDirectoryEntries, String> {
-        let archive_location = parse_archive_uri(location.raw())?;
+        let raw = opened(location.raw()).await;
+        let archive_location = parse_archive_uri(&raw)?;
         let src = archive_location.src.clone();
         let archive_path = resolve_archive_source(&src).await?;
         let internal_path = archive_location.path.clone();
@@ -229,11 +244,11 @@ impl LocationProvider for ArchiveProvider {
             .collect();
 
         let summary = LocationSummary {
-            raw: location.raw().to_string(),
+            raw: raw.clone(),
             scheme: "archive".to_string(),
             authority: None,
             path: internal_path,
-            display_path: location.raw().to_string(),
+            display_path: raw,
         };
 
         Ok(ProviderDirectoryEntries {
@@ -243,7 +258,8 @@ impl LocationProvider for ArchiveProvider {
     }
 
     async fn get_file_metadata(&self, location: &Location) -> Result<FileItem, String> {
-        let archive_location = parse_archive_uri(location.raw())?;
+        let raw = opened(location.raw()).await;
+        let archive_location = parse_archive_uri(&raw)?;
         let src = archive_location.src.clone();
         let archive_path = resolve_archive_source(&src).await?;
         let internal_path = archive_location.path.clone();
@@ -257,7 +273,7 @@ impl LocationProvider for ArchiveProvider {
 
         let mut file_item = entry_to_file_item(metadata, &src);
         if internal_path == "/" {
-            file_item.path = location.raw().to_string();
+            file_item.path = raw;
         }
         Ok(file_item)
     }

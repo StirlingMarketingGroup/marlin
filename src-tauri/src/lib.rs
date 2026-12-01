@@ -8,6 +8,7 @@ pub mod locations;
 mod macos_icons;
 mod macos_security;
 mod menu;
+mod mount_address;
 mod mount_helper;
 #[cfg(target_os = "macos")]
 mod native_drag;
@@ -273,6 +274,9 @@ pub fn run() {
             mount_helper::identify_in_mount,
             mount_helper::refresh_mount,
             mount_helper::find_mount,
+            mount_address::mount_path_of_address,
+            mount_address::mount_path_of_drive_link,
+            mount_address::address_of_mount_path,
             commands::show_file_properties,
             plugins::drag_detector::enable_drag_detection,
             plugins::drag_detector::set_drop_zone,

@@ -2,7 +2,7 @@
 
 Every path in Marlin is a URI, and its scheme picks a storage backend called a location provider. The provider trait covers listing and whole-item operations only. It has no way to read or write file contents, so every feature that moves bytes between two backends is written by hand for each pair. Epic #368 replaces this with native mounts.
 
-**Covers:** `src-tauri/src/locations/`, `src-tauri/crates/marlin-smb/`, `src-tauri/crates/marlin-smb-client/`, `src-tauri/crates/marlin-sftp/`, `src-tauri/crates/marlin-local-network/`, `src-tauri/Info.plist`, the paste, drop, download, and extract commands in `src-tauri/src/commands.rs`, the `unrar` entry in `src-tauri/Cargo.toml`, `src/utils/sftpHostKey.ts`, `src/windows/SftpConnectWindow.tsx`, and `src/utils/googleSignIn.ts`
+**Covers:** `src-tauri/src/locations/`, `src-tauri/src/mount_address.rs`, `src-tauri/crates/marlin-smb/`, `src-tauri/crates/marlin-smb-client/`, `src-tauri/crates/marlin-sftp/`, `src-tauri/crates/marlin-local-network/`, `src-tauri/Info.plist`, the paste, drop, download, and extract commands in `src-tauri/src/commands.rs`, the `unrar` entry in `src-tauri/Cargo.toml`, `src/utils/sftpHostKey.ts`, `src/windows/SftpConnectWindow.tsx`, and `src/utils/googleSignIn.ts`
 **Checked against the code:** 2026-11-30
 
 ## The model
@@ -116,6 +116,35 @@ Each temp copy keeps the file's exact name, in a folder of its own under the OS 
 **7. Only local folders refresh on their own.** `supports_watching` is true for `file` alone.
 
 **8. Scheme checks are spread across the frontend.** `useAppStore.ts`, `Sidebar.tsx`, `App.tsx`, `FileGrid.tsx`, `FileList.tsx`, `ContextMenu.tsx`, `StatusBar.tsx`, `MainPanel.tsx`, `useThumbnail.ts`, and `utils/pathUtils.ts` all test for scheme prefixes.
+
+## Addresses and mount paths
+
+`src-tauri/src/mount_address.rs` maps a provider address to the mount path that shows it, and a mount path to the address Marlin stores ([decision 0009](decisions/0009-window-on-mount-paths.md), choice 2). It holds Google Drive's rules only. Until #693 and #696, an SFTP or SMB address opens as it is, and a path in an SFTP or SMB mount is stored as it is. The commands that save a location already store what it gives. The window does not open an address through it yet: #690 does that for Google Drive.
+
+**Address to mount path.** `mount_path`, and the command `mount_path_of_address`, answer one of four:
+
+| Answer       | When                                                                                                                                                                                                                              |
+| ------------ | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `path`       | The mount shows the place. For an `archive:` address whose source is in a mount, `path` is the archive address with the source's mount path.                                                                                      |
+| `notMounted` | The app's mount table holds no mount of the account that is up. The caller mounts it and asks again. The table is empty until the first command that sends the helper a request, so a caller at launch calls `list_mounts` first. |
+| `missing`    | The address opens nothing: the mount has no such place, or the address is not one Google Drive can open. `reason` says why, for the window to show.                                                                               |
+| `asIs`       | No mount shows the address: a local path, an SFTP or SMB address, or an archive whose source is one of those.                                                                                                                     |
+
+A failure to reach the helper or Google rejects the command with a `MountCommandError`, as the mount commands do. An answer from the helper carries its `code`, so a caller can tell a sign-in Google refused (-1013) from an offline remote (-1014). A lost connection has no `code`.
+
+The Google Drive rules:
+
+- `gdrive://<email>` and `gdrive://<email>/` open the top of the account's mount.
+- `gdrive://<email>/id/<id>` is the stored form. The helper's `locate` gives the item's path. Names after the ID, as the Drive provider lists a folder it opened by ID, follow from there.
+- `My Drive/...`, `Shared drives/...`, and `Shared with me/...` are names. The helper's `identify` checks that the mount shows exactly that path. A name address the Drive provider saved holds each name as Drive gave it, so it finds the item whose mount name is the same. An item the mount shows under another name, with a ` (2)` or an escaped character, is found only by its ID.
+- `Starred` and `Recent` are `missing`, because the mount does not show those views (choice 6).
+- A pasted Drive link names an ID and no account. `drive_link_path`, and the command `mount_path_of_drive_link`, send `locate` for each account the caller names, in order. When no mounted account shows the item in a folder, the answer is the first account that is not mounted, as `notMounted`, then the first error, then `missing`.
+
+**Mount path to stored address.** `stored_address`, and the command `address_of_mount_path`, store a path in a Google Drive mount by its Drive file ID, from the helper's `identify`: `gdrive://<email>/id/<id>`. The top of the mount, `My Drive`, `Shared drives`, `Shared with me`, and a file that has not reached Drive yet have no ID, so they are stored by the names the mount shows, as in `gdrive://<email>/My Drive`. So is a path whose `identify` fails, for example offline, because the name still opens the place. The command returns that address only. With an ID address, `stored_address` also gives the other addresses the place may be saved under, which the pin and view-setting commands match: the name address, and below a folder in `Shared with me`, `gdrive://<email>/id/<that folder's ID>/<names>`, as the Drive provider names what is inside a folder it opened by ID. An `archive:` address stores its source's address. Any other path or address is stored as it is. The mount is found with `holding_on_disk`, so a path through a link still finds it. [Where settings live](architecture.md#where-settings-live) says what Marlin saves this way.
+
+Neither direction starts a helper. Both ask the helper only about a mount the table holds up, over the open connection.
+
+**Archives.** The archive provider resolves an `archive:` address once when it lists the archive, reads its details, or extracts an entry. When the source is in a mount that is up, it reads the archive from the mount path, with no download, and each entry it lists names the mount path, so opening an entry asks the helper nothing. Otherwise the Drive provider downloads a `gdrive://` source, until #690 and #691. A source stored by ID (`/id/<id>`) names no file, so the download asks Drive for the file's name: the reader tells an archive's format by its name.
 
 ## Where this is going
 
