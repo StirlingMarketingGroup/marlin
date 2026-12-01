@@ -190,6 +190,7 @@ pub(super) fn recover(
                 Place {
                     folder: ItemId(folder.clone()),
                     name: name.clone(),
+                    remote: None,
                 }
             }
             // A fetch that never published, a removed file, or a name that stays on this computer.
@@ -223,6 +224,7 @@ pub(super) fn recover(
                 let place = Place {
                     folder: place.folder,
                     name,
+                    remote: None,
                 };
                 (None, place, None, disk_modified.to_system(), Sent::Never)
             }

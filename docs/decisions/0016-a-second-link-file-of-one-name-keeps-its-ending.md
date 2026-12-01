@@ -1,6 +1,6 @@
 # 0016: A second link file of one name keeps its ending
 
-**Status:** accepted
+**Status:** accepted; [0017](0017-an-item-keeps-its-shown-name-while-the-name-is-held.md) removes the batch-move limit in "What follows": an item keeps its mark while its name is held
 **Date:** 2026-11-30
 **Issue:** #794 (epic #368)
 

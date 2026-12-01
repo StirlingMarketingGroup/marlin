@@ -4,7 +4,7 @@
 
 #![cfg(any(target_os = "linux", target_os = "macos"))]
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::ffi::{CString, OsString};
 use std::fs::OpenOptions;
 use std::io::{Read, Seek, SeekFrom, Write};
@@ -1191,6 +1191,75 @@ async fn editor_saves_keep_one_file() {
 
 #[ignore = "mounts for real: run crates/marlin-fuse/test-in-docker.sh on Linux, crates/marlin-fuse/test-on-mac.sh on a Mac"]
 #[tokio::test(flavor = "multi_thread")]
+async fn a_batch_move_and_remove_of_duplicates_reach_the_items_they_name() {
+    let provider = Arc::new(MemoryProvider::new());
+    let root = provider.root();
+    let folder_x = provider.add_folder(&root, "x");
+    let folder_y = provider.add_folder(&root, "y");
+    let folder_z = provider.add_folder(&root, "z");
+    let first = provider.add_file(&folder_x, "a.txt", b"first");
+    let second = provider.add_file(&folder_x, "a.txt", b"second");
+    let third = provider.add_file(&folder_x, "a.txt", b"third");
+    provider.add_file(&folder_z, "a.txt", b"one");
+    provider.add_file(&folder_z, "a.txt", b"two");
+    let three = provider.add_file(&folder_z, "a.txt", b"three");
+    let (vfs, _spool) = spooled_vfs(
+        Arc::clone(&provider),
+        1024 * 1024 * 1024,
+        Options::default(),
+    );
+    let (_dir, point) = empty_dir();
+    let mut mount = marlin_fuse::mount(vfs.clone(), &point).await.unwrap();
+
+    // Finder and Marlin list the folder and read each entry before they move.
+    let x = point.join("x");
+    let listed = names(&x).await.unwrap();
+    let folder = x.clone();
+    tokio::task::spawn_blocking(move || {
+        for name in listed {
+            std::fs::metadata(folder.join(name)).unwrap();
+        }
+    })
+    .await
+    .unwrap();
+    let from = x.clone();
+    let into = point.join("y");
+    tokio::task::spawn_blocking(move || {
+        std::fs::rename(from.join("a.txt"), into.join("a.txt")).unwrap();
+        std::fs::rename(from.join("a (2).txt"), into.join("a (2).txt")).unwrap();
+    })
+    .await
+    .unwrap();
+
+    // A shell removes one path after another and looks up neither first: the listing the core holds keeps the names.
+    let z = point.join("z");
+    sh(&format!(
+        "rm {} {}",
+        shell(&z.join("a.txt")),
+        shell(&z.join("a (2).txt"))
+    ))
+    .await;
+
+    let in_y: HashSet<_> = provider
+        .list(&folder_y)
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|item| item.id)
+        .collect();
+    assert_eq!(in_y, HashSet::from([first, second]));
+    let in_x = provider.list(&folder_x).await.unwrap();
+    assert_eq!(in_x.len(), 1);
+    assert_eq!(in_x[0].id, third);
+    let in_z = provider.list(&folder_z).await.unwrap();
+    assert_eq!(in_z.len(), 1);
+    assert_eq!(in_z[0].id, three);
+
+    mount.unmount().await.unwrap();
+}
+
+#[ignore = "mounts for real: run crates/marlin-fuse/test-in-docker.sh on Linux, crates/marlin-fuse/test-on-mac.sh on a Mac"]
+#[tokio::test(flavor = "multi_thread")]
 async fn dd_into_the_middle_changes_only_those_bytes() {
     let provider = Arc::new(MemoryProvider::new());
     let mut expect = pattern(3 * 1024 * 1024);
@@ -2040,6 +2109,49 @@ async fn finder_copies_reach_the_provider() {
     expect.insert("copied/sub/b.bin".to_string(), Some(b_bin));
     assert_eq!(remote_files(&provider).await, expect);
 
+    mount.unmount().await.unwrap();
+}
+
+// Finder shows three items of one name, then moves two of them in one command, one after the other. The first run asks to let the terminal control Finder.
+#[cfg(target_os = "macos")]
+#[ignore = "mounts for real: run crates/marlin-fuse/test-in-docker.sh on Linux, crates/marlin-fuse/test-on-mac.sh on a Mac"]
+#[tokio::test(flavor = "multi_thread")]
+async fn finder_moves_the_two_items_of_one_name_it_was_asked_to() {
+    let (_dir, point, provider) = finder_mount_point();
+    let folder_x = provider.add_folder(&provider.root(), "x");
+    let folder_y = provider.add_folder(&provider.root(), "y");
+    let first = provider.add_file(&folder_x, "a.txt", b"first");
+    let second = provider.add_file(&folder_x, "a.txt", b"second");
+    let third = provider.add_file(&folder_x, "a.txt", b"third");
+    let (vfs, _spool) = spooled_vfs(
+        Arc::clone(&provider),
+        1024 * 1024 * 1024,
+        Options::default(),
+    );
+    let mut mount = marlin_fuse::mount(vfs.clone(), &point).await.unwrap();
+
+    let x = point.join("x");
+    let window = open_in_finder(&x, &provider).await;
+    finder(&format!(
+        "tell application \"Finder\" to move {{POSIX file \"{x}/a.txt\" as alias, POSIX file \"{x}/a (2).txt\" as alias}} to (POSIX file \"{y}\" as alias)",
+        x = x.display(),
+        y = point.join("y").display(),
+    ))
+    .await;
+
+    let in_y: HashSet<_> = provider
+        .list(&folder_y)
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|item| item.id)
+        .collect();
+    assert_eq!(in_y, HashSet::from([first, second]));
+    let in_x = provider.list(&folder_x).await.unwrap();
+    assert_eq!(in_x.len(), 1);
+    assert_eq!(in_x[0].id, third);
+
+    drop(window);
     mount.unmount().await.unwrap();
 }
 
