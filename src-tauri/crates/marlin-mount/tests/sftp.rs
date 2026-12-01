@@ -12,7 +12,6 @@ use std::time::{Duration, Instant};
 use marlin_mount::protocol::{error_codes, MountState, MountStatus};
 use marlin_mount::{
     Adapter, Config, LinkedProviders, MountError, OsAdapter, Server, Session, SmbConfig,
-    MOUNT_FOLDER_MARKER,
 };
 use marlin_mount_client::{mount_name, Client, ClientError, Event, Start};
 use marlin_test_sshd::{Proxy, Sshd};
@@ -127,6 +126,8 @@ impl Lab {
             Config {
                 socket: socket.clone(),
                 root: root.clone(),
+                prefix: String::new(),
+                mount_points: dir.path().join("mount-points.json"),
                 spool: dir.path().join("spool"),
                 options,
             },
@@ -156,6 +157,7 @@ impl Lab {
                 binary: dir.path().join("not-started"),
                 socket,
                 root: None,
+                mount_points: None,
                 log: dir.path().join("helper.log"),
             },
             move |event| {
@@ -419,6 +421,10 @@ fn spawn_helper(
         .arg(socket)
         .arg("--root")
         .arg(root)
+        .arg("--prefix")
+        .arg("")
+        .arg("--mount-points")
+        .arg(socket.with_file_name("mount-points.json"))
         .arg("--spool")
         .arg(spool)
         .stdin(Stdio::null())
@@ -459,6 +465,7 @@ async fn connect_built(socket: &Path, log: &Path) -> Client {
             binary: log.with_file_name("not-started"),
             socket: socket.to_path_buf(),
             root: None,
+            mount_points: None,
             log: log.to_path_buf(),
         },
         move |event| {
@@ -542,9 +549,8 @@ async fn an_agent_sign_in_uses_the_helpers_ssh_auth_sock() {
         let spool = work.path().join("spool");
         let account = account_of(sshd.user(), proxy.port());
         let name = name_of(&account);
-        // A file in the mount point fails the mount with -1003 after its first call, so the sign-in is proved without mounting. The marker makes the mount folder the helper's, though it is not empty.
+        // A file in the mount point fails the mount with -1017 after its first call, so the sign-in is proved without mounting. The folder is not listed, so it is not the helper's.
         std::fs::create_dir_all(root.join(&name)).unwrap();
-        std::fs::write(root.join(MOUNT_FOLDER_MARKER), b"").unwrap();
         std::fs::write(root.join(&name).join("not-empty"), b"x").unwrap();
 
         let stderr = std::fs::File::create(work.path().join("helper.err")).unwrap();
@@ -552,7 +558,7 @@ async fn an_agent_sign_in_uses_the_helpers_ssh_auth_sock() {
         wait_for_socket(&socket).await;
         let client = connect_built(&socket, &work.path().join("helper.log")).await;
         let failed = mount_sftp(&client, &account, &name).await.unwrap_err();
-        assert_eq!(rpc(failed).0, error_codes::MOUNT_POINT_NOT_EMPTY);
+        assert_eq!(rpc(failed).0, error_codes::MOUNT_POINT_TAKEN);
         client.call::<Value>("shutdown", Value::Null).await.unwrap();
         assert_eq!(exit_code(&mut child).await, Some(0));
 

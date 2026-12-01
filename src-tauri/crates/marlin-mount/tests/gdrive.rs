@@ -38,6 +38,8 @@ async fn running_with(
         Config {
             socket: socket.clone(),
             root: root.clone(),
+            prefix: String::new(),
+            mount_points: dir.path().join("mount-points.json"),
             spool: dir.path().join("spool"),
             options: Options::default(),
         },
@@ -71,6 +73,7 @@ async fn running_with(
             binary: dir.path().join("not-started"),
             socket,
             root: None,
+            mount_points: None,
             log: dir.path().join("helper.log"),
         },
         move |event| {

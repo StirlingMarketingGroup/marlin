@@ -1,9 +1,9 @@
-//! The folder name an account mounts at.
+//! The mount name of an account. The helper puts its prefix before it to name the mount's folder.
 
-/// The longest folder name every OS takes. Linux and macOS count bytes. Windows counts UTF-16 units, and a name never has more of those than bytes.
-const MAX_BYTES: usize = 255;
+/// 255 bytes is the longest folder name every OS takes, and a macOS mount's folder adds a prefix of up to 10 bytes (`MarlinDev-`), so a stored name stays valid on every OS and in both builds.
+const MAX_BYTES: usize = 245;
 
-/// Builds the folder name an account mounts at.
+/// Builds the mount name of an account.
 ///
 /// The caller stores the result and never builds it again. `taken` holds the stored names of the
 /// caller's other accounts. The provider prefix keeps providers apart. The result is a valid
@@ -95,20 +95,20 @@ mod tests {
     }
 
     #[test]
-    fn a_long_name_stays_within_255_bytes() {
+    fn a_long_name_stays_within_245_bytes() {
         let account = "a".repeat(300);
         let name = build("gdrive", &account, &[]);
-        assert!(name.len() <= 255, "{}", name.len());
+        assert!(name.len() <= 245, "{}", name.len());
         let numbered = build("gdrive", &account, &[name]);
         assert!(numbered.ends_with("-2"), "{numbered}");
-        assert!(numbered.len() <= 255, "{}", numbered.len());
+        assert!(numbered.len() <= 245, "{}", numbered.len());
 
         let wide = "你".repeat(300);
         let wide_name = build("gdrive", &wide, &[]);
-        assert!(wide_name.len() <= 255, "{}", wide_name.len());
+        assert!(wide_name.len() <= 245, "{}", wide_name.len());
         assert_eq!(wide_name.chars().next_back(), Some('你'));
         let wide_numbered = build("gdrive", &wide, &[wide_name]);
         assert!(wide_numbered.ends_with("-2"), "{wide_numbered}");
-        assert!(wide_numbered.len() <= 255, "{}", wide_numbered.len());
+        assert!(wide_numbered.len() <= 245, "{}", wide_numbered.len());
     }
 }

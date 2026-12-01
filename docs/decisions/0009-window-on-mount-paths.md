@@ -1,6 +1,6 @@
 # 0009: Marlin's window works on mount paths and stores provider addresses
 
-**Status:** accepted; [0016](0016-a-second-link-file-of-one-name-keeps-its-ending.md) settles the duplicate link file in "Not settled here": the second Doc of one name shows as `Notes (2).document.html`, which moves as a Doc and copies as one through Marlin's paste
+**Status:** accepted; [0016](0016-a-second-link-file-of-one-name-keeps-its-ending.md) settles the duplicate link file in "Not settled here": the second Doc of one name shows as `Notes (2).document.html`, which moves as a Doc and copies as one through Marlin's paste; on macOS a mount's folder name has a prefix ([0020](0020-macos-mounts-go-in-cloudstorage.md))
 **Date:** 2026-11-24
 **Issue:** #377 (epic #368), recorded in #676
 

@@ -17,6 +17,7 @@ pub mod error_codes {
     pub const INVALID_PARAMS: i32 = -32602;
     pub const INVALID_NAME: i32 = -1001;
     pub const NAME_IN_USE: i32 = -1002;
+    /// A mount point on the helper's list is a folder that holds something. The message names the mount point.
     pub const MOUNT_POINT_NOT_EMPTY: i32 = -1003;
     pub const UNKNOWN_PROVIDER: i32 = -1004;
     pub const PROVIDER: i32 = -1005;
@@ -33,8 +34,8 @@ pub mod error_codes {
     pub const NOT_UNSENT: i32 = -1015;
     /// A discard waited too long for the mount's other changes.
     pub const BUSY: i32 = -1016;
-    /// The mount folder holds things the helper did not put there, and no marker. The helper does not mount in it.
-    pub const MOUNT_FOLDER_TAKEN: i32 = -1017;
+    /// A file or a symbolic link is at the mount point, or a folder there that the helper did not list holds something.
+    pub const MOUNT_POINT_TAKEN: i32 = -1017;
     /// The account has no mount that is up: none, or one that is starting, unmounting, or failed.
     pub const NOT_MOUNTED: i32 = -1018;
     /// The mount shows no item at that path, or the account has no item with that ID.
@@ -332,7 +333,7 @@ pub enum Copied {
     NotEligible,
 }
 
-/// A dead mount under the mount folder: its server was killed, and the OS still lists it.
+/// A listed mount point that is a dead mount: its server was killed, and the OS still lists it. `name` is the mount name, without the prefix.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct DeadMount {

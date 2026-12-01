@@ -47,6 +47,7 @@ fn start_for(dir: &Path, binary: PathBuf) -> Start {
         binary,
         socket: dir.join("mount.sock"),
         root: Some(dir.join("Marlin")),
+        mount_points: Some(dir.join("mount-points.json")),
         log: dir.join("helper.log"),
     }
 }

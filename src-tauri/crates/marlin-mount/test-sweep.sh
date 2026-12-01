@@ -51,8 +51,8 @@ cleanup() {
     fi
   done
   # Only the file and the folders this script made, and never a recursive delete next to a mount.
-  rm -f "$root/files/keep.txt" "$root/.marlin-mount-folder"
-  rmdir "$root/dead" "$root/live" "$root/empty" "$root/files" "$root" 2>/dev/null || true
+  rm -f "$root/files/keep.txt"
+  rmdir "$root/dead" "$root/live" "$root/empty" "$root/files" "$root/unlisted" "$root" 2>/dev/null || true
   rm -rf "$work"
 }
 trap cleanup EXIT
@@ -78,9 +78,9 @@ build_hello
 (cd "$repo/src-tauri" && cargo build --locked -p marlin-mount)
 helper="${CARGO_TARGET_DIR:-$repo/src-tauri/target}/debug/marlin-mount"
 
-mkdir "$root/dead" "$root/live" "$root/empty" "$root/files"
-# The marker makes the folder the helper's; it sweeps no other folder.
-touch "$root/.marlin-mount-folder"
+mkdir "$root/dead" "$root/live" "$root/empty" "$root/files" "$root/unlisted"
+# The list names the mount points this script made. The helper sweeps no other folder.
+printf '["%s","%s","%s","%s"]\n' "$root/dead" "$root/live" "$root/empty" "$root/files" >"$work/mount-points.json"
 echo "keep me" >"$root/files/keep.txt"
 
 echo "=== set up: a dead mount with a process inside it, and a live mount ==="
@@ -111,7 +111,7 @@ echo "PASS set up: the mount table still has the dead mount, and a listing of it
 start_mount "$root/live"
 
 echo "=== start the helper ==="
-"$helper" --socket "$work/mount.sock" --root "$root" 2>"$work/helper.log" &
+"$helper" --socket "$work/mount.sock" --root "$root" --mount-points "$work/mount-points.json" --prefix "" 2>"$work/helper.log" &
 helper_pid=$!
 pids+=("$helper_pid")
 # Both checks: on Linux a dead mount can fail the "is it there" test while it is still mounted.
@@ -145,11 +145,21 @@ if [[ "$(cat "$root/files/keep.txt")" != "keep me" ]]; then
   exit 1
 fi
 echo "PASS: the folder that holds a file is as it was"
-if [[ ! -f "$root/.marlin-mount-folder" ]]; then
-  echo "FAIL: the marker is gone"
+if [[ ! -d "$root/unlisted" ]]; then
+  echo "FAIL: the unlisted folder is gone"
   exit 1
 fi
-echo "PASS: the marker is still there"
+echo "PASS: the unlisted folder is as it was"
+# The helper writes a JSON array of the sorted paths, with no spaces.
+expected="[\"$root/files\",\"$root/live\"]"
+actual=$(cat "$work/mount-points.json"; printf x)
+actual=${actual%x}
+if [[ "$actual" != "$expected" ]]; then
+  echo "FAIL: the list is not the live mount and the folder that holds a file"
+  cat "$work/mount-points.json"
+  exit 1
+fi
+echo "PASS: the list is the live mount and the folder that holds a file"
 if ! is_mounted "$root/live" || [[ "$(cat "$root/live/hello.txt")" != "Hello from Marlin" ]]; then
   echo "FAIL: the live mount is gone or does not serve hello.txt"
   exit 1

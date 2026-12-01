@@ -44,9 +44,20 @@ if (process.platform === 'darwin') {
 }
 
 const socketPath = path.join(tmp, 's');
-child = spawn(helper, ['--socket', socketPath, '--root', path.join(tmp, 'root')], {
-  stdio: ['ignore', 'ignore', 'inherit'],
-});
+child = spawn(
+  helper,
+  [
+    '--socket',
+    socketPath,
+    '--root',
+    path.join(tmp, 'root'),
+    '--mount-points',
+    path.join(tmp, 'mount-points.json'),
+  ],
+  {
+    stdio: ['ignore', 'ignore', 'inherit'],
+  }
+);
 setTimeout(() => {
   console.error(`${helper} did not answer hello and shut down within 30 seconds.`);
   process.exit(1);

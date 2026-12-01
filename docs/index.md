@@ -50,6 +50,7 @@ Start here. Each line says what a page answers. The rules for keeping these page
 | [0017: An item keeps its shown name while the name is held](decisions/0017-an-item-keeps-its-shown-name-while-the-name-is-held.md) | Why a duplicate's ` (2)` stays with its item while the core's listing or the OS holds that name, so a batch move or delete reaches the items it named, and why a mark can outlive its duplicate.                           |
 | [0018: A mount shows a link as a link](decisions/0018-a-mount-shows-a-link-as-a-link.md)                                           | Why a mount shows a remote link as a symbolic link, how the core keeps its target inside the mount, and what each call does with a link.                                                                                   |
 | [0019: An SMB mount shows a Samba link as a folder](decisions/0019-an-smb-mount-shows-a-samba-link-as-a-folder.md)                 | Why an SMB mount cannot show a Samba link as a link, what a recursive delete through one does, and what a server's admin can set.                                                                                          |
+| [0020: macOS mounts go in ~/Library/CloudStorage](decisions/0020-macos-mounts-go-in-cloudstorage.md)                               | Why a macOS mount lives in `~/Library/CloudStorage`, and why the helper lists the mount points it made.                                                                                                                    |
 
 ## Frozen history
 

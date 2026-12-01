@@ -40,8 +40,10 @@ pub struct Start {
     pub binary: PathBuf,
     /// The socket the helper listens on.
     pub socket: PathBuf,
-    /// The mount folder. `None` leaves the helper's default: see [`crate::default_root`].
+    /// The mount folder. `None` leaves the helper's default: see [`crate::default_root`]. The helper refuses a `root` without a `mount_points`, and a socket other than the default without both.
     pub root: Option<PathBuf>,
+    /// The file that lists the mount points the helper made. `None` leaves the helper's default: see [`crate::default_mount_points`]. The helper refuses a `root` without a `mount_points`, and a socket other than the default without both.
+    pub mount_points: Option<PathBuf>,
     /// The file that gets the helper's log lines (its stderr).
     pub log: PathBuf,
 }
@@ -372,6 +374,9 @@ fn start_helper(start: &Start) -> Result<(), ClientError> {
     command.arg("--socket").arg(&start.socket);
     if let Some(root) = &start.root {
         command.arg("--root").arg(root);
+    }
+    if let Some(mount_points) = &start.mount_points {
+        command.arg("--mount-points").arg(mount_points);
     }
     // Stderr is the log file, never a pipe: a full pipe that nobody reads would block the helper. Its own process group keeps a Ctrl+C in the dev terminal from reaching it, and `kill_on_drop` stays off so dropping this client does not kill it.
     let mut child = command
