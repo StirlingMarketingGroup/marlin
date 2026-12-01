@@ -629,4 +629,171 @@ describe('useMountStore', () => {
     await store.followMounts(false, []);
     expect(recorder.calls).toEqual([]);
   });
+
+  it('a second automatic request joins, and a user request waits for the one that is out and then sends its own', async () => {
+    const store = await load();
+    const account = saved('queued@example.com');
+    const recorder = await listedEmpty(store, [account]);
+    const automatic = await recorder.nextCall('mount_account');
+    expect(automatic.args).toMatchObject({ automatic: true });
+
+    await store.followMounts(true, [account]);
+    expect(ofCmd(recorder.calls, 'mount_account')).toHaveLength(1);
+
+    const firstAsk = store.mountAccount(account);
+    const secondAsk = store.mountAccount(account);
+    await tick();
+    expect(ofCmd(recorder.calls, 'mount_account')).toHaveLength(1);
+
+    const ejecting = store.ejectAccount('gdrive', account.account);
+    await tick();
+    expect(ofCmd(recorder.calls, 'unmount_account')).toHaveLength(0);
+
+    automatic.resolve(status(account.account, 'unmounted'));
+    const firstUser = await recorder.nextCall('mount_account', account.account);
+    expect(firstUser.args).toMatchObject({ automatic: false });
+    await tick();
+    expect(ofCmd(recorder.calls, 'mount_account')).toHaveLength(2);
+    expect(ofCmd(recorder.calls, 'unmount_account')).toHaveLength(0);
+
+    firstUser.resolve(status(account.account, 'mounted'));
+    const secondUser = await recorder.nextCall('mount_account', account.account);
+    expect(secondUser.args).toMatchObject({ automatic: false });
+    await tick();
+    expect(ofCmd(recorder.calls, 'unmount_account')).toHaveLength(0);
+
+    secondUser.resolve(status(account.account, 'mounted'));
+    const unmount = await recorder.nextCall('unmount_account', account.account);
+    expect(unmount.args).toEqual({ provider: 'gdrive', account: account.account });
+    unmount.resolve(null);
+    await firstAsk;
+    await secondAsk;
+    await ejecting;
+    expect(store.useMountStore.getState().mounts[keyOf(account.account)].state).toBe('mounted');
+  });
+
+  it('says whether a mount is up, down, or moving', async () => {
+    const store = await load();
+    const account = 'phase@example.com';
+    expect(store.mountPhase(undefined, undefined)).toBe('down');
+    expect(store.mountPhase(status(account, 'starting'), undefined)).toBe('moving');
+    expect(store.mountPhase(status(account, 'unmounting'), undefined)).toBe('moving');
+    expect(store.mountPhase(status(account, 'mounted'), undefined)).toBe('up');
+    expect(store.mountPhase(status(account, 'degraded'), undefined)).toBe('up');
+    expect(store.mountPhase(status(account, 'offline'), undefined)).toBe('up');
+    expect(store.mountPhase(status(account, 'auth-required'), undefined)).toBe('up');
+    expect(store.mountPhase(status(account, 'failed'), undefined)).toBe('down');
+    expect(store.mountPhase(status(account, 'unmounted'), undefined)).toBe('down');
+    expect(
+      store.mountPhase(status(account, 'mounted'), { code: -1013, message: 'needs a sign-in' })
+    ).toBe('down');
+  });
+
+  it('names the failure that puts a mount down', async () => {
+    const store = await load();
+    const account = 'failure@example.com';
+    const request = { code: -1006, message: 'needs macFUSE' };
+    expect(store.mountFailure(status(account, 'mounted'), request)).toEqual(request);
+    const withError = {
+      ...status(account, 'failed'),
+      error: { code: -1005, message: 'refused' },
+    };
+    expect(store.mountFailure(withError, undefined)).toEqual(withError.error);
+    expect(store.mountFailure(status(account, 'failed'), undefined)).toEqual({
+      message: 'The mount failed.',
+    });
+    expect(store.mountFailure(status(account, 'unmounted'), undefined)).toBeUndefined();
+  });
+
+  it('after a sign-in, mounts again when a request error is newer than a mounted status', async () => {
+    const store = await load();
+    const account = saved('error-again@example.com');
+    store.useMountStore.setState({
+      mounts: { [keyOf(account.account)]: status(account.account, 'mounted') },
+      mountErrors: {
+        [keyOf(account.account)]: { code: -1013, message: 'needs a sign-in' },
+      },
+    });
+    const recorder = recordCalls();
+    const done = store.afterSignIn(account);
+    const sent = await recorder.nextCall('mount_account', account.account);
+    expect(sent.args).toMatchObject({ automatic: false });
+    sent.resolve(status(account.account, 'mounted'));
+    await done;
+    expect(ofCmd(recorder.calls, 'refresh_mount')).toHaveLength(0);
+  });
+
+  it('after a sign-in, leaves a mount that is starting', async () => {
+    const store = await load();
+    const account = saved('starting-again@example.com');
+    store.useMountStore.setState({
+      mounts: { [keyOf(account.account)]: status(account.account, 'starting') },
+    });
+    const recorder = recordCalls();
+    await store.afterSignIn(account);
+    expect(recorder.calls).toEqual([]);
+  });
+
+  it('after a sign-in, leaves an unmounted account', async () => {
+    const store = await load();
+    const account = saved('ejected@example.com');
+    store.useMountStore.setState({
+      mounts: { [keyOf(account.account)]: status(account.account, 'unmounted') },
+    });
+    const recorder = recordCalls();
+    await store.afterSignIn(account);
+    expect(recorder.calls).toEqual([]);
+  });
+
+  it('after a sign-in, refreshes an auth-required mount and reads My Drive', async () => {
+    const store = await load();
+    const account = saved('auth-again@example.com');
+    store.useMountStore.setState({
+      mounts: { [keyOf(account.account)]: status(account.account, 'auth-required') },
+    });
+    const recorder = recordCalls();
+    const done = store.afterSignIn(account);
+    const refresh = await recorder.nextCall('refresh_mount', account.account);
+    expect(refresh.args).toEqual({ provider: 'gdrive', account: account.account });
+    refresh.resolve(undefined);
+    const read = await recorder.nextCall('read_directory');
+    expect(read.args).toEqual({ path: `/mnt/${account.account}/My Drive` });
+    read.resolve(undefined);
+    await done;
+    expect(ofCmd(recorder.calls, 'mount_account')).toHaveLength(0);
+  });
+
+  it('after a sign-in, mounts a failed account again', async () => {
+    const store = await load();
+    const account = saved('failed-again@example.com');
+    store.useMountStore.setState({
+      mounts: { [keyOf(account.account)]: status(account.account, 'failed') },
+    });
+    const recorder = recordCalls();
+    const done = store.afterSignIn(account);
+    const sent = await recorder.nextCall('mount_account', account.account);
+    expect(sent.args).toMatchObject({ automatic: false });
+    sent.resolve(status(account.account, 'mounted'));
+    await done;
+  });
+
+  it('after a sign-in, says when My Drive cannot be read', async () => {
+    const store = await load();
+    const account = saved('read-failed@example.com');
+    store.useMountStore.setState({
+      mounts: { [keyOf(account.account)]: status(account.account, 'auth-required') },
+    });
+    const recorder = recordCalls();
+    const done = store.afterSignIn(account);
+    const refresh = await recorder.nextCall('refresh_mount', account.account);
+    refresh.resolve(undefined);
+    const read = await recorder.nextCall('read_directory');
+    read.reject({ message: 'offline' });
+    await done;
+
+    const toast = await import('../../../store/useToastStore');
+    expect(toast.useToastStore.getState().toasts.map((item) => item.message)).toContain(
+      `Signed in to ${account.account}, but Marlin could not reach Google Drive yet: offline`
+    );
+  });
 });

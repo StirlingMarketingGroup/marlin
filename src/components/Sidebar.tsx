@@ -24,6 +24,7 @@ import {
 import GitRepoBadge from './GitRepoBadge';
 import SymlinkBadge from './SymlinkBadge';
 import UnsentFiles from './UnsentFiles';
+import MountState from './MountState';
 import type { IconProps } from 'phosphor-react';
 import { useAppStore } from '../store/useAppStore';
 import { useCallback, useEffect, useMemo, useState, MouseEvent, useRef } from 'react';
@@ -37,7 +38,13 @@ import {
 } from '../types';
 import { getCurrentWindow } from '@tauri-apps/api/window';
 import { useToastStore } from '../store/useToastStore';
-import { commandError, followMounts, unmountBeforeRemoval } from '../store/useMountStore';
+import {
+  commandError,
+  followMounts,
+  mountIfDown,
+  savedGoogleMount,
+  unmountBeforeRemoval,
+} from '../store/useMountStore';
 import { useDragStore } from '../store/useDragStore';
 import { useSidebarDropZone } from '../hooks/useDragDetector';
 import { usePlatform } from '@/hooks/usePlatform';
@@ -228,11 +235,10 @@ export default function Sidebar() {
   const hasSavedAccount = googleAccounts.length + smbServers.length + sftpServers.length > 0;
   const savedMounts = useMemo(
     () =>
-      googleAccounts.flatMap((account) =>
-        account.mountName === null
-          ? []
-          : [{ provider: 'gdrive', account: account.email, name: account.mountName }]
-      ),
+      googleAccounts.flatMap((account) => {
+        const saved = savedGoogleMount(account);
+        return saved ? [saved] : [];
+      }),
     [googleAccounts]
   );
   useEffect(() => {
@@ -629,6 +635,8 @@ export default function Sidebar() {
           const gdrivePath = `gdrive://${account.email}/`;
           const isActive = currentPath.startsWith(`gdrive://${account.email}`);
           const isDisconnecting = disconnectingAccounts.has(account.email);
+          const label = account.displayName || account.email;
+          const saved = savedGoogleMount(account);
           return (
             <QuickTooltip key={account.email} text={account.email}>
               {({ onBlur, onFocus, onMouseEnter, onMouseLeave, ref }) => (
@@ -643,7 +651,10 @@ export default function Sidebar() {
                   }`}
                 >
                   <button
-                    onClick={() => navigateTo(gdrivePath)}
+                    onClick={() => {
+                      navigateTo(gdrivePath);
+                      if (saved) mountIfDown(saved);
+                    }}
                     className="flex items-center gap-2 flex-1 min-w-0"
                     data-tauri-drag-region={false}
                   >
@@ -651,21 +662,18 @@ export default function Sidebar() {
                       className={`w-5 h-5 flex-shrink-0 ${isActive ? 'text-accent' : ''}`}
                       weight="fill"
                     />
-                    <span className={`truncate ${isActive ? 'text-accent' : ''}`}>
-                      {account.displayName || account.email}
-                    </span>
+                    <span className={`truncate ${isActive ? 'text-accent' : ''}`}>{label}</span>
                   </button>
 
-                  <UnsentFiles
-                    provider="gdrive"
-                    account={account.email}
-                    label={account.displayName || account.email}
-                  />
+                  {saved && <MountState account={saved} label={label} />}
+
+                  <UnsentFiles provider="gdrive" account={account.email} label={label} />
 
                   <button
                     onClick={(e) => handleDisconnectGoogleAccount(account, e)}
                     disabled={isDisconnecting}
-                    className="ml-auto p-0.5 rounded hover:bg-app-light/50 text-app-muted hover:text-accent transition-colors cursor-pointer opacity-0 group-hover:opacity-100"
+                    className="ml-auto p-0.5 rounded hover:bg-app-light/50 text-app-muted hover:text-accent transition-colors cursor-pointer opacity-0 group-hover:opacity-100 focus-visible:opacity-100"
+                    aria-label={`Disconnect ${account.email}`}
                     title={isDisconnecting ? 'Disconnecting...' : 'Disconnect account'}
                     data-tauri-drag-region={false}
                   >
