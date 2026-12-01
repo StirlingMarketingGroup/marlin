@@ -7,7 +7,7 @@ use std::ffi::{CStr, CString};
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Condvar, Mutex};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use marlin_vfs::Vfs;
 use tokio::sync::oneshot;
@@ -53,7 +53,7 @@ const LIBFUSE: &str = "/usr/local/lib/libfuse3.4.dylib";
 
 const MOUNT_WAIT: Duration = Duration::from_secs(30);
 
-/// Where one session is in its life. The `Mount`, the session thread, and every request that has not been answered share it.
+/// Where one session is in its life. The session thread and every request that has not been answered share it.
 pub(super) struct Life {
     inner: Mutex<Inner>,
     /// Signaled when `inflight` reaches zero.
@@ -61,9 +61,6 @@ pub(super) struct Life {
 }
 
 struct Inner {
-    /// `fuse_session_loop` has returned, or never ran. The OS no longer serves this mount.
-    left_loop: bool,
-
     /// Requests that have not been answered. The session thread destroys the session only at zero, because a reply needs the session.
     inflight: usize,
 
@@ -83,18 +80,15 @@ impl Life {
             self.idle.notify_all();
         }
     }
-
-    /// Asks the session, not the path: another mount may be at the path by now.
-    fn left_loop(&self) -> bool {
-        self.inner.lock().unwrap().left_loop
-    }
 }
 
 /// One live mount.
 pub struct Mount {
     /// The path as the OS mount table spells it.
     mount_point: PathBuf,
-    life: Arc<Life>,
+
+    /// Closes when the session ends, because the side that ends it drops the only sender. Nothing sends on it.
+    pub(crate) ended: tokio::sync::watch::Receiver<()>,
 }
 
 /// Serves `vfs` at `mount_point`, an empty folder that exists. Returns once the mount is in the OS mount table.
@@ -138,9 +132,9 @@ pub async fn mount(vfs: Arc<Vfs>, mount_point: &Path) -> Result<Mount, Error> {
     let path = CString::new(mount_point.as_os_str().as_bytes())
         .map_err(|error| Error::Mount(error.to_string()))?;
 
+    let (ended_tx, ended_rx) = tokio::sync::watch::channel(());
     let life = Arc::new(Life {
         inner: Mutex::new(Inner {
-            left_loop: false,
             inflight: 0,
             abandoned: false,
         }),
@@ -163,7 +157,7 @@ pub async fn mount(vfs: Arc<Vfs>, mount_point: &Path) -> Result<Mount, Error> {
     // Not joined. The thread ends by itself after the loop, and a join would wait for every provider call.
     std::thread::Builder::new()
         .name("marlin-fuse".into())
-        .spawn(move || serve(fs, &options, &path, tx))
+        .spawn(move || serve(fs, &options, &path, tx, ended_tx))
         .map_err(|error| Error::Mount(error.to_string()))?;
 
     let appeared = tokio::time::timeout(MOUNT_WAIT, async {
@@ -171,7 +165,8 @@ pub async fn mount(vfs: Arc<Vfs>, mount_point: &Path) -> Result<Mount, Error> {
             .map_err(|_| Error::Mount("the session thread stopped".into()))??;
         // macFUSE starts the real mount when the loop starts, and the volume appears a second or two later. A mount that macOS or macFUSE refuses ends the loop instead.
         loop {
-            if life.left_loop() {
+            // Asks the session, not the path: another mount may be at the path by now.
+            if ended_rx.has_changed().is_err() {
                 return Err(Error::Refused);
             }
             if is_mounted(&mount_point).map_err(|error| Error::Mount(error.to_string()))? {
@@ -182,7 +177,10 @@ pub async fn mount(vfs: Arc<Vfs>, mount_point: &Path) -> Result<Mount, Error> {
     })
     .await;
     match appeared {
-        Ok(Ok(())) => Ok(Mount { mount_point, life }),
+        Ok(Ok(())) => Ok(Mount {
+            mount_point,
+            ended: ended_rx,
+        }),
         Ok(Err(error)) => Err(error),
         Err(_) => {
             // A thread still inside `fuse_session_mount` sees this when that call returns, skips the loop, and destroys the session. A thread already in the loop stays there until the OS ends the session: libfuse has no call that wakes it.
@@ -197,8 +195,14 @@ pub async fn mount(vfs: Arc<Vfs>, mount_point: &Path) -> Result<Mount, Error> {
     }
 }
 
-/// The session thread: creates the session, runs its loop, and is the only code that destroys it.
-fn serve(fs: Box<fs::Fs>, options: &CStr, path: &CStr, tx: oneshot::Sender<Result<(), Error>>) {
+/// The session thread: creates the session, runs its loop, and is the only code that destroys it. It drops `ended` once the OS no longer serves the mount.
+fn serve(
+    fs: Box<fs::Fs>,
+    options: &CStr,
+    path: &CStr,
+    tx: oneshot::Sender<Result<(), Error>>,
+    ended: tokio::sync::watch::Sender<()>,
+) {
     let sys = fs.sys;
     let life = Arc::clone(&fs.life);
     let mut argv = [
@@ -244,9 +248,10 @@ fn serve(fs: Box<fs::Fs>, options: &CStr, path: &CStr, tx: oneshot::Sender<Resul
         // SAFETY: the session is mounted. The call returns when the OS ends the session, which any unmount does.
         unsafe { (sys.session_loop)(session) };
     }
+    // The loop has returned, or never ran: the OS no longer serves this mount. `Mount::ended` resolves now, before the requests still in flight are answered.
+    drop(ended);
     {
         let mut inner = life.inner.lock().unwrap();
-        inner.left_loop = true;
         while inner.inflight > 0 {
             inner = life.idle.wait(inner).unwrap();
         }
@@ -265,10 +270,10 @@ fn serve(fs: Box<fs::Fs>, options: &CStr, path: &CStr, tx: oneshot::Sender<Resul
 }
 
 impl Mount {
-    /// Unmounts and returns once the OS no longer shows the mount. It does not wait for provider calls that are still running. After an error the mount is still served.
+    /// Unmounts and returns once the OS no longer shows the mount. A request macOS sends before or during the unmount can hold it while the provider is slow. After an error the mount is still served.
     pub async fn unmount(&mut self) -> Result<(), Error> {
         // Nothing to do when the session has ended: this is a second call, or something outside Marlin removed the mount (`umount`, or eject in Finder).
-        if self.life.left_loop() {
+        if self.has_ended() {
             return Ok(());
         }
         // Not forced: it fails while a file is open, and the mount stays served.
@@ -282,17 +287,14 @@ impl Mount {
             return Err(Error::Unmount(text));
         }
         // The loop returns a moment after the mount goes. Waiting for it keeps a later drop from unmounting whatever is at this path by then.
-        let started = Instant::now();
-        while !self.life.left_loop() && started.elapsed() < Duration::from_secs(5) {
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
+        let _ = tokio::time::timeout(Duration::from_secs(5), self.ended()).await;
         Ok(())
     }
 }
 
 impl Drop for Mount {
     fn drop(&mut self) {
-        if self.life.left_loop() {
+        if self.has_ended() {
             return;
         }
         // Forced, as dropping a `fuser` session detaches the mount on Linux. The session thread then leaves the loop and cleans up by itself.

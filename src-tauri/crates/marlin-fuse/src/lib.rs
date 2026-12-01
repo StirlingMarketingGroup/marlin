@@ -17,6 +17,21 @@ pub use linux::{mount, unmount_dead, Error, Mount};
 #[cfg(target_os = "macos")]
 pub use macos::{mount, unmount_dead, Error, Mount};
 
+impl Mount {
+    /// Resolves once the OS has ended this mount's session: after any unmount, Marlin's or one from outside. It never resolves while the mount is still served.
+    pub fn ended(&self) -> impl std::future::Future<Output = ()> + Send + 'static {
+        let mut receiver = self.ended.clone();
+        async move {
+            let _ = receiver.changed().await;
+        }
+    }
+
+    /// Whether the OS has ended this mount's session, without waiting. `ended` resolves at the same moment this turns true.
+    pub fn has_ended(&self) -> bool {
+        self.ended.has_changed().is_err()
+    }
+}
+
 /// How long the kernel may reuse a name and its attributes without asking again.
 pub(crate) const TTL: std::time::Duration = std::time::Duration::from_secs(1);
 

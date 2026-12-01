@@ -36,11 +36,20 @@ pub trait Adapter: Send + Sync + 'static {
     async fn unmount_dead(&self, mount_point: &Path) -> Result<(), MountError>;
 }
 
+/// What [`Session::ended`] returns: a future that resolves once the OS has ended the session.
+pub type Ended = std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>>;
+
 /// One live mount.
 #[async_trait::async_trait]
 pub trait Session: Send + 'static {
-    /// Unmounts, and returns once the OS no longer shows the mount. After an error the mount is still served.
+    /// Unmounts, and returns once the OS no longer shows the mount. After an error the mount is still served. On a session that has already ended, it succeeds without doing anything.
     async fn unmount(&mut self) -> Result<(), MountError>;
+
+    /// Resolves once the OS has ended this session: after any unmount, the helper's or one from outside. It never resolves while the OS still serves the mount.
+    fn ended(&self) -> Ended;
+
+    /// Whether the OS has ended this session, without waiting.
+    fn has_ended(&self) -> bool;
 }
 
 /// An account that [`Providers::open`] opened for a mount.
@@ -533,6 +542,9 @@ impl Mounts {
         let operation = self.operation_lock(&key);
         let _operation = operation.lock().await;
 
+        // The OS can end a session before its take-down task runs, after an unmount from outside. That mount is gone, so it comes down first, and this request mounts again.
+        self.take_down_if_ended(&key).await?;
+
         let (starting, attempt) = {
             let mut table = self.table.lock().unwrap();
             if table.closing {
@@ -669,6 +681,7 @@ impl Mounts {
 
         match mounted {
             Ok((session, vfs, lock)) => {
+                let ended = session.ended();
                 let live = Live {
                     session,
                     vfs: Arc::clone(&vfs),
@@ -700,6 +713,11 @@ impl Mounts {
                     self.announce(&key, entry)
                 };
                 log_state(&status);
+                tokio::spawn(take_down_when_ended(
+                    Arc::downgrade(self),
+                    key.clone(),
+                    ended,
+                ));
                 Ok(status)
             }
             Err(error) => {
@@ -718,18 +736,22 @@ impl Mounts {
         };
         let operation = self.operation_lock(&key);
         let _operation = operation.lock().await;
+        self.take_down_locked(&key).await
+    }
 
+    /// Unmounts the account's mount. The caller holds the account's operation lock.
+    async fn take_down_locked(&self, key: &Key) -> Result<(), MountError> {
         let (unmounting, previous) = {
             let mut table = self.table.lock().unwrap();
-            let Some(entry) = table.entries.get_mut(&key) else {
+            let Some(entry) = table.entries.get_mut(key) else {
                 return Ok(());
             };
             let previous = std::mem::replace(&mut entry.lifecycle, Lifecycle::Unmounting);
             // Only a mount that was up announces `unmounting`.
             let unmounting = if matches!(previous, Lifecycle::Mounted(_)) {
-                self.announce(&key, entry)
+                self.announce(key, entry)
             } else {
-                self.snapshot(&key, entry)
+                self.snapshot(key, entry)
             };
             (unmounting, previous)
         };
@@ -738,7 +760,7 @@ impl Mounts {
         if let Lifecycle::Mounted(mut live) = previous {
             log_state(&unmounting);
             if let Err(error) = live.session.unmount().await {
-                self.transition(&key, Lifecycle::Mounted(live));
+                self.transition(key, Lifecycle::Mounted(live));
                 return Err(MountError::Unmount(error.to_string()));
             }
             // The folder goes before the entry does, so no other account can be given this name while the folder is being removed.
@@ -746,7 +768,7 @@ impl Mounts {
 
             let spooled = {
                 let table = self.table.lock().unwrap();
-                let entry = &table.entries[&key];
+                let entry = &table.entries[key];
                 match &entry.writing {
                     Writing::Spooled(writes) => Some((Arc::clone(&writes.vfs), entry.attempt)),
                     Writing::Off | Writing::ReadOnly(_) => None,
@@ -758,14 +780,14 @@ impl Mounts {
                 // No retry or discard starts after this. Everything that can touch the spool folder must be done before the spool lock goes, so a new mount of the account never shares the folder with this one.
                 let writing = {
                     let mut table = self.table.lock().unwrap();
-                    let entry = table.entries.get_mut(&key).unwrap();
+                    let entry = table.entries.get_mut(key).unwrap();
                     std::mem::replace(&mut entry.writing, Writing::Off)
                 };
                 let Writing::Spooled(writes) = writing else {
                     unreachable!("only an unmount turns a mount's writing off");
                 };
                 writes.stop().await;
-                let report = unsent_files(&key, attempt, &vfs);
+                let report = unsent_files(key, attempt, &vfs);
                 if !report.files.is_empty() || !report.unplaced.is_empty() {
                     log::write(
                         "info",
@@ -788,11 +810,24 @@ impl Mounts {
         };
         {
             let mut table = self.table.lock().unwrap();
-            table.entries.remove(&key);
+            table.entries.remove(key);
             let _ = self.events.send(Notice::Mount(unmounted.clone()));
         }
         log_state(&unmounted);
         Ok(())
+    }
+
+    /// Takes the account's mount down when the OS has ended its session. The caller holds the account's operation lock. A mount whose session is still served stays up, which is what keeps the end of an earlier mount's session from touching a mount made since.
+    async fn take_down_if_ended(&self, key: &Key) -> Result<(), MountError> {
+        let ended = matches!(
+            self.table.lock().unwrap().entries.get(key).map(|entry| &entry.lifecycle),
+            Some(Lifecycle::Mounted(live)) if live.session.has_ended()
+        );
+        if ended {
+            self.take_down_locked(key).await
+        } else {
+            Ok(())
+        }
     }
 
     /// Every mount, sorted by name.
@@ -1271,6 +1306,18 @@ fn remote_error(error: VfsError) -> MountError {
         VfsError::Offline | VfsError::TimedOut => MountError::Unreachable,
         error => MountError::Provider(error.to_string()),
     }
+}
+
+/// Takes the account's mount down once this session ends. It asks whether the account's mount has ended at that moment, because the account can be mounted again before this task gets the operation lock.
+async fn take_down_when_ended(mounts: std::sync::Weak<Mounts>, key: Key, ended: Ended) {
+    ended.await;
+    let Some(mounts) = mounts.upgrade() else {
+        return;
+    };
+    let operation = mounts.operation_lock(&key);
+    let _operation = operation.lock().await;
+    // It has no error to report: `Session::unmount` succeeds on a session that has ended.
+    let _ = mounts.take_down_if_ended(&key).await;
 }
 
 /// Sends `unsentChanged` for one mount attempt when its unsent files differ from the last ones sent. Looks every [`UNSENT_EVERY`].

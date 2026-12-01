@@ -5,7 +5,7 @@
 use std::path::Path;
 use std::sync::Arc;
 
-use crate::{Adapter, MountError, Session};
+use crate::{Adapter, Ended, MountError, Session};
 use marlin_vfs::Vfs;
 
 /// The mount adapter this OS has: FUSE through `marlin-fuse`.
@@ -44,5 +44,13 @@ impl Session for FuseSession {
             .unmount()
             .await
             .map_err(|error| MountError::Unmount(error.to_string()))
+    }
+
+    fn ended(&self) -> Ended {
+        Box::pin(self.0.ended())
+    }
+
+    fn has_ended(&self) -> bool {
+        self.0.has_ended()
     }
 }
