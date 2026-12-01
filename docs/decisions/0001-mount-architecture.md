@@ -1,6 +1,6 @@
 # 0001: Mount remotes through one portable core and a thin adapter per OS
 
-**Status:** accepted
+**Status:** accepted; [0020](0020-macos-mounts-go-in-cloudstorage.md) replaces choice 5 on macOS, and on every OS the helper sweeps only the mount points it listed
 **Date:** 2026-11-11
 **Issue:** #369 (epic #368)
 

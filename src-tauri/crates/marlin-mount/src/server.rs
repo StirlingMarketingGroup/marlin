@@ -29,6 +29,10 @@ const MAX_LINE: usize = 64 * 1024;
 pub struct Config {
     pub socket: PathBuf,
     pub root: PathBuf,
+    /// Put before each mount's name to make the name of its folder (decision 0020). The binary's default is `marlin_mount_client::default_prefix`.
+    pub prefix: String,
+    /// The file that lists the mount points this helper made (decision 0020).
+    pub mount_points: PathBuf,
     /// The folder that holds one spool folder per account.
     pub spool: PathBuf,
     /// The limits of each mount's core.
@@ -121,6 +125,8 @@ impl Server {
             shared: Arc::new(Shared {
                 mounts: Arc::new(Mounts::new(
                     config.root,
+                    config.prefix,
+                    config.mount_points,
                     config.spool,
                     config.options,
                     adapter,
@@ -135,7 +141,7 @@ impl Server {
 
     /// Serves connections until a `shutdown` request succeeds or `stop` resolves, then removes the socket file.
     ///
-    /// The sweep of the mount folder runs first, before any request is accepted.
+    /// The sweep of the listed mount points runs first, before any request is accepted.
     ///
     /// `stop` is a signal. It is an order to exit, so the helper unmounts what it can and returns even if an unmount failed.
     pub async fn run(self, stop: impl Future<Output = ()>) {

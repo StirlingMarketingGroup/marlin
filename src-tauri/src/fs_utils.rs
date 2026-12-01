@@ -251,7 +251,7 @@ struct InsideItem {
     image_height: Option<u32>,
 }
 
-/// The device of `folder` when its filesystem is local, which lets a listing of it read inside its entries. `None` on a network or FUSE filesystem, where each read inside an entry is a call to the remote, so a listing there reads only the folder itself, as Finder does on a network volume (#677). An entry on the folder's device shares the folder's answer, so a listing checks the filesystem once. An entry on another device, such as a mount point in `~/Marlin` or `/Volumes`, gets its own check.
+/// The device of `folder` when its filesystem is local, which lets a listing of it read inside its entries. `None` on a network or FUSE filesystem, where each read inside an entry is a call to the remote, so a listing there reads only the folder itself, as Finder does on a network volume (#677). An entry on the folder's device shares the folder's answer, so a listing checks the filesystem once. An entry on another device, such as a mount point in `~/Marlin`, `~/Library/CloudStorage`, or `/Volumes`, gets its own check.
 fn local_device_of(folder: &Path) -> Option<u64> {
     get_fs_info(folder)
         .ok()

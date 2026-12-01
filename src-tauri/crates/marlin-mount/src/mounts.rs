@@ -19,9 +19,6 @@ use crate::protocol::{
     RpcError, Thumbnailed, UnsentFile, UnsentFiles, UnsentState,
 };
 
-/// The file that marks the mount folder as the helper's. The helper sweeps, and mounts in, only a mount folder that has it, so a folder of the user's with the same name is never changed: on a Mac's disk, which ignores letter case, a checkout of Marlin at `~/marlin` is `~/Marlin` (#541).
-pub const MOUNT_FOLDER_MARKER: &str = ".marlin-mount-folder";
-
 /// What an OS adapter gives the helper. `marlin-fuse` is the one for Linux and macOS. Issue #375 adds Windows.
 #[async_trait::async_trait]
 pub trait Adapter: Send + Sync + 'static {
@@ -69,7 +66,8 @@ pub trait Providers: Send + Sync + 'static {
 pub enum MountError {
     InvalidName,
     NameInUse,
-    MountPointNotEmpty,
+    /// A mount point on the helper's list is a folder that holds something.
+    MountPointNotEmpty(PathBuf),
     UnknownProvider,
     Provider(String),
     Adapter(String),
@@ -85,8 +83,8 @@ pub enum MountError {
     NotUnsent,
     /// A discard waited too long for the mount's other changes.
     Busy,
-    /// The mount folder holds things the helper did not put there, and no marker.
-    MountFolderTaken(PathBuf),
+    /// A file or a symbolic link is at the mount point, or a folder there that the helper did not list holds something.
+    MountPointTaken(PathBuf),
     /// The account has no mount that is up.
     NotMounted,
     /// The mount has no such item.
@@ -102,9 +100,11 @@ impl fmt::Display for MountError {
         match self {
             Self::InvalidName => f.write_str("the mount name is not one plain folder name"),
             Self::NameInUse => f.write_str("another account already uses this mount name"),
-            Self::MountPointNotEmpty => {
-                f.write_str("the mount point exists and is not an empty folder")
-            }
+            Self::MountPointNotEmpty(mount_point) => write!(
+                f,
+                "{} holds files; move them out, and Marlin mounts there",
+                redact(&mount_point.to_string_lossy())
+            ),
             Self::UnknownProvider => f.write_str("unknown provider"),
             Self::Provider(text)
             | Self::Adapter(text)
@@ -117,10 +117,10 @@ impl fmt::Display for MountError {
             Self::Unreachable => f.write_str("the account's storage could not be reached"),
             Self::NotUnsent => f.write_str("that file has no unsent bytes in this mount"),
             Self::Busy => f.write_str("the mount is busy with another change; try again"),
-            Self::MountFolderTaken(root) => write!(
+            Self::MountPointTaken(mount_point) => write!(
                 f,
-                "{} holds files that Marlin did not put there; move or rename it, and Marlin makes a new one",
-                redact(&root.to_string_lossy())
+                "{} is in the way, and Marlin did not make it; move or rename it, and Marlin makes a new one",
+                redact(&mount_point.to_string_lossy())
             ),
             Self::NotMounted => f.write_str("the account has no mount that is up"),
             Self::NoSuchItem => f.write_str("the mount has no such item"),
@@ -144,7 +144,7 @@ impl From<MountError> for RpcError {
             code: match error {
                 MountError::InvalidName => error_codes::INVALID_NAME,
                 MountError::NameInUse => error_codes::NAME_IN_USE,
-                MountError::MountPointNotEmpty => error_codes::MOUNT_POINT_NOT_EMPTY,
+                MountError::MountPointNotEmpty(_) => error_codes::MOUNT_POINT_NOT_EMPTY,
                 MountError::UnknownProvider => error_codes::UNKNOWN_PROVIDER,
                 MountError::Provider(_) => error_codes::PROVIDER,
                 MountError::Adapter(_) => error_codes::ADAPTER,
@@ -156,7 +156,7 @@ impl From<MountError> for RpcError {
                 MountError::Unreachable => error_codes::UNREACHABLE,
                 MountError::NotUnsent => error_codes::NOT_UNSENT,
                 MountError::Busy => error_codes::BUSY,
-                MountError::MountFolderTaken(_) => error_codes::MOUNT_FOLDER_TAKEN,
+                MountError::MountPointTaken(_) => error_codes::MOUNT_POINT_TAKEN,
                 MountError::NotMounted => error_codes::NOT_MOUNTED,
                 MountError::NoSuchItem => error_codes::NO_SUCH_ITEM,
                 MountError::NameTaken => error_codes::NAME_TAKEN,
@@ -282,6 +282,96 @@ impl Writes {
     }
 }
 
+/// The mount points this helper made (decision 0020), and where a mount's folder is. The only place that reads or writes the file. A missing list is empty. An unreadable or broken one is left as it is, and nothing counts as the helper's.
+struct MountPoints {
+    path: PathBuf,
+    /// The mount folder. Every listed path is a folder directly inside it.
+    root: PathBuf,
+    /// The text before each mount's name in its folder's name.
+    prefix: String,
+    /// Serializes a read-modify-write of the file. Never held across an `.await`.
+    lock: Mutex<()>,
+}
+
+impl MountPoints {
+    /// A missing list is empty. A file that cannot be read, JSON that does not parse, or a path that is not a mount point in the mount folder is an error: the caller leaves the file as it is, and nothing counts as the helper's.
+    fn list(&self) -> std::io::Result<Vec<PathBuf>> {
+        let text = match std::fs::read_to_string(&self.path) {
+            Err(error) if error.kind() == ErrorKind::NotFound => return Ok(Vec::new()),
+            text => text.ok(),
+        };
+        // A list damaged by hand could otherwise name a folder of the user's, and the sweep removes empty listed folders.
+        let paths = text
+            .and_then(|text| serde_json::from_str::<Vec<PathBuf>>(&text).ok())
+            .filter(|paths| paths.iter().all(|path| self.name(path).is_some()));
+        // One message for a file that cannot be read, parsed, or trusted: it names the file and what to do, never the list's own content.
+        paths.ok_or_else(|| {
+            std::io::Error::new(
+                ErrorKind::InvalidData,
+                format!(
+                    "Marlin's list of mount points cannot be used; remove {}",
+                    self.path.display()
+                ),
+            )
+        })
+    }
+
+    /// The folder of a mount: the mount folder, the prefix, and `name`.
+    fn mount_point(&self, name: &str) -> PathBuf {
+        self.root.join(format!("{}{name}", self.prefix))
+    }
+
+    /// The mount name whose folder is `path`, or `None` when `path` is not a folder in the mount folder with the prefix. A path read from JSON is UTF-8.
+    fn name<'a>(&self, path: &'a Path) -> Option<&'a str> {
+        if path.parent() != Some(self.root.as_path()) {
+            return None;
+        }
+        path.file_name()?
+            .to_str()?
+            .strip_prefix(self.prefix.as_str())
+    }
+
+    fn add(&self, mount_point: &Path) -> std::io::Result<()> {
+        self.update(|paths| paths.push(mount_point.to_path_buf()))
+    }
+
+    fn remove(&self, mount_point: &Path) -> std::io::Result<()> {
+        self.update(|paths| paths.retain(|path| path != mount_point))
+    }
+
+    /// Applies `change` and writes the list. A list that cannot be read returns that error and is never replaced by a short one.
+    fn update(&self, change: impl FnOnce(&mut Vec<PathBuf>)) -> std::io::Result<()> {
+        let _guard = self.lock.lock().unwrap();
+        let mut paths = self.list()?;
+        change(&mut paths);
+        paths.sort();
+        paths.dedup();
+        if let Some(parent) = self.path.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        let mut temporary = self.path.clone().into_os_string();
+        temporary.push(".tmp");
+        // A path that is not UTF-8 cannot go in JSON.
+        let bytes = serde_json::to_vec(&paths).map_err(std::io::Error::other)?;
+        let mut file = File::create(&temporary)?;
+        std::io::Write::write_all(&mut file, &bytes)?;
+        // A power cut after a rename of unsynced bytes can leave an empty list, which no longer parses.
+        file.sync_all()?;
+        std::fs::rename(temporary, &self.path)?;
+        Ok(())
+    }
+}
+
+/// Whether a listed path can still be the helper's folder. Answers true when it cannot tell, so the dead-mount check decides. Nothing there, or a file or a link, means the folder is gone.
+fn may_be_mount_point(path: &Path) -> bool {
+    match std::fs::symlink_metadata(path) {
+        Err(error) if error.kind() == ErrorKind::NotFound => false,
+        Ok(meta) => meta.is_dir(),
+        // On Linux `lstat` of a dead FUSE mount fails with `ENOTCONN`, and on macOS a dead mount can fail too, so an error other than "not found" goes on to the adapter's dead-mount check, which never takes a symbolic link.
+        Err(_) => true,
+    }
+}
+
 /// Every mount the helper serves, keyed by provider and account.
 ///
 /// A mount or unmount first takes its key's operation lock, so operations on one mount run one at a time and operations on different mounts run together. The table's own lock is never held across an `.await` or a log write. A `mountChanged` is sent under that lock, because a provider call can change a mount's health at any moment, outside the operation lock. An `unsentChanged` needs no lock: it comes from the mount's own watcher, or from its unmount once that watcher has stopped.
@@ -292,7 +382,7 @@ pub struct Mounts {
     hurry: tokio::sync::watch::Sender<bool>,
     adapter: Arc<dyn Adapter>,
     providers: Arc<dyn Providers>,
-    root: PathBuf,
+    mount_points: MountPoints,
     /// The folder that holds one spool folder per account.
     spool: PathBuf,
     /// The limits of each mount's core. A provider's own call limit replaces `max_calls`, and its own upload limit replaces `max_uploads`.
@@ -302,6 +392,8 @@ pub struct Mounts {
 impl Mounts {
     pub fn new(
         root: PathBuf,
+        prefix: String,
+        mount_points: PathBuf,
         spool: PathBuf,
         options: Options,
         adapter: Arc<dyn Adapter>,
@@ -317,7 +409,12 @@ impl Mounts {
             hurry: tokio::sync::watch::channel(false).0,
             adapter,
             providers,
-            root,
+            mount_points: MountPoints {
+                path: mount_points,
+                root,
+                prefix,
+                lock: Mutex::new(()),
+            },
             spool,
             options,
         }
@@ -333,46 +430,42 @@ impl Mounts {
         self.hurry.send_replace(true);
     }
 
-    /// Whether the mount folder is the helper's: it holds the marker.
-    fn owns_root(&self) -> bool {
-        std::fs::symlink_metadata(self.root.join(MOUNT_FOLDER_MARKER))
-            .is_ok_and(|found| found.is_file())
-    }
-
-    /// Removes an empty mount point. An empty folder at a mount point is the helper's to remove, but only while the mount folder holds the marker: the marker can be deleted, or a linked mount folder pointed elsewhere, while a mount is up. This fails, and changes nothing, on a file, a symlink, a live mount, or a folder with something in it.
+    /// Removes an empty listed mount point, and drops it from the list when the folder is gone. This fails, and changes nothing, on a file, a symlink, a live mount, or a folder with something in it. A path the list does not hold is left alone.
     fn remove_mount_point(&self, mount_point: &Path) {
-        if self.owns_root() {
-            let _ = std::fs::remove_dir(mount_point);
+        // A list that cannot be read holds nothing, so nothing is removed.
+        let listed = self
+            .mount_points
+            .list()
+            .is_ok_and(|paths| paths.iter().any(|path| path == mount_point));
+        if !listed {
+            return;
         }
+        match std::fs::remove_dir(mount_point) {
+            Ok(()) => {}
+            Err(error) if error.kind() == ErrorKind::NotFound => {}
+            Err(_) => return,
+        }
+        let _ = self.mount_points.remove(mount_point);
     }
 
-    /// The real folders in the mount folder. The type comes from the mount folder's own listing, so a symbolic link is never handed to the adapter or removed.
-    fn folders(&self) -> Vec<PathBuf> {
-        // A mount folder without the marker, or none at all, holds no mount of the helper's, so the sweep and `deadMounts` leave it alone.
-        if !self.owns_root() {
-            return Vec::new();
-        }
-        let Ok(found) = std::fs::read_dir(&self.root) else {
+    /// Every listed mount point that is a dead mount right now, sorted by name. After the sweep, these are the ones it could not clear. `name` is the mount name: the folder's name without the prefix. When the list cannot be read, the answer is empty.
+    pub async fn dead_mounts(&self) -> Vec<DeadMount> {
+        let Ok(mount_points) = self.mount_points.list() else {
             return Vec::new();
         };
-        found
-            .flatten()
-            .filter(|entry| entry.file_type().is_ok_and(|kind| kind.is_dir()))
-            .map(|entry| entry.path())
-            .collect()
-    }
-
-    /// Every dead mount under the mount folder right now, sorted by name. After the sweep, these are the ones it could not clear.
-    pub async fn dead_mounts(&self) -> Vec<DeadMount> {
         let mut dead = Vec::new();
-        for mount_point in self.folders() {
+        for mount_point in mount_points {
+            if !may_be_mount_point(&mount_point) {
+                continue;
+            }
             if self.adapter.is_dead_mount(&mount_point).await {
                 dead.push(DeadMount {
-                    name: mount_point
-                        .file_name()
+                    // `list` holds only paths that have a name.
+                    name: self
+                        .mount_points
+                        .name(&mount_point)
                         .unwrap_or_default()
-                        .to_string_lossy()
-                        .into_owned(),
+                        .to_string(),
                     mount_point: mount_point.display().to_string(),
                 });
             }
@@ -381,9 +474,24 @@ impl Mounts {
         dead
     }
 
-    /// Clears what a killed helper left under the mount folder: dead mounts and empty folders. It does nothing in a mount folder without the marker, which is not the helper's. The server runs this once, before it takes a request, so no mount of this helper exists yet.
+    /// Clears what a killed helper left at the mount points it listed: dead mounts and empty folders. It touches only listed mount points. When the list cannot be read, it logs `helper.mount_points_unreadable` and sweeps nothing. The server runs this once, before it takes a request, so no mount of this helper exists yet.
     pub async fn sweep(&self) {
-        for mount_point in self.folders() {
+        let mount_points = match self.mount_points.list() {
+            Ok(mount_points) => mount_points,
+            Err(error) => {
+                log::write(
+                    "warn",
+                    "helper.mount_points_unreadable",
+                    serde_json::json!({"message": error.to_string()}),
+                );
+                return;
+            }
+        };
+        for mount_point in mount_points {
+            if !may_be_mount_point(&mount_point) {
+                let _ = self.mount_points.remove(&mount_point);
+                continue;
+            }
             if self.adapter.is_dead_mount(&mount_point).await {
                 if let Err(error) = self.adapter.unmount_dead(&mount_point).await {
                     log::write(
@@ -398,17 +506,18 @@ impl Mounts {
         }
     }
 
-    /// Mounts an account at `root/name` and returns once the OS shows it. The caller built `name` once and stores it with the account, so the helper checks it and never invents one.
+    /// Mounts an account at its mount point, the mount folder plus the prefix and `name`, and returns once the OS shows it. The caller built `name` once and stores it with the account, so the helper checks it and never invents one.
     pub async fn mount(
         self: &Arc<Self>,
         provider: &str,
         account: &str,
         name: &str,
     ) -> Result<MountStatus, MountError> {
+        // The folder's name is the prefix plus `name`, and that is what the OS limits to 255 bytes.
         if name.is_empty()
             || name == "."
             || name == ".."
-            || name.len() > 255
+            || self.mount_points.prefix.len() + name.len() > 255
             || name.contains(['/', '\0'])
         {
             return Err(MountError::InvalidName);
@@ -432,7 +541,7 @@ impl Mounts {
             // A live mount keeps its name, even when the request asks for another. This is also what makes a repeated mount safe: the adapter is called once.
             if let Some(entry) = table.entries.get(&key) {
                 if matches!(entry.lifecycle, Lifecycle::Mounted(_)) {
-                    return Ok(snapshot(&key, entry, &self.root));
+                    return Ok(self.snapshot(&key, entry));
                 }
             }
             let name_in_use = table.entries.iter().any(|(other, entry)| {
@@ -457,7 +566,7 @@ impl Mounts {
         };
         log_state(&starting);
 
-        let mount_point = self.root.join(name);
+        let mount_point = self.mount_points.mount_point(name);
         let mounted = async {
             // The provider comes first, so a mount it refuses leaves no folder behind.
             let opened = self.providers.open(provider, account).await?;
@@ -486,33 +595,43 @@ impl Mounts {
                 }
                 error => remote_error(error),
             })?;
-            std::fs::create_dir_all(&self.root)?;
-            // An empty mount folder has nothing to lose, so it becomes the helper's. A mount running at the same time writes the marker before it makes its mount point, so it never makes this folder look taken.
-            if std::fs::read_dir(&self.root)?.next().is_none() {
-                std::fs::write(
-                    self.root.join(MOUNT_FOLDER_MARKER),
-                    "Marlin keeps its mounts in this folder. It mounts here, and clears empty folders here when it starts, only while this file is here.\n",
-                )?;
-            } else if !self.owns_root() {
-                return Err(MountError::MountFolderTaken(self.root.clone()));
-            }
-            // A dead mount can still be here: one the sweep could not clear, or one left after the helper started. This comes before the checks below because they fail on a dead mount, the first of them included, with an error that says nothing.
+            std::fs::create_dir_all(&self.mount_points.root)?;
+            // A list that cannot be used fails the mount here, with the message that names the file, and nothing at the mount point is touched.
+            let listed = self.mount_points.list()?.contains(&mount_point);
+            // A dead mount can still be here: one the sweep could not clear, one left after the helper started, or one whose list was lost. It serves nothing, so clearing it loses nothing, whoever made it. This comes before the checks below because they fail on a dead mount, the first of them included, with an error that says nothing.
             if self.adapter.is_dead_mount(&mount_point).await {
                 self.adapter.unmount_dead(&mount_point).await?;
             }
             // This protects the user's own files from a mistake. It is no defense against another process of the same user, which can already do all the helper can.
             match std::fs::symlink_metadata(&mount_point) {
                 Err(error) if error.kind() == ErrorKind::NotFound => {
+                    // Listed first, so a crash in between leaves a listed path the sweep drops, never a folder nobody lists.
+                    self.mount_points.add(&mount_point)?;
                     std::fs::DirBuilder::new()
                         .mode(0o700)
                         .create(&mount_point)?;
                 }
                 Err(error) => return Err(error.into()),
-                // A symlink is not a directory here, so the helper never mounts through one.
-                Ok(found) if !found.is_dir() => return Err(MountError::MountPointNotEmpty),
+                Ok(found) if !found.is_dir() => {
+                    // A symlink is not a directory here, so the helper never mounts through one.
+                    return Err(MountError::MountPointTaken(mount_point.clone()));
+                }
                 Ok(_) => {
-                    if std::fs::read_dir(&mount_point)?.next().is_some() {
-                        return Err(MountError::MountPointNotEmpty);
+                    // A failed listing is an IO error, never a claim about the folder's contents.
+                    let holds_something = std::fs::read_dir(&mount_point)?
+                        .next()
+                        .transpose()?
+                        .is_some();
+                    if holds_something {
+                        return Err(if listed {
+                            MountError::MountPointNotEmpty(mount_point.clone())
+                        } else {
+                            MountError::MountPointTaken(mount_point.clone())
+                        });
+                    }
+                    // An empty folder has nothing to lose, so it becomes the helper's.
+                    if !listed {
+                        self.mount_points.add(&mount_point)?;
                     }
                 }
             }
@@ -610,7 +729,7 @@ impl Mounts {
             let unmounting = if matches!(previous, Lifecycle::Mounted(_)) {
                 self.announce(&key, entry)
             } else {
-                snapshot(&key, entry, &self.root)
+                self.snapshot(&key, entry)
             };
             (unmounting, previous)
         };
@@ -623,7 +742,7 @@ impl Mounts {
                 return Err(MountError::Unmount(error.to_string()));
             }
             // The folder goes before the entry does, so no other account can be given this name while the folder is being removed.
-            self.remove_mount_point(&self.root.join(&unmounting.name));
+            self.remove_mount_point(&self.mount_points.mount_point(&unmounting.name));
 
             let spooled = {
                 let table = self.table.lock().unwrap();
@@ -682,7 +801,7 @@ impl Mounts {
         let mut statuses: Vec<_> = table
             .entries
             .iter()
-            .map(|(key, entry)| snapshot(key, entry, &self.root))
+            .map(|(key, entry)| self.snapshot(key, entry))
             .collect();
         statuses.sort_by(|a, b| a.name.cmp(&b.name));
         statuses
@@ -695,7 +814,7 @@ impl Mounts {
         };
         let table = self.table.lock().unwrap();
         let entry = table.entries.get(&key)?;
-        Some(snapshot(&key, entry, &self.root))
+        Some(self.snapshot(&key, entry))
     }
 
     /// Shuts down: refuses new mounts and unmounts every mount.
@@ -1076,9 +1195,39 @@ impl Mounts {
 
     /// Builds a mount's status and tells every listener. The caller holds the table's lock, so listeners hear changes in the order the table made them.
     fn announce(&self, key: &Key, entry: &MountEntry) -> MountStatus {
-        let status = snapshot(key, entry, &self.root);
+        let status = self.snapshot(key, entry);
         let _ = self.events.send(Notice::Mount(status.clone()));
         status
+    }
+
+    fn snapshot(&self, key: &Key, entry: &MountEntry) -> MountStatus {
+        let mount_point = self.mount_points.mount_point(&entry.name);
+        let (state, error) = match &entry.lifecycle {
+            Lifecycle::Starting => (MountState::Starting, None),
+            Lifecycle::Mounted(_) => (
+                match entry.health {
+                    Health::Healthy => MountState::Mounted,
+                    Health::Degraded => MountState::Degraded,
+                    Health::Offline => MountState::Offline,
+                    Health::AuthRequired => MountState::AuthRequired,
+                },
+                None,
+            ),
+            Lifecycle::Unmounting => (MountState::Unmounting, None),
+            Lifecycle::Failed(error) => (MountState::Failed, Some(error.clone().into())),
+        };
+        MountStatus {
+            provider: key.provider.clone(),
+            account: key.account.clone(),
+            name: entry.name.clone(),
+            mount_point: mount_point.display().to_string(),
+            state,
+            error,
+            read_only: match &entry.writing {
+                Writing::ReadOnly(reason) => Some(reason.clone()),
+                Writing::Off | Writing::Spooled(_) => None,
+            },
+        }
     }
 }
 
@@ -1121,35 +1270,6 @@ fn remote_error(error: VfsError) -> MountError {
         VfsError::SignInNeeded => MountError::SignInNeeded,
         VfsError::Offline | VfsError::TimedOut => MountError::Unreachable,
         error => MountError::Provider(error.to_string()),
-    }
-}
-
-fn snapshot(key: &Key, entry: &MountEntry, root: &Path) -> MountStatus {
-    let (state, error) = match &entry.lifecycle {
-        Lifecycle::Starting => (MountState::Starting, None),
-        Lifecycle::Mounted(_) => (
-            match entry.health {
-                Health::Healthy => MountState::Mounted,
-                Health::Degraded => MountState::Degraded,
-                Health::Offline => MountState::Offline,
-                Health::AuthRequired => MountState::AuthRequired,
-            },
-            None,
-        ),
-        Lifecycle::Unmounting => (MountState::Unmounting, None),
-        Lifecycle::Failed(error) => (MountState::Failed, Some(error.clone().into())),
-    };
-    MountStatus {
-        provider: key.provider.clone(),
-        account: key.account.clone(),
-        name: entry.name.clone(),
-        mount_point: root.join(&entry.name).display().to_string(),
-        state,
-        error,
-        read_only: match &entry.writing {
-            Writing::ReadOnly(reason) => Some(reason.clone()),
-            Writing::Off | Writing::Spooled(_) => None,
-        },
     }
 }
 

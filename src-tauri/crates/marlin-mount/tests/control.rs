@@ -10,9 +10,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use marlin_mount::protocol::PROTOCOL_VERSION;
-use marlin_mount::{
-    Adapter, BindError, Config, MountError, Opened, Providers, Server, Session, MOUNT_FOLDER_MARKER,
-};
+use marlin_mount::{Adapter, BindError, Config, MountError, Opened, Providers, Server, Session};
 use marlin_vfs::{
     Access, Item, ItemId, Kind, MemoryProvider, Options, Provider, Thumbnail, Vfs, VfsError,
 };
@@ -232,6 +230,7 @@ struct Harness {
     socket: PathBuf,
     root: PathBuf,
     spool: PathBuf,
+    mount_points: PathBuf,
     fake: Arc<Fake>,
     run: tokio::task::JoinHandle<()>,
 
@@ -260,10 +259,19 @@ fn harness_options() -> Options {
 }
 
 fn start_with(spool: Option<PathBuf>, prepare: impl FnOnce(&Path, &Fake)) -> Harness {
+    start_configured(spool, "", prepare)
+}
+
+fn start_configured(
+    spool: Option<PathBuf>,
+    prefix: &str,
+    prepare: impl FnOnce(&Path, &Fake),
+) -> Harness {
     let dir = tempfile::tempdir().unwrap();
     let socket = dir.path().join("mount.sock");
     let root = dir.path().join("Marlin");
     let spool = spool.unwrap_or_else(|| dir.path().join("spool"));
+    let mount_points = dir.path().join("mount-points.json");
     let fake = Fake::default();
     prepare(&root, &fake);
     let fake = Arc::new(fake);
@@ -271,6 +279,8 @@ fn start_with(spool: Option<PathBuf>, prepare: impl FnOnce(&Path, &Fake)) -> Har
         Config {
             socket: socket.clone(),
             root: root.clone(),
+            prefix: prefix.to_string(),
+            mount_points: mount_points.clone(),
             spool: spool.clone(),
             options: harness_options(),
         },
@@ -283,6 +293,7 @@ fn start_with(spool: Option<PathBuf>, prepare: impl FnOnce(&Path, &Fake)) -> Har
         socket,
         root,
         spool,
+        mount_points,
         fake,
         run: tokio::spawn(server.run(async {
             let _ = signaled.await;
@@ -298,6 +309,15 @@ fn mount(account: &str, name: &str) -> Value {
 
 fn account(account: &str) -> Value {
     json!({"provider": "memory", "account": account})
+}
+
+/// The harness's list of mount points. A missing file is an empty list. Any other read error or bad JSON panics, so a broken list fails a test.
+fn listed(harness: &Harness) -> Vec<PathBuf> {
+    let text = match std::fs::read_to_string(&harness.mount_points) {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Vec::new(),
+        text => text.unwrap(),
+    };
+    serde_json::from_str(&text).expect("mount-points.json")
 }
 
 fn code(response: &Value) -> i64 {
@@ -367,7 +387,7 @@ async fn mount_makes_the_folder_and_reports_each_state() {
         harness.root.join("drive").to_str().unwrap()
     );
     assert!(harness.root.join("drive").is_dir());
-    assert!(harness.root.join(MOUNT_FOLDER_MARKER).is_file());
+    assert_eq!(listed(&harness), vec![harness.root.join("drive")]);
     let status = client.call("status", account("ana")).await;
     assert_eq!(status["result"]["state"], "mounted");
     watcher.event("starting").await;
@@ -405,6 +425,7 @@ async fn unmount_removes_the_folder_and_can_be_repeated() {
     client.event("unmounting").await;
     client.event("unmounted").await;
     assert!(!harness.root.join("drive").exists());
+    assert_eq!(listed(&harness), Vec::<PathBuf>::new());
     assert_eq!(client.call("list", Value::Null).await["result"], json!([]));
 
     let again = client.call("unmount", account("ana")).await;
@@ -472,26 +493,77 @@ async fn a_mount_point_that_holds_a_file_is_left_alone() {
     let harness = start();
     let mount_point = harness.root.join("drive");
     std::fs::create_dir_all(&mount_point).unwrap();
-    std::fs::write(harness.root.join(MOUNT_FOLDER_MARKER), "").unwrap();
     std::fs::write(mount_point.join("keep.txt"), b"keep me").unwrap();
     let mut client = Client::connect(&harness.socket).await;
     let failed = client.call("mount", mount("ana", "drive")).await;
-    assert_eq!(code(&failed), -1003);
+    assert_eq!(code(&failed), -1017);
     assert_eq!(
         std::fs::read(mount_point.join("keep.txt")).unwrap(),
         b"keep me"
     );
     let status = client.call("status", account("ana")).await;
     assert_eq!(status["result"]["state"], "failed");
-    assert_eq!(status["result"]["error"]["code"], -1003);
+    assert_eq!(status["result"]["error"]["code"], -1017);
     assert_eq!(*harness.fake.mounts.borrow(), 0);
 
     std::fs::remove_file(mount_point.join("keep.txt")).unwrap();
     let mounted = client.call("mount", mount("ana", "drive")).await;
     assert_eq!(mounted["result"]["state"], "mounted");
-    // The helper did not make this folder, but it mounted on it, so it removes it.
+    assert_eq!(listed(&harness), vec![mount_point.clone()]);
     client.call("unmount", account("ana")).await;
     assert!(!mount_point.exists());
+    assert_eq!(listed(&harness), Vec::<PathBuf>::new());
+}
+
+#[tokio::test]
+async fn a_listed_mount_point_that_holds_a_file_fails_with_not_empty() {
+    let harness = start();
+    let mount_point = harness.root.join("drive");
+    std::fs::create_dir_all(&mount_point).unwrap();
+    std::fs::write(mount_point.join("keep.txt"), b"keep me").unwrap();
+    std::fs::write(
+        &harness.mount_points,
+        serde_json::to_vec(&[&mount_point]).unwrap(),
+    )
+    .unwrap();
+    let mut client = Client::connect(&harness.socket).await;
+    let failed = client.call("mount", mount("ana", "drive")).await;
+    assert_eq!(code(&failed), -1003);
+    assert!(failed["error"]["message"]
+        .as_str()
+        .unwrap()
+        .contains(&mount_point.display().to_string()));
+    assert_eq!(
+        std::fs::read(mount_point.join("keep.txt")).unwrap(),
+        b"keep me"
+    );
+}
+
+#[tokio::test]
+async fn a_file_or_a_link_at_a_listed_mount_point_is_taken() {
+    let harness = start();
+    let mut client = Client::connect(&harness.socket).await;
+    // After the sweep, so a file or a link stays listed until the mount sees it.
+    let mount_point = harness.root.join("drive");
+    std::fs::create_dir_all(&harness.root).unwrap();
+    std::fs::write(&mount_point, b"keep me").unwrap();
+    std::fs::write(
+        &harness.mount_points,
+        serde_json::to_vec(&[&mount_point]).unwrap(),
+    )
+    .unwrap();
+    let failed = client.call("mount", mount("ana", "drive")).await;
+    assert_eq!(code(&failed), -1017);
+    assert_eq!(std::fs::read(&mount_point).unwrap(), b"keep me");
+
+    std::fs::remove_file(&mount_point).unwrap();
+    let target = harness.dir.path().join("elsewhere");
+    std::fs::create_dir(&target).unwrap();
+    std::os::unix::fs::symlink(&target, &mount_point).unwrap();
+    let failed = client.call("mount", mount("ana", "drive")).await;
+    assert_eq!(code(&failed), -1017);
+    assert!(mount_point.symlink_metadata().unwrap().is_symlink());
+    assert!(target.is_dir());
 }
 
 #[tokio::test]
@@ -500,12 +572,11 @@ async fn a_mount_point_that_is_a_symlink_is_refused_and_left_in_place() {
     let target = harness.dir.path().join("elsewhere");
     std::fs::create_dir(&target).unwrap();
     std::fs::create_dir_all(&harness.root).unwrap();
-    std::fs::write(harness.root.join(MOUNT_FOLDER_MARKER), "").unwrap();
     let link = harness.root.join("drive");
     std::os::unix::fs::symlink(&target, &link).unwrap();
     let mut client = Client::connect(&harness.socket).await;
     let failed = client.call("mount", mount("ana", "drive")).await;
-    assert_eq!(code(&failed), -1003);
+    assert_eq!(code(&failed), -1017);
     assert!(link.symlink_metadata().unwrap().is_symlink());
     assert!(target.is_dir());
 }
@@ -518,6 +589,7 @@ async fn a_failed_adapter_leaves_no_folder_and_the_next_mount_works() {
     let failed = client.call("mount", mount("ana", "drive")).await;
     assert_eq!(code(&failed), -1006);
     assert!(!harness.root.join("drive").exists());
+    assert_eq!(listed(&harness), Vec::<PathBuf>::new());
     assert_eq!(
         client.event("failed").await["error"]["message"],
         "no driver"
@@ -695,6 +767,8 @@ async fn a_second_helper_cannot_bind_while_the_first_one_lives() {
             Config {
                 socket: dir.path().join("mount.sock"),
                 root: dir.path().join("Marlin"),
+                prefix: String::new(),
+                mount_points: dir.path().join("mount-points.json"),
                 spool: dir.path().join("spool"),
                 options: harness_options(),
             },
@@ -720,6 +794,8 @@ async fn a_file_at_the_socket_path_is_not_removed() {
         Config {
             socket: socket.clone(),
             root: dir.path().join("Marlin"),
+            prefix: String::new(),
+            mount_points: dir.path().join("mount-points.json"),
             spool: dir.path().join("spool"),
             options: harness_options(),
         },
@@ -839,6 +915,10 @@ async fn the_built_helper_answers_refuses_an_unknown_provider_and_exits_on_shutd
             .arg(&socket)
             .arg("--root")
             .arg(dir.path().join("Marlin"))
+            .arg("--prefix")
+            .arg("")
+            .arg("--mount-points")
+            .arg(dir.path().join("mount-points.json"))
             .arg("--spool")
             .arg(dir.path().join("spool"))
             .spawn()
@@ -864,6 +944,44 @@ async fn the_built_helper_answers_refuses_an_unknown_provider_and_exits_on_shutd
 
     let unknown_flag = Command::new(helper).arg("--nope").output().unwrap();
     assert_eq!(unknown_flag.status.code(), Some(2));
+
+    // Each start must stop with the usage. One that went on would put its socket and list in this home folder, and is killed when the test ends.
+    let home = tempfile::tempdir().unwrap();
+    let other = dir.path().join("other").display().to_string();
+    let list = format!("{other}.json");
+    for args in [
+        vec!["--root", other.as_str()],
+        vec!["--socket", other.as_str()],
+        vec![
+            "--prefix",
+            "Marlin/",
+            "--root",
+            other.as_str(),
+            "--mount-points",
+            list.as_str(),
+        ],
+    ] {
+        let mut child = KillOnDrop(
+            Command::new(helper)
+                .env("HOME", home.path())
+                .env("XDG_DATA_HOME", home.path())
+                .env("XDG_RUNTIME_DIR", home.path())
+                .args(&args)
+                .stderr(std::process::Stdio::null())
+                .spawn()
+                .unwrap(),
+        );
+        let mut status = None;
+        for _ in 0..500 {
+            status = child.0.try_wait().unwrap();
+            if status.is_some() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert_eq!(status.and_then(|status| status.code()), Some(2), "{args:?}");
+    }
+    assert!(std::fs::read_dir(home.path()).unwrap().next().is_none());
 }
 
 #[tokio::test]
@@ -1112,7 +1230,6 @@ async fn a_call_from_an_earlier_mount_of_the_account_changes_nothing() {
 async fn the_sweep_clears_dead_mounts_and_empty_folders_and_leaves_the_rest() {
     let harness = start_after(|root, fake| {
         std::fs::create_dir_all(root).unwrap();
-        std::fs::write(root.join(MOUNT_FOLDER_MARKER), "").unwrap();
         let dead = root.join("dead");
         std::fs::create_dir(&dead).unwrap();
         std::fs::create_dir(root.join("empty")).unwrap();
@@ -1123,9 +1240,26 @@ async fn the_sweep_clears_dead_mounts_and_empty_folders_and_leaves_the_rest() {
         std::fs::create_dir(&outside).unwrap();
         let link = root.join("link");
         std::os::unix::fs::symlink(&outside, &link).unwrap();
+        std::fs::create_dir(root.join("unlisted")).unwrap();
+        let unlisted_dead = root.join("unlisted-dead");
+        std::fs::create_dir(&unlisted_dead).unwrap();
+        let gone = root.join("gone");
+        let listed = vec![
+            dead.clone(),
+            root.join("empty"),
+            root.join("files"),
+            link.clone(),
+            gone,
+        ];
+        std::fs::write(
+            root.parent().unwrap().join("mount-points.json"),
+            serde_json::to_vec(&listed).unwrap(),
+        )
+        .unwrap();
         let mut dead_set = fake.dead.lock().unwrap();
         dead_set.insert(dead);
         dead_set.insert(link);
+        dead_set.insert(unlisted_dead);
     });
 
     let mut client = Client::connect(&harness.socket).await;
@@ -1145,12 +1279,16 @@ async fn the_sweep_clears_dead_mounts_and_empty_folders_and_leaves_the_rest() {
         .file_type()
         .is_symlink());
     assert!(std::fs::read_link(&link).unwrap().is_dir());
-    assert!(harness.root.join(MOUNT_FOLDER_MARKER).is_file());
+    assert!(harness.root.join("unlisted").is_dir());
+    assert!(harness.root.join("unlisted-dead").is_dir());
     {
         let dead = harness.fake.dead.lock().unwrap();
-        assert_eq!(dead.len(), 1);
         assert!(dead.contains(&link));
+        assert!(dead.contains(&harness.root.join("unlisted-dead")));
+        assert!(!dead.contains(&harness.root.join("dead")));
+        assert_eq!(dead.len(), 2);
     }
+    assert_eq!(listed(&harness), vec![harness.root.join("files")]);
     assert_eq!(client.call("list", Value::Null).await["result"], json!([]));
     assert_eq!(
         client.call("deadMounts", Value::Null).await["result"],
@@ -1163,7 +1301,11 @@ async fn a_dead_mount_that_cannot_be_cleared_is_reported_and_fails_its_mount_unt
     let harness = start_after(|root, fake| {
         let drive = root.join("drive");
         std::fs::create_dir_all(&drive).unwrap();
-        std::fs::write(root.join(MOUNT_FOLDER_MARKER), "").unwrap();
+        std::fs::write(
+            root.parent().unwrap().join("mount-points.json"),
+            serde_json::to_vec(&[&drive]).unwrap(),
+        )
+        .unwrap();
         fake.dead.lock().unwrap().insert(drive);
         fake.stuck.store(true, Ordering::SeqCst);
     });
@@ -1195,12 +1337,32 @@ async fn a_dead_mount_that_cannot_be_cleared_is_reported_and_fails_its_mount_unt
 }
 
 #[tokio::test]
-async fn a_mount_folder_the_helper_did_not_make_is_left_alone() {
+async fn a_dead_mount_at_an_unlisted_mount_point_is_cleared_and_mounted() {
+    let harness = start_after(|root, fake| {
+        let drive = root.join("drive");
+        std::fs::create_dir_all(&drive).unwrap();
+        fake.dead.lock().unwrap().insert(drive);
+    });
+    let mut client = Client::connect(&harness.socket).await;
+    let mounted = client.call("mount", mount("ana", "drive")).await;
+    assert_eq!(mounted["result"]["state"], "mounted");
+    assert!(!harness
+        .fake
+        .dead
+        .lock()
+        .unwrap()
+        .contains(&harness.root.join("drive")));
+    assert_eq!(listed(&harness), vec![harness.root.join("drive")]);
+}
+
+#[tokio::test]
+async fn a_folder_the_helper_did_not_make_is_left_alone() {
     let harness = start_after(|root, fake| {
         std::fs::create_dir_all(root).unwrap();
         std::fs::write(root.join("README.md"), b"the checkout").unwrap();
         std::fs::create_dir(root.join(".worktrees")).unwrap();
         std::fs::create_dir(root.join("drive")).unwrap();
+        std::fs::write(root.join("drive").join("keep.txt"), b"keep").unwrap();
         let dead = root.join("dead");
         std::fs::create_dir(&dead).unwrap();
         fake.dead.lock().unwrap().insert(dead);
@@ -1225,12 +1387,15 @@ async fn a_mount_folder_the_helper_did_not_make_is_left_alone() {
     assert!(failed["error"]["message"]
         .as_str()
         .unwrap()
-        .contains(&harness.root.display().to_string()));
+        .contains(&harness.root.join("drive").display().to_string()));
     let status = client.call("status", account("ana")).await;
     assert_eq!(status["result"]["state"], "failed");
     assert_eq!(status["result"]["error"]["code"], -1017);
-    assert!(harness.root.join("drive").is_dir());
-    assert!(!harness.root.join(MOUNT_FOLDER_MARKER).exists());
+    assert_eq!(
+        std::fs::read(harness.root.join("drive").join("keep.txt")).unwrap(),
+        b"keep"
+    );
+    assert_eq!(listed(&harness), Vec::<PathBuf>::new());
     assert_eq!(
         std::fs::read(harness.root.join("README.md")).unwrap(),
         b"the checkout"
@@ -1239,23 +1404,23 @@ async fn a_mount_folder_the_helper_did_not_make_is_left_alone() {
 }
 
 #[tokio::test]
-async fn an_empty_mount_folder_becomes_the_helpers() {
+async fn an_empty_folder_at_a_mount_point_becomes_the_helpers() {
     let harness = start_after(|root, _fake| {
-        std::fs::create_dir_all(root).unwrap();
+        std::fs::create_dir_all(root.join("drive")).unwrap();
     });
     let mut client = Client::connect(&harness.socket).await;
     let mounted = client.call("mount", mount("ana", "drive")).await;
     assert_eq!(mounted["result"]["state"], "mounted");
-    assert!(harness.root.join(MOUNT_FOLDER_MARKER).is_file());
+    assert_eq!(listed(&harness), vec![harness.root.join("drive")]);
 }
 
 #[tokio::test]
-async fn an_unmount_leaves_its_folder_when_the_mount_folder_lost_its_marker() {
+async fn an_unmount_leaves_its_folder_when_the_list_lost_it() {
     let harness = start();
     let mut client = Client::connect(&harness.socket).await;
     let mounted = client.call("mount", mount("ana", "drive")).await;
     assert_eq!(mounted["result"]["state"], "mounted");
-    std::fs::remove_file(harness.root.join(MOUNT_FOLDER_MARKER)).unwrap();
+    std::fs::remove_file(&harness.mount_points).unwrap();
     let unmounted = client.call("unmount", account("ana")).await;
     assert!(unmounted.get("error").is_none(), "{unmounted}");
     assert_eq!(
@@ -1263,6 +1428,94 @@ async fn an_unmount_leaves_its_folder_when_the_mount_folder_lost_its_marker() {
         Value::Null
     );
     assert!(harness.root.join("drive").is_dir());
+}
+
+#[tokio::test]
+async fn an_unreadable_list_is_left_as_it_is() {
+    // Text that is not JSON, and bytes that are not text.
+    for list in [&b"not json"[..], b"\xffnot json"] {
+        let harness = start_after(|root, _fake| {
+            std::fs::create_dir_all(root.join("drive")).unwrap();
+            std::fs::write(root.join("drive/keep.txt"), b"keep me").unwrap();
+            std::fs::write(root.parent().unwrap().join("mount-points.json"), list).unwrap();
+        });
+        let mut client = Client::connect(&harness.socket).await;
+        // The list fails the mount before what is at the mount point does, so the message names the file to remove.
+        let failed = client.call("mount", mount("ana", "drive")).await;
+        assert_eq!(code(&failed), -1008);
+        assert!(failed["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains(&harness.mount_points.display().to_string()));
+        assert_eq!(std::fs::read(&harness.mount_points).unwrap(), list);
+        assert_eq!(
+            std::fs::read(harness.root.join("drive/keep.txt")).unwrap(),
+            b"keep me"
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_list_that_names_a_path_that_is_not_a_mount_point_is_left_as_it_is() {
+    // A folder without the prefix, as another app's in `~/Library/CloudStorage`, and a folder with the prefix outside the mount folder.
+    let others: [fn(&Path) -> PathBuf; 2] = [
+        |root| root.join("GoogleDrive-ana"),
+        |root| root.parent().unwrap().join("Marlin-outside"),
+    ];
+    for other in others {
+        let harness = start_configured(None, "Marlin-", |root, _fake| {
+            std::fs::create_dir_all(root.join("Marlin-drive")).unwrap();
+            std::fs::create_dir(other(root)).unwrap();
+            std::fs::write(
+                root.parent().unwrap().join("mount-points.json"),
+                serde_json::to_vec(&[root.join("Marlin-drive"), other(root)]).unwrap(),
+            )
+            .unwrap();
+        });
+        let bytes =
+            serde_json::to_vec(&[harness.root.join("Marlin-drive"), other(&harness.root)]).unwrap();
+        let mut client = Client::connect(&harness.socket).await;
+        let failed = client.call("mount", mount("ana", "drive")).await;
+        assert_eq!(code(&failed), -1008);
+        assert_eq!(std::fs::read(&harness.mount_points).unwrap(), bytes);
+        assert!(harness.root.join("Marlin-drive").is_dir());
+        assert!(other(&harness.root).is_dir());
+    }
+}
+
+#[tokio::test]
+async fn a_prefix_names_the_mount_folder() {
+    let harness = start_configured(None, "Marlin-", |_, _| {});
+    let mut client = Client::connect(&harness.socket).await;
+    let mounted = client.call("mount", mount("ana", "drive")).await;
+    let mount_point = harness.root.join("Marlin-drive");
+    assert_eq!(
+        mounted["result"]["mountPoint"],
+        mount_point.to_str().unwrap()
+    );
+    assert!(mount_point.is_dir());
+    assert_eq!(listed(&harness), vec![mount_point.clone()]);
+
+    let unmounted = client.call("unmount", account("ana")).await;
+    assert!(unmounted.get("error").is_none(), "{unmounted}");
+    assert!(!mount_point.exists());
+    assert_eq!(listed(&harness), Vec::<PathBuf>::new());
+
+    let long = "a".repeat(249);
+    let failed = client.call("mount", mount("ana", &long)).await;
+    assert_eq!(code(&failed), -1001);
+
+    let dead = harness.root.join("Marlin-dead");
+    std::fs::create_dir(&dead).unwrap();
+    std::fs::write(&harness.mount_points, serde_json::to_vec(&[&dead]).unwrap()).unwrap();
+    harness.fake.dead.lock().unwrap().insert(dead.clone());
+    assert_eq!(
+        client.call("deadMounts", Value::Null).await["result"],
+        json!([{
+            "name": "dead",
+            "mountPoint": dead.display().to_string(),
+        }])
+    );
 }
 
 /// Sends this process's stderr to a file until it is dropped. The helper's log is its stderr, and a server that runs inside the test process has no other place a test can read it. Every test in the process logs there, so match on a text only one test writes. Drop this before any assertion: a panic's message would land in the file.

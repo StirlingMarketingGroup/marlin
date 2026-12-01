@@ -220,6 +220,7 @@ async fn call<T: DeserializeOwned>(
                         )
                     })?,
                     root: None,
+                    mount_points: None,
                     log: app
                         .path()
                         .app_log_dir()
@@ -702,6 +703,7 @@ pub(crate) mod testing {
                 binary: beside.join("none"),
                 socket,
                 root: None,
+                mount_points: None,
                 log: beside.join("log"),
             },
             |_| {},
@@ -983,6 +985,7 @@ mod tests {
                 binary: dir.path().join("none"),
                 socket,
                 root: None,
+                mount_points: None,
                 log: dir.path().join("log"),
             },
             |_| {},
