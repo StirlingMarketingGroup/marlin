@@ -1,7 +1,9 @@
 import { invoke } from '@tauri-apps/api/core';
 import { listen, type Event } from '@tauri-apps/api/event';
 import { create } from 'zustand';
+import { useToastStore } from './useToastStore';
 import type {
+  GoogleAccountInfo,
   MountCommandError,
   MountState,
   MountStatus,
@@ -12,6 +14,12 @@ import type {
 
 export function mountKey(provider: string, account: string): string {
   return `${provider}:${account}`;
+}
+
+// The service account has no mount name, so it cannot mount.
+export function savedGoogleMount(account: GoogleAccountInfo): SavedMount | null {
+  if (account.mountName === null) return null;
+  return { provider: 'gdrive', account: account.email, name: account.mountName };
 }
 
 interface MountStore {
@@ -41,6 +49,32 @@ const BUSY_RETRY_MS = 3000;
 // A mount in these states has no unsent list: the helper answers null.
 const NO_UNSENT: ReadonlySet<MountState> = new Set(['starting', 'failed', 'unmounted']);
 
+// A mount in one of these states is up. Eject unmounts it, and a new sign-in refreshes it.
+const UP: ReadonlySet<MountState> = new Set(['mounted', 'degraded', 'offline', 'auth-required']);
+
+export type MountPhase = 'up' | 'down' | 'moving';
+
+/** Whether a mount is up, down, or on its way. A request error is newer than the status, and means the mount is down. */
+export function mountPhase(
+  status: MountStatus | undefined,
+  error: MountCommandError | undefined
+): MountPhase {
+  if (error || !status) return 'down';
+  if (UP.has(status.state)) return 'up';
+  return status.state === 'starting' || status.state === 'unmounting' ? 'moving' : 'down';
+}
+
+/** Why a mount is down by a failure: the request error, which is newer, or a failed status's own. Undefined for a mount that is up, on its way, ejected, or not known. */
+export function mountFailure(
+  status: MountStatus | undefined,
+  error: MountCommandError | undefined
+): MountCommandError | undefined {
+  return (
+    error ??
+    (status?.state === 'failed' ? (status.error ?? { message: 'The mount failed.' }) : undefined)
+  );
+}
+
 // Whether the window may start a helper by listing: the last `listNow` given to `followMounts`.
 let wanted = false;
 // The saved accounts the window mounts: the last `accounts` given to `followMounts`.
@@ -59,7 +93,7 @@ let seq = 0;
 let closedAt = 0;
 const mountHeard = new Map<string, number>();
 const unsentHeard = new Map<string, number>();
-/** Each account's mount request that is out. An unmount waits for it: requests on one connection run at the same time, so a mount and an unmount sent back to back can run in either order. */
+/** Each account's mount request that is out. An unmount waits for it: requests on one connection run at the same time, so a mount and an unmount sent back to back can run in either order. An automatic request joins the one that is out. A user's request waits, then sends its own. Two user clicks send two mounts, one after the other, which the helper allows. */
 const mounting = new Map<string, Promise<void>>();
 // An automatic mount the helper refused with -1009, while it finishes its uploads after a quit. One timer mounts the saved accounts again while this connection lasts.
 let busyRetry: ReturnType<typeof setTimeout> | null = null;
@@ -85,6 +119,43 @@ export async function followMounts(listNow: boolean, accounts: SavedMount[]): Pr
 /** A mount the user asked for. It goes ahead even when the mount went away. Errors land in `mountErrors`. */
 export function mountAccount(account: SavedMount): Promise<void> {
   return mountOnce(account, false);
+}
+
+/** Opening an account mounts it when its mount is down (decision 0009, choice 2). */
+export function mountIfDown(account: SavedMount): void {
+  const key = mountKey(account.provider, account.account);
+  const { mounts, mountErrors } = useMountStore.getState();
+  if (mountPhase(mounts[key], mountErrors[key]) === 'down') {
+    void mountAccount(account);
+  }
+}
+
+/** After a sign-in to a saved account. It reads the store after the sign-in, since the browser can take minutes. A mount that is up is refreshed and `My Drive` read, and a failure says so in a toast. A mount that failed is mounted again. One that is on its way, or that the user ejected while the browser was open, is left alone. */
+export async function afterSignIn(account: SavedMount): Promise<void> {
+  const key = mountKey(account.provider, account.account);
+  const { mounts, mountErrors } = useMountStore.getState();
+  const status = mounts[key];
+  const error = mountErrors[key];
+  const phase = mountPhase(status, error);
+  if (status && phase === 'up') {
+    try {
+      await invoke('refresh_mount', {
+        provider: account.provider,
+        account: account.account,
+      });
+      await invoke('read_directory', { path: `${status.mountPoint}/My Drive` });
+    } catch (caught) {
+      useToastStore.getState().addToast({
+        type: 'error',
+        message: `Signed in to ${account.account}, but Marlin could not reach Google Drive yet: ${commandError(caught).message}`,
+      });
+    }
+    return;
+  }
+  // An eject made while the browser was open stays an eject. A click mounts it. A failure is always down.
+  if (mountFailure(status, error)) {
+    await mountAccount(account);
+  }
 }
 
 /** Unmounts the account because the user ejected it. Errors reach the caller. */
@@ -152,8 +223,12 @@ function mountSaved(): void {
 function mountOnce(account: SavedMount, automatic: boolean): Promise<void> {
   const key = mountKey(account.provider, account.account);
   const current = mounting.get(key);
-  if (current) return current;
-  const run = requestMount(account, automatic, key).finally(() => {
+  if (current && automatic) return current;
+  // A user's request waits for any request that is out, then sends its own: the app can answer an automatic request from its table, which would leave the click mounting nothing.
+  const sent = current
+    ? current.then(() => requestMount(account, false, key))
+    : requestMount(account, automatic, key);
+  const run = sent.finally(() => {
     if (mounting.get(key) === run) mounting.delete(key);
   });
   mounting.set(key, run);

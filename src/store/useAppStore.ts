@@ -39,6 +39,7 @@ import {
   storedPath,
 } from '@/utils/pathUtils';
 import { useToastStore } from './useToastStore';
+import { afterSignIn, savedGoogleMount } from './useMountStore';
 import {
   useUndoStore,
   pushUndoAndShowToast,
@@ -2192,15 +2193,21 @@ export const useAppStore = create<AppState>((set, get) => ({
   addGoogleAccount: async (loginHint?: string) => {
     try {
       const newAccount = await invoke<GoogleAccountInfo>('add_google_account', { loginHint });
-      // Signing in again to a listed account updates its row.
+      // Signing in again to a listed account updates its row. A new account mounts by itself.
+      const again = get().googleAccounts.some((a) => a.email === newAccount.email);
       set((state) => ({
-        googleAccounts: state.googleAccounts.some((a) => a.email === newAccount.email)
+        googleAccounts: again
           ? state.googleAccounts.map((a) => (a.email === newAccount.email ? newAccount : a))
           : [...state.googleAccounts, newAccount],
       }));
       emit(GOOGLE_ACCOUNTS_CHANGED_EVENT).catch((error) => {
         console.warn('Failed to tell other windows the Google accounts changed:', error);
       });
+      // A user who picks another account in Google's chooser must not mount that account.
+      const saved = savedGoogleMount(newAccount);
+      if (again && saved && (loginHint === undefined || loginHint === newAccount.email)) {
+        void afterSignIn(saved);
+      }
       return newAccount;
     } catch (error) {
       const errorMessage = error instanceof Error ? error.message : String(error);

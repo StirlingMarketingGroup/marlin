@@ -211,6 +211,33 @@ describe.skipIf(!canMount && !process.env.CI)('a Google account in a mount', () 
       })
     ).toMatchObject({ state: 'mounted' });
 
+    // Eject takes the mount down. A click on the account mounts it again.
+    await browser.$('[data-testid="mount-eject"]').click();
+    // `find_mount` answers null already at `unmounting`. The marks leave only once the window holds `unmounted`.
+    await browser.$('[data-testid="mount-eject"]').waitForExist({ reverse: true, timeout: 60_000 });
+    await browser.$('[data-testid="mount-mark"]').waitForExist({ reverse: true, timeout: 60_000 });
+    await browser.waitUntil(
+      async () => (await runCommand(browser, 'find_mount', { path: mp })) === null,
+      {
+        timeout: 60_000,
+        timeoutMsg: 'Eject never took the mount down',
+      }
+    );
+    await browser.$(`//button[span[text()="${email}"]]`).click();
+    await browser.waitUntil(
+      async () => {
+        const current = (await runCommand(browser, 'get_mount_status', {
+          provider: 'gdrive',
+          account: email,
+        })) as { state: string } | null;
+        return current?.state === 'mounted';
+      },
+      {
+        timeout: 60_000,
+        timeoutMsg: 'a click never mounted the account again',
+      }
+    );
+
     // Disconnect unmounts the account and removes it.
     await browser.$(`//button[span[text()="${email}"]]`).moveTo();
     await browser.$('//button[@title="Disconnect account"]').click();

@@ -1,5 +1,6 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import { useAppStore } from '../../../store/useAppStore';
+import { useMountStore } from '../../../store/useMountStore';
 import { useUndoStore } from '../../../store/useUndoStore';
 import { useToastStore } from '../../../store/useToastStore';
 import { invoke } from '@tauri-apps/api/core';
@@ -754,6 +755,10 @@ describe('useAppStore', () => {
   });
 
   describe('Google accounts', () => {
+    beforeEach(() => {
+      useMountStore.setState({ mounts: {}, unsent: {}, mountErrors: {}, listError: null });
+    });
+
     it('replaces an account that is already listed and appends a new email', async () => {
       useAppStore.setState({
         googleAccounts: [
@@ -820,6 +825,122 @@ describe('useAppStore', () => {
         'still mounted'
       );
       expect(mockEmit).not.toHaveBeenCalled();
+    });
+
+    it('mounts again after a sign-in to an account that is already listed and failed', async () => {
+      useMountStore.setState({
+        mounts: {
+          'gdrive:a@example.com': {
+            provider: 'gdrive',
+            account: 'a@example.com',
+            name: 'gdrive-a@example.com',
+            mountPoint: '/mnt/a',
+            state: 'failed',
+          },
+        },
+        mountErrors: {},
+      });
+      useAppStore.setState({
+        googleAccounts: [
+          { email: 'a@example.com', displayName: 'Old', mountName: 'gdrive-a@example.com' },
+        ],
+      });
+      mockInvoke.mockImplementation((cmd) => {
+        if (cmd === 'add_google_account') {
+          return Promise.resolve({
+            email: 'a@example.com',
+            displayName: 'New',
+            mountName: 'gdrive-a@example.com',
+          });
+        }
+        if (cmd === 'mount_account') {
+          return Promise.resolve({
+            provider: 'gdrive',
+            account: 'a@example.com',
+            name: 'gdrive-a@example.com',
+            mountPoint: '/mnt/a',
+            state: 'mounted',
+          });
+        }
+        return Promise.resolve(undefined);
+      });
+
+      await useAppStore.getState().addGoogleAccount();
+
+      expect(mockInvoke).toHaveBeenCalledWith('mount_account', {
+        provider: 'gdrive',
+        account: 'a@example.com',
+        name: 'gdrive-a@example.com',
+        automatic: false,
+      });
+    });
+
+    it('sends no mount when Google returns a different saved account than the sign-in asked for', async () => {
+      useMountStore.setState({
+        mounts: {
+          'gdrive:b@example.com': {
+            provider: 'gdrive',
+            account: 'b@example.com',
+            name: 'gdrive-b@example.com',
+            mountPoint: '/mnt/b',
+            state: 'failed',
+          },
+        },
+      });
+      useAppStore.setState({
+        googleAccounts: [
+          { email: 'a@example.com', displayName: 'A', mountName: 'gdrive-a@example.com' },
+          { email: 'b@example.com', displayName: 'B', mountName: 'gdrive-b@example.com' },
+        ],
+      });
+      mockInvoke.mockImplementation((cmd) => {
+        if (cmd === 'add_google_account') {
+          return Promise.resolve({
+            email: 'b@example.com',
+            displayName: 'B',
+            mountName: 'gdrive-b@example.com',
+          });
+        }
+        if (cmd === 'mount_account') {
+          return Promise.resolve({
+            provider: 'gdrive',
+            account: 'b@example.com',
+            name: 'gdrive-b@example.com',
+            mountPoint: '/mnt/b',
+            state: 'mounted',
+          });
+        }
+        return Promise.resolve(undefined);
+      });
+
+      await useAppStore.getState().addGoogleAccount('a@example.com');
+
+      expect(mockInvoke.mock.calls.filter((call) => call[0] === 'mount_account')).toEqual([]);
+    });
+
+    it('sends no mount after a sign-in to a new account', async () => {
+      useMountStore.setState({
+        mounts: {
+          'gdrive:new@example.com': {
+            provider: 'gdrive',
+            account: 'new@example.com',
+            name: 'gdrive-new@example.com',
+            mountPoint: '/mnt/new',
+            state: 'failed',
+          },
+        },
+        mountErrors: {},
+      });
+      useAppStore.setState({ googleAccounts: [] });
+      mockInvoke.mockResolvedValue({
+        email: 'new@example.com',
+        displayName: 'New',
+        mountName: 'gdrive-new@example.com',
+      });
+
+      await useAppStore.getState().addGoogleAccount();
+
+      expect(mockInvoke.mock.calls.filter((call) => call[0] === 'mount_account')).toEqual([]);
     });
 
     it('sends the email as loginHint when signing in to a named account', async () => {
