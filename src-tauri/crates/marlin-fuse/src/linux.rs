@@ -50,11 +50,15 @@ pub struct Mount {
 
     /// Held so that a drop lazily detaches a mount that is still served. A drop can block while the session ends, for up to 5 seconds while a file is open. While the kernel connection stays open, a drop detaches whatever FUSE mount is at the path, so drop a `Mount` before the path is used again.
     _session: fuser::BackgroundSession,
+
+    /// Closes when the session ends, because the side that ends it drops the only sender. Nothing sends on it.
+    pub(crate) ended: tokio::sync::watch::Receiver<()>,
 }
 
 /// Serves `vfs` at `mount_point`, an empty folder that exists. Returns once the mount is in the OS mount table.
 pub async fn mount(vfs: Arc<Vfs>, mount_point: &Path) -> Result<Mount, Error> {
     let writable = vfs.writable();
+    let (ended_tx, ended_rx) = tokio::sync::watch::channel(());
     let filesystem = fs::Fs {
         vfs,
         runtime: tokio::runtime::Handle::current(),
@@ -66,6 +70,7 @@ pub async fn mount(vfs: Arc<Vfs>, mount_point: &Path) -> Result<Mount, Error> {
             writable,
         },
         keep_cache: false,
+        _ended: ended_tx,
     };
     let mut config = fuser::Config::default();
     // No `allow_other`: only the mounting user may open the mount. `default_permissions` has the kernel enforce the modes, so the adapter needs no access callback.
@@ -96,13 +101,18 @@ pub async fn mount(vfs: Arc<Vfs>, mount_point: &Path) -> Result<Mount, Error> {
     Ok(Mount {
         mount_point,
         _session: session,
+        ended: ended_rx,
     })
 }
 
 impl Mount {
     /// Unmounts and returns once the OS no longer shows the mount. It does not wait for the session thread, which ends only when every copy of the mount is gone. After an error the mount is still served.
     pub async fn unmount(&mut self) -> Result<(), Error> {
-        // Nothing to do when the mount is already gone: this is a second call, or something outside Marlin removed it (`fusermount3 -u`, or eject in a file manager).
+        // The session has ended, so this mount is gone. Another FUSE mount may be at the path by now, and it is not this mount's to unmount.
+        if self.has_ended() {
+            return Ok(());
+        }
+        // A lazy unmount from outside takes the mount off the path at once, while the session lives on until the last file closes. Nothing to do then either.
         if !is_mounted(&self.mount_point).map_err(|error| Error::Unmount(error.to_string()))? {
             return Ok(());
         }

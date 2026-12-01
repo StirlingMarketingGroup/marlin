@@ -562,11 +562,21 @@ async fn unmount_succeeds_after_an_unmount_from_outside() {
         .await
         .unwrap();
 
+    assert!(
+        tokio::time::timeout(Duration::from_millis(200), mount.ended())
+            .await
+            .is_err()
+    );
+
     let at = point.clone();
     let status = tokio::task::spawn_blocking(move || unmount_from_outside(&at, false))
         .await
         .unwrap();
     assert!(status.success());
+
+    assert!(tokio::time::timeout(Duration::from_secs(10), mount.ended())
+        .await
+        .is_ok());
 
     mount.unmount().await.unwrap();
 }
@@ -954,9 +964,9 @@ fn a_mount_dropped_as_its_runtime_ends_is_removed() {
 
 #[ignore = "mounts for real: run crates/marlin-fuse/test-in-docker.sh on Linux, crates/marlin-fuse/test-on-mac.sh on a Mac"]
 #[tokio::test(flavor = "multi_thread")]
-async fn dropping_the_first_mount_leaves_a_second_mount_at_the_same_path() {
+async fn the_first_mounts_unmount_and_drop_leave_a_second_mount_at_the_same_path() {
     let (_dir, point) = empty_dir();
-    let first = marlin_fuse::mount(vfs(Arc::new(MemoryProvider::new())), &point)
+    let mut first = marlin_fuse::mount(vfs(Arc::new(MemoryProvider::new())), &point)
         .await
         .unwrap();
     let at = point.clone();
@@ -973,6 +983,13 @@ async fn dropping_the_first_mount_leaves_a_second_mount_at_the_same_path() {
     let provider = Arc::new(MemoryProvider::new());
     provider.add_file(&provider.root(), "note.txt", b"second");
     let mut second = marlin_fuse::mount(vfs(provider), &point).await.unwrap();
+    tokio::time::timeout(Duration::from_secs(10), first.ended())
+        .await
+        .expect("the first mount's session ended");
+    // Its session ended, so its unmount must leave the second mount at the same path alone.
+    first.unmount().await.unwrap();
+    assert!(mount_line(&point).is_some());
+    assert_eq!(read_file(&point.join("note.txt")).await.unwrap(), b"second");
     drop(first);
     tokio::time::sleep(Duration::from_millis(300)).await;
     assert!(mount_line(&point).is_some());

@@ -23,6 +23,9 @@ pub(crate) struct Fs {
     pub(crate) shown: Shown,
     /// Whether an open may keep the kernel's cached bytes of the file. Set in `init`.
     pub(crate) keep_cache: bool,
+
+    /// The session drops its `Fs` when the OS ends the session, and the dropped sender is what `Mount::ended` waits for. Nothing ever sends on it.
+    pub(crate) _ended: tokio::sync::watch::Sender<()>,
 }
 
 impl Fs {

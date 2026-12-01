@@ -10,7 +10,9 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use marlin_mount::protocol::PROTOCOL_VERSION;
-use marlin_mount::{Adapter, BindError, Config, MountError, Opened, Providers, Server, Session};
+use marlin_mount::{
+    Adapter, BindError, Config, Ended, MountError, Opened, OsAdapter, Providers, Server, Session,
+};
 use marlin_vfs::{
     Access, Item, ItemId, Kind, MemoryProvider, Options, Provider, Thumbnail, Vfs, VfsError,
 };
@@ -35,6 +37,9 @@ struct Fake {
     /// While true, an unmount call waits before it returns.
     hold_unmount: watch::Sender<bool>,
 
+    /// While true, a session's end does not reach the helper's take-down task, as when a mount request comes before that task runs.
+    hold_end: watch::Sender<bool>,
+
     /// The next mount call returns this error.
     fail_mount: Mutex<Option<MountError>>,
 
@@ -43,6 +48,9 @@ struct Fake {
 
     /// Sessions that have been dropped.
     dropped: AtomicUsize,
+
+    /// The end of each session, in the order the adapter's `mount` made them. A test sends `true` to end one, as an unmount from outside would. A session also ends when its unmount succeeds, as a real one does.
+    ended: Mutex<Vec<watch::Sender<bool>>>,
 
     /// Mount points the fake treats as dead mounts.
     dead: Mutex<HashSet<PathBuf>>,
@@ -84,7 +92,20 @@ impl Adapter for FakeAdapter {
         wait(&self.0.hold_mount, |hold| !hold).await;
         match self.0.fail_mount.lock().unwrap().take() {
             Some(error) => Err(error),
-            None => Ok(Box::new(FakeSession(Arc::clone(&self.0)))),
+            None => {
+                let (end, ended) = watch::channel(false);
+                let index = {
+                    let mut sessions = self.0.ended.lock().unwrap();
+                    let index = sessions.len();
+                    sessions.push(end);
+                    index
+                };
+                Ok(Box::new(FakeSession {
+                    fake: Arc::clone(&self.0),
+                    index,
+                    ended,
+                }))
+            }
         }
     }
 
@@ -101,23 +122,45 @@ impl Adapter for FakeAdapter {
     }
 }
 
-struct FakeSession(Arc<Fake>);
+struct FakeSession {
+    fake: Arc<Fake>,
+    index: usize,
+    ended: watch::Receiver<bool>,
+}
 
 #[async_trait::async_trait]
 impl Session for FakeSession {
     async fn unmount(&mut self) -> Result<(), MountError> {
-        self.0.unmounts.send_modify(|count| *count += 1);
-        wait(&self.0.hold_unmount, |hold| !hold).await;
-        if self.0.fail_unmount.load(Ordering::SeqCst) {
+        // As `Session::unmount` says: a session that has ended succeeds without doing anything.
+        if self.has_ended() {
+            return Ok(());
+        }
+        self.fake.unmounts.send_modify(|count| *count += 1);
+        wait(&self.fake.hold_unmount, |hold| !hold).await;
+        if self.fake.fail_unmount.load(Ordering::SeqCst) {
             return Err(MountError::Unmount("files are open".into()));
         }
+        self.fake.ended.lock().unwrap()[self.index].send_replace(true);
         Ok(())
+    }
+
+    fn ended(&self) -> Ended {
+        let mut ended = self.ended.clone();
+        let mut hold = self.fake.hold_end.subscribe();
+        Box::pin(async move {
+            let _ = ended.wait_for(|ended| *ended).await;
+            let _ = hold.wait_for(|hold| !hold).await;
+        })
+    }
+
+    fn has_ended(&self) -> bool {
+        *self.ended.borrow()
     }
 }
 
 impl Drop for FakeSession {
     fn drop(&mut self) {
-        self.0.dropped.fetch_add(1, Ordering::SeqCst);
+        self.fake.dropped.fetch_add(1, Ordering::SeqCst);
     }
 }
 
@@ -199,9 +242,11 @@ impl Client {
 
     /// The status in the next `mountChanged` notification with this state.
     async fn event(&mut self, state: &str) -> Value {
-        let mut notification = self
-            .find(|line| line["method"] == "mountChanged" && line["params"]["state"] == state)
-            .await;
+        let found =
+            self.find(|line| line["method"] == "mountChanged" && line["params"]["state"] == state);
+        let mut notification = tokio::time::timeout(Duration::from_secs(30), found)
+            .await
+            .unwrap_or_else(|_| panic!("no mountChanged with state {state}"));
         notification["params"].take()
     }
 
@@ -259,13 +304,22 @@ fn harness_options() -> Options {
 }
 
 fn start_with(spool: Option<PathBuf>, prepare: impl FnOnce(&Path, &Fake)) -> Harness {
-    start_configured(spool, "", prepare)
+    start_configured(spool, "", prepare, fake_adapter)
+}
+
+fn start_real() -> Harness {
+    start_configured(None, "", |_, _| {}, |_| Arc::new(OsAdapter))
+}
+
+fn fake_adapter(fake: Arc<Fake>) -> Arc<dyn Adapter> {
+    Arc::new(FakeAdapter(fake))
 }
 
 fn start_configured(
     spool: Option<PathBuf>,
     prefix: &str,
     prepare: impl FnOnce(&Path, &Fake),
+    adapter: impl FnOnce(Arc<Fake>) -> Arc<dyn Adapter>,
 ) -> Harness {
     let dir = tempfile::tempdir().unwrap();
     let socket = dir.path().join("mount.sock");
@@ -284,7 +338,7 @@ fn start_configured(
             spool: spool.clone(),
             options: harness_options(),
         },
-        Arc::new(FakeAdapter(Arc::clone(&fake))),
+        adapter(Arc::clone(&fake)),
         Arc::new(MemoryProviders(Arc::clone(&fake))),
     )
     .unwrap();
@@ -432,6 +486,109 @@ async fn unmount_removes_the_folder_and_can_be_repeated() {
     assert!(again["error"].is_null());
     let never_mounted = client.call("unmount", account("nobody")).await;
     assert!(never_mounted["error"].is_null());
+}
+
+#[tokio::test]
+async fn an_unmount_from_outside_takes_the_mount_down_and_a_new_mount_mounts_again() {
+    let harness = start();
+    let mut client = Client::connect(&harness.socket).await;
+    client.call("mount", mount("ana", "drive")).await;
+    harness.fake.ended.lock().unwrap()[0].send_replace(true);
+    client.event("unmounting").await;
+    client.event("unmounted").await;
+    assert_eq!(client.call("list", Value::Null).await["result"], json!([]));
+    assert!(client.call("status", account("ana")).await["result"].is_null());
+    assert!(!harness.root.join("drive").exists());
+
+    let again = client.call("mount", mount("ana", "drive")).await;
+    assert_eq!(again["result"]["state"], "mounted");
+    assert_eq!(*harness.fake.mounts.borrow(), 2);
+}
+
+#[tokio::test]
+async fn the_end_of_an_earlier_session_leaves_a_new_mount_alone() {
+    let harness = start();
+    let mut client = Client::connect(&harness.socket).await;
+    harness.fake.hold_end.send_replace(true);
+    client.call("mount", mount("ana", "drive")).await;
+    client.call("unmount", account("ana")).await;
+    client.event("unmounting").await;
+    client.event("unmounted").await;
+    client.call("mount", mount("ana", "drive")).await;
+    harness.fake.hold_end.send_replace(false);
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert_eq!(
+        client.call("status", account("ana")).await["result"]["state"],
+        "mounted"
+    );
+    assert!(harness.root.join("drive").is_dir());
+
+    harness.fake.ended.lock().unwrap()[1].send_replace(true);
+    client.event("unmounting").await;
+    client.event("unmounted").await;
+}
+
+#[tokio::test]
+async fn a_mount_request_after_an_unmount_from_outside_mounts_again_before_the_take_down() {
+    let harness = start();
+    harness.fake.hold_end.send_replace(true);
+    let mut client = Client::connect(&harness.socket).await;
+    client.call("mount", mount("ana", "drive")).await;
+    harness.fake.ended.lock().unwrap()[0].send_replace(true);
+
+    let again = client.call("mount", mount("ana", "drive")).await;
+    assert_eq!(again["result"]["state"], "mounted");
+    assert_eq!(*harness.fake.mounts.borrow(), 2);
+    client.event("unmounting").await;
+    client.event("unmounted").await;
+
+    harness.fake.hold_end.send_replace(false);
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert_eq!(
+        client.call("status", account("ana")).await["result"]["state"],
+        "mounted"
+    );
+    assert!(harness.root.join("drive").is_dir());
+}
+
+#[ignore = "mounts for real: run crates/marlin-fuse/test-in-docker.sh on Linux, crates/marlin-fuse/test-on-mac.sh on a Mac"]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_real_mount_unmounted_from_outside_leaves_the_table() {
+    let harness = start_real();
+    let mut client = Client::connect(&harness.socket).await;
+    let response = client.call("mount", mount("ana", "drive")).await;
+    assert_eq!(response["result"]["state"], "mounted");
+    let point = PathBuf::from(
+        response["result"]["mountPoint"]
+            .as_str()
+            .expect("mountPoint"),
+    );
+    let status = tokio::task::spawn_blocking(move || {
+        let (program, args): (&str, &[&str]) = if cfg!(target_os = "linux") {
+            ("fusermount3", &["-u"])
+        } else {
+            ("umount", &[])
+        };
+        Command::new(program)
+            .args(args)
+            .arg(point)
+            .status()
+            .unwrap()
+    })
+    .await
+    .unwrap();
+    assert!(status.success());
+
+    client.event("unmounting").await;
+    client.event("unmounted").await;
+    assert_eq!(client.call("list", Value::Null).await["result"], json!([]));
+    assert!(!harness.root.join("drive").exists());
+
+    let again = client.call("mount", mount("ana", "drive")).await;
+    assert_eq!(again["result"]["state"], "mounted");
+    let unmount = client.call("unmount", account("ana")).await;
+    assert!(unmount["error"].is_null());
+    client.event("unmounted").await;
 }
 
 #[tokio::test]
@@ -1463,15 +1620,20 @@ async fn a_list_that_names_a_path_that_is_not_a_mount_point_is_left_as_it_is() {
         |root| root.parent().unwrap().join("Marlin-outside"),
     ];
     for other in others {
-        let harness = start_configured(None, "Marlin-", |root, _fake| {
-            std::fs::create_dir_all(root.join("Marlin-drive")).unwrap();
-            std::fs::create_dir(other(root)).unwrap();
-            std::fs::write(
-                root.parent().unwrap().join("mount-points.json"),
-                serde_json::to_vec(&[root.join("Marlin-drive"), other(root)]).unwrap(),
-            )
-            .unwrap();
-        });
+        let harness = start_configured(
+            None,
+            "Marlin-",
+            |root, _fake| {
+                std::fs::create_dir_all(root.join("Marlin-drive")).unwrap();
+                std::fs::create_dir(other(root)).unwrap();
+                std::fs::write(
+                    root.parent().unwrap().join("mount-points.json"),
+                    serde_json::to_vec(&[root.join("Marlin-drive"), other(root)]).unwrap(),
+                )
+                .unwrap();
+            },
+            fake_adapter,
+        );
         let bytes =
             serde_json::to_vec(&[harness.root.join("Marlin-drive"), other(&harness.root)]).unwrap();
         let mut client = Client::connect(&harness.socket).await;
@@ -1485,7 +1647,7 @@ async fn a_list_that_names_a_path_that_is_not_a_mount_point_is_left_as_it_is() {
 
 #[tokio::test]
 async fn a_prefix_names_the_mount_folder() {
-    let harness = start_configured(None, "Marlin-", |_, _| {});
+    let harness = start_configured(None, "Marlin-", |_, _| {}, fake_adapter);
     let mut client = Client::connect(&harness.socket).await;
     let mounted = client.call("mount", mount("ana", "drive")).await;
     let mount_point = harness.root.join("Marlin-drive");
