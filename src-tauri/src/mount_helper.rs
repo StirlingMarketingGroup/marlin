@@ -102,6 +102,19 @@ impl MountTable {
         self.mounts.clear();
     }
 
+    /// The status the app holds for this mount, in any state. A mount it saw go away since the helper started stays as `unmounted`: an eject in Marlin, in Finder or a file manager, or in another Marlin.
+    fn known(&self, provider: &str, account: &str) -> Option<MountStatus> {
+        self.mounts
+            .get(&(provider.to_owned(), account.to_owned()))
+            .map(|known| known.status.clone())
+    }
+
+    /// Forgets this mount, as if the app never saw it.
+    fn forget(&mut self, provider: &str, account: &str) {
+        self.mounts
+            .remove(&(provider.to_owned(), account.to_owned()));
+    }
+
     /// The mount that holds `path`, and the path inside it with `/` between names. Only a mount that is up holds a path. The path is compared as given, with no disk access: a path with a `..` in it is in no mount, because it can lead out of one. A link in the path is not followed.
     fn holding(&self, path: &Path) -> Option<MountedPath> {
         if path.components().any(|name| name == Component::ParentDir) {
@@ -297,13 +310,26 @@ pub async fn get_mount_status(
     Ok(status)
 }
 
+/// Forgets an account's mount, so an account removed and added again mounts by itself.
+pub fn forget_mount(provider: &str, account: &str) {
+    MOUNTS.lock().unwrap().forget(provider, account);
+}
+
+/// Mounts one account. `automatic` is true when the window mounts a saved account by itself; such a mount answers the status the app holds when it holds one, and mounts only an account it does not hold. A mount the user asks for always goes ahead.
 #[tauri::command]
 pub async fn mount_account(
     app: AppHandle,
     provider: String,
     account: String,
     name: String,
+    automatic: bool,
 ) -> Result<MountStatus, MountCommandError> {
+    if automatic {
+        if let Some(status) = MOUNTS.lock().unwrap().known(&provider, &account) {
+            // The app already holds this mount: one that went away or failed waits for the user, or for a new helper or the next launch (decision 0009, choice 4).
+            return Ok(status);
+        }
+    }
     let asked = MOUNTS.lock().unwrap().asked();
     let params = MountParams {
         provider: provider.clone(),
@@ -777,6 +803,34 @@ mod tests {
         let held = table.holding(Path::new("/m/gdrive-off/a")).unwrap();
         assert_eq!(held.path, "a");
         assert_eq!(held.mount.state, MountState::Offline);
+    }
+
+    #[test]
+    fn known_is_the_status_the_app_holds() {
+        let mut table = MountTable::new();
+        assert!(table.known("gdrive", "unknown").is_none());
+
+        table.changed(&status("ana", "/m/gdrive-ana", MountState::Mounted));
+        assert_eq!(
+            table.known("gdrive", "ana").unwrap().state,
+            MountState::Mounted
+        );
+        table.changed(&status("ana", "/m/gdrive-ana", MountState::Unmounted));
+        assert_eq!(
+            table.known("gdrive", "ana").unwrap().state,
+            MountState::Unmounted
+        );
+
+        table.changed(&status("ben", "/m/gdrive-ben", MountState::Mounted));
+        let asked = table.asked();
+        table.listed(asked, &[]);
+        assert_eq!(
+            table.known("gdrive", "ben").unwrap().state,
+            MountState::Unmounted
+        );
+
+        table.forget("gdrive", "ana");
+        assert!(table.known("gdrive", "ana").is_none());
     }
 
     #[test]

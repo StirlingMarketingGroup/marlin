@@ -638,6 +638,15 @@ export function getTauriMockScript(viewMode: 'list' | 'grid' = 'list'): string {
         get_smb_servers: () => [],
         get_sftp_servers: () => [],
         list_mounts: () => [],
+        // The default fake app holds every account as unmounted, so a spec sees no mount it did not set up.
+        mount_account: (args) => ({
+          provider: args?.provider,
+          account: args?.account,
+          name: args?.name,
+          mountPoint: '',
+          state: 'unmounted',
+        }),
+        unmount_account: () => null,
         list_unsent_files: () => null,
         get_disk_usage: () => ({ total: 1000000000, free: 500000000 }),
         enable_drag_detection: () => undefined,

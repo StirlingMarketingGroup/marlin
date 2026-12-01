@@ -1,7 +1,14 @@
 import { invoke } from '@tauri-apps/api/core';
 import { listen, type Event } from '@tauri-apps/api/event';
 import { create } from 'zustand';
-import type { MountState, MountStatus, UnsentFile, UnsentFiles } from '../types';
+import type {
+  MountCommandError,
+  MountState,
+  MountStatus,
+  SavedMount,
+  UnsentFile,
+  UnsentFiles,
+} from '../types';
 
 export function mountKey(provider: string, account: string): string {
   return `${provider}:${account}`;
@@ -12,19 +19,32 @@ interface MountStore {
   mounts: Record<string, MountStatus>;
   /** Each mount's unsent files, by `mountKey`, while the helper's list is known. A key with no entry is not known: the window has not listed it, or the mount takes no writes. */
   unsent: Record<string, UnsentFiles>;
+  /** Each account's last mount request that failed and left no newer status, by `mountKey`, such as a helper that will not start or a -1009. A status clears it, so when both are held, the error is the newer word. A failed mount with a status holds its own error in `mounts`. */
+  mountErrors: Record<string, MountCommandError>;
+  /** Why the last `list_mounts` failed, or null after one answers. On Windows it holds the error that Marlin cannot mount there. */
+  listError: MountCommandError | null;
 }
 
-export const useMountStore = create<MountStore>(() => ({ mounts: {}, unsent: {} }));
+export const useMountStore = create<MountStore>(() => ({
+  mounts: {},
+  unsent: {},
+  mountErrors: {},
+  listError: null,
+}));
 
 // Listing starts a helper when none runs. A helper that will not start, or keeps closing, is listed again at waits that double up to a minute. One that stayed up longer than that is listed again after the first wait. On Windows every command fails at once and starts nothing (#375).
 const FIRST_RETRY_MS = 1000;
 const LAST_RETRY_MS = 60_000;
+// How long a helper that refused a mount with -1009 gets before the saved accounts are mounted again.
+const BUSY_RETRY_MS = 3000;
 
 // A mount in these states has no unsent list: the helper answers null.
 const NO_UNSENT: ReadonlySet<MountState> = new Set(['starting', 'failed', 'unmounted']);
 
 // Whether the window may start a helper by listing: the last `listNow` given to `followMounts`.
 let wanted = false;
+// The saved accounts the window mounts: the last `accounts` given to `followMounts`.
+let saved: SavedMount[] = [];
 // The three `listen` calls, made once, before any request.
 let listening: Promise<unknown> | null = null;
 // The connection's state: `listed` once a `list_mounts` answer came over it, `listing` while that request runs.
@@ -39,19 +59,52 @@ let seq = 0;
 let closedAt = 0;
 const mountHeard = new Map<string, number>();
 const unsentHeard = new Map<string, number>();
+/** Each account's mount request that is out. An unmount waits for it: requests on one connection run at the same time, so a mount and an unmount sent back to back can run in either order. */
+const mounting = new Map<string, Promise<void>>();
+// An automatic mount the helper refused with -1009, while it finishes its uploads after a quit. One timer mounts the saved accounts again while this connection lasts.
+let busyRetry: ReturnType<typeof setTimeout> | null = null;
 
 /**
- * Registers the helper's three events, then lists the mounts when `listNow` and nothing has listed them over the open connection. The Sidebar passes whether the user has a saved account. With `false` the window sends no command, so it starts no helper. An event comes only over an open connection, so the first one makes the window list then, which starts nothing.
+ * Registers the helper's three events, then lists the mounts when `listNow` and nothing has listed them over the open connection. The Sidebar passes whether the user has a saved account and the Google accounts to mount. With `false` the window sends no command, so it starts no helper. An event comes only over an open connection, so the first one makes the window list then, which starts nothing. Once a list has answered, it mounts the saved accounts.
  */
-export async function followMounts(listNow: boolean): Promise<void> {
+export async function followMounts(listNow: boolean, accounts: SavedMount[]): Promise<void> {
   wanted = listNow;
+  saved = accounts;
   listening ??= Promise.all([
     listen<MountStatus>('mount-changed', onMountChanged),
     listen<UnsentFiles>('unsent-changed', onUnsentChanged),
     listen('mount-helper-closed', onHelperClosed),
   ]);
   await listening;
-  if (wanted) await listMounts();
+  if (!wanted) return;
+  // A list that answers mounts the saved accounts itself.
+  if (listed) mountSaved();
+  else await listMounts();
+}
+
+/** A mount the user asked for. It goes ahead even when the mount went away. Errors land in `mountErrors`. */
+export function mountAccount(account: SavedMount): Promise<void> {
+  return mountOnce(account, false);
+}
+
+/** Unmounts the account because the user ejected it. Errors reach the caller. */
+export async function ejectAccount(provider: string, account: string): Promise<void> {
+  const key = mountKey(provider, account);
+  await mounting.get(key);
+  await invoke('unmount_account', { provider, account });
+}
+
+/**
+ * Unmounts the account's mount before the account is removed. When the window knows no mount, it sends nothing, so a computer with no helper can still remove the account. Errors reach the caller.
+ */
+export async function unmountBeforeRemoval(provider: string, account: string): Promise<void> {
+  const key = mountKey(provider, account);
+  // A list that is out can still answer that the account is mounted. A list that fails leaves no status.
+  await listing;
+  await mounting.get(key);
+  const status = useMountStore.getState().mounts[key];
+  if (!status || status.state === 'unmounted') return;
+  await invoke('unmount_account', { provider, account });
 }
 
 /** Sends one unsent file again, or drops its changes, then lists the mount's files again. Errors reach the caller unchanged. */
@@ -70,6 +123,93 @@ export async function retryOrDiscardUnsent(
   } finally {
     // The list updates at once. After a -1015 it shows the helper's current list.
     void listUnsent(files.provider, files.account);
+  }
+}
+
+/** The error a command rejected with: a mount command's `MountCommandError`, or the text of any other. */
+export function commandError(error: unknown): MountCommandError {
+  if (
+    typeof error === 'object' &&
+    error !== null &&
+    typeof (error as MountCommandError).message === 'string'
+  ) {
+    return error as MountCommandError;
+  }
+  return { message: String(error) };
+}
+
+/** Asks for an automatic mount of each saved account whose status is missing or `unmounted`, once a list answered over the open connection. The window skips a mount it holds up, starting, or failed only to save a request; the app's mount table decides. An `unmounted` account is asked again because removing an account makes the table forget it, so the account added again mounts. */
+function mountSaved(): void {
+  if (!listed) return;
+  const { mounts } = useMountStore.getState();
+  for (const account of saved) {
+    const status = mounts[mountKey(account.provider, account.account)];
+    if (status && status.state !== 'unmounted') continue;
+    void mountOnce(account, true);
+  }
+}
+
+function mountOnce(account: SavedMount, automatic: boolean): Promise<void> {
+  const key = mountKey(account.provider, account.account);
+  const current = mounting.get(key);
+  if (current) return current;
+  const run = requestMount(account, automatic, key).finally(() => {
+    if (mounting.get(key) === run) mounting.delete(key);
+  });
+  mounting.set(key, run);
+  return run;
+}
+
+// A status says what the mount is now, so it replaces the account's request error.
+function applyStatus(
+  mounts: Record<string, MountStatus>,
+  mountErrors: Record<string, MountCommandError>,
+  key: string,
+  status: MountStatus
+): void {
+  mounts[key] = status;
+  delete mountErrors[key];
+}
+
+async function requestMount(account: SavedMount, automatic: boolean, key: string): Promise<void> {
+  const asked = ++seq;
+  let outcome: { status: MountStatus } | { error: unknown };
+  try {
+    outcome = {
+      status: await invoke<MountStatus>('mount_account', {
+        provider: account.provider,
+        account: account.account,
+        name: account.name,
+        automatic,
+      }),
+    };
+  } catch (error) {
+    console.warn('Could not mount the account:', error);
+    outcome = { error };
+  }
+  // An answer over a closed connection, or after newer word about the mount: a failed mount's status holds its own error.
+  if (asked < closedAt || asked < (mountHeard.get(key) ?? 0)) return;
+  if ('status' in outcome) {
+    const status = outcome.status;
+    mountHeard.set(key, asked);
+    useMountStore.setState((state) => {
+      const mounts = { ...state.mounts };
+      const mountErrors = { ...state.mountErrors };
+      applyStatus(mounts, mountErrors, key, status);
+      return { mounts, mountErrors };
+    });
+    return;
+  }
+  const failed = commandError(outcome.error);
+  useMountStore.setState((state) => ({
+    mountErrors: { ...state.mountErrors, [key]: failed },
+  }));
+  // Only an automatic mount starts the timer. A user's mount refused with -1009 starts none; the next automatic pass can ask for that account again.
+  if (automatic && failed.code === -1009) {
+    busyRetry ??= setTimeout(() => {
+      busyRetry = null;
+      mountSaved();
+    }, BUSY_RETRY_MS);
   }
 }
 
@@ -102,7 +242,10 @@ async function requestMounts(): Promise<void> {
     statuses = await invoke<MountStatus[]>('list_mounts');
   } catch (error) {
     console.warn('Could not list the mounts:', error);
-    if (asked > closedAt) scheduleList();
+    if (asked > closedAt) {
+      useMountStore.setState({ listError: commandError(error) });
+      scheduleList();
+    }
     return;
   }
   if (asked < closedAt) return;
@@ -112,6 +255,7 @@ async function requestMounts(): Promise<void> {
   useMountStore.setState((state) => {
     const mounts = { ...state.mounts };
     const unsent = { ...state.unsent };
+    const mountErrors = { ...state.mountErrors };
     // A mount the list leaves out is gone, with its unsent list, unless newer word about it came after the request.
     for (const key of Object.keys(mounts)) {
       if (!listedKeys.has(key) && asked > (mountHeard.get(key) ?? 0)) delete mounts[key];
@@ -121,13 +265,14 @@ async function requestMounts(): Promise<void> {
     }
     for (const status of statuses) {
       const key = mountKey(status.provider, status.account);
-      if (asked > (mountHeard.get(key) ?? 0)) mounts[key] = status;
+      if (asked > (mountHeard.get(key) ?? 0)) applyStatus(mounts, mountErrors, key, status);
     }
-    return { mounts, unsent };
+    return { mounts, unsent, mountErrors, listError: null };
   });
   for (const status of Object.values(useMountStore.getState().mounts)) {
     if (!NO_UNSENT.has(status.state)) void listUnsent(status.provider, status.account);
   }
+  mountSaved();
 }
 
 async function listUnsent(provider: string, account: string): Promise<void> {
@@ -158,11 +303,13 @@ function onMountChanged({ payload: status }: Event<MountStatus>): void {
   const gone = NO_UNSENT.has(status.state);
   if (gone) unsentHeard.set(key, heard);
   useMountStore.setState((state) => {
-    const mounts = { ...state.mounts, [key]: status };
-    if (!gone) return { mounts };
+    const mounts = { ...state.mounts };
+    const mountErrors = { ...state.mountErrors };
+    applyStatus(mounts, mountErrors, key, status);
+    if (!gone) return { mounts, mountErrors };
     const unsent = { ...state.unsent };
     delete unsent[key];
-    return { mounts, unsent };
+    return { mounts, unsent, mountErrors };
   });
   if (!gone && listed) void listUnsent(status.provider, status.account);
   void listMounts();
@@ -181,8 +328,13 @@ function onHelperClosed(): void {
   closedAt = ++seq;
   listed = false;
   listing = null;
+  // A request over the closed connection must not stand in for the new helper's.
+  mounting.clear();
   mountHeard.clear();
   unsentHeard.clear();
-  useMountStore.setState({ mounts: {}, unsent: {} });
+  if (busyRetry !== null) clearTimeout(busyRetry);
+  busyRetry = null;
+  // A new helper gets a new try. The relist sets `listError` and calls `mountSaved`.
+  useMountStore.setState({ mounts: {}, unsent: {}, mountErrors: {} });
   scheduleList();
 }

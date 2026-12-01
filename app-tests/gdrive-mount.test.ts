@@ -42,18 +42,27 @@ describe.skipIf(!canMount && !process.env.CI)('a Google account in a mount', () 
 
     const accounts = (await runCommand(browser, 'get_google_accounts')) as {
       email: string;
-      mountName: string;
     }[];
     expect(accounts).toHaveLength(1);
-    const { email, mountName } = accounts[0];
+    const { email } = accounts[0];
 
-    // No control in the window mounts an account (#687), so the test sends the mount command itself.
-    const status = (await runCommand(browser, 'mount_account', {
-      provider: 'gdrive',
-      account: email,
-      name: mountName,
-    })) as { state: string; mountPoint: string };
-    expect(status).toMatchObject({ state: 'mounted' });
+    let status: { state: string; mountPoint: string } | undefined;
+    await browser.waitUntil(
+      async () => {
+        const current = (await runCommand(browser, 'get_mount_status', {
+          provider: 'gdrive',
+          account: email,
+        })) as { state: string; mountPoint: string } | null;
+        if (current?.state !== 'mounted') return false;
+        status = current;
+        return true;
+      },
+      {
+        timeout: 60_000,
+        timeoutMsg: 'the account never mounted: get_mount_status did not report state mounted',
+      }
+    );
+    if (!status) throw new Error('the account never mounted');
 
     await openFolder(browser, path.join(status.mountPoint, 'My Drive'));
     await fileRow(browser, 'big.bin').waitForExist({
@@ -166,5 +175,75 @@ describe.skipIf(!canMount && !process.env.CI)('a Google account in a mount', () 
     expect(fs.existsSync(path.join(status.mountPoint, 'My Drive', 'Notes.document.html'))).toBe(
       true
     );
-  });
+
+    // An automatic mount answers the status of a mount that went away. A mount the user asks for goes ahead.
+    await runCommand(browser, 'unmount_account', { provider: 'gdrive', account: email });
+    const named = (await runCommand(browser, 'get_google_accounts')) as {
+      email: string;
+      mountName: string | null;
+    }[];
+    const mountName = named.find((account) => account.email === email)?.mountName;
+    if (!mountName) throw new Error('the account has no mount name');
+    // An automatic mount reads only the app's table, so it answers `unmounting` until the helper's `unmounted` notice lands. A mount it started would answer another state.
+    await browser.waitUntil(
+      async () => {
+        const answer = (await runCommand(browser, 'mount_account', {
+          provider: 'gdrive',
+          account: email,
+          name: mountName,
+          automatic: true,
+        })) as { state: string };
+        if (answer.state === 'unmounted') return true;
+        if (answer.state === 'unmounting') return false;
+        throw new Error(`the automatic mount answered ${answer.state}`);
+      },
+      {
+        timeout: 60_000,
+        timeoutMsg: 'the automatic mount never answered unmounted',
+      }
+    );
+    expect(
+      await runCommand(browser, 'mount_account', {
+        provider: 'gdrive',
+        account: email,
+        name: mountName,
+        automatic: false,
+      })
+    ).toMatchObject({ state: 'mounted' });
+
+    // Disconnect unmounts the account and removes it.
+    await browser.$(`//button[span[text()="${email}"]]`).moveTo();
+    await browser.$('//button[@title="Disconnect account"]').click();
+    await browser.waitUntil(
+      async () => {
+        const current = await runCommand(browser, 'get_mount_status', {
+          provider: 'gdrive',
+          account: email,
+        });
+        if (current !== null) return false;
+        const left = (await runCommand(browser, 'get_google_accounts')) as unknown[];
+        return left.length === 0;
+      },
+      {
+        timeout: 60_000,
+        timeoutMsg: 'Disconnect never unmounted the account and removed it',
+      }
+    );
+
+    // Removing the account forgot its mount, so adding it again mounts it by itself.
+    await browser.$('//button[span[text()="Add Google Account..."]]').click();
+    await browser.waitUntil(
+      async () => {
+        const current = (await runCommand(browser, 'get_mount_status', {
+          provider: 'gdrive',
+          account: email,
+        })) as { state: string } | null;
+        return current?.state === 'mounted';
+      },
+      {
+        timeout: 60_000,
+        timeoutMsg: 'the account added again never mounted by itself',
+      }
+    );
+  }, 300_000);
 });

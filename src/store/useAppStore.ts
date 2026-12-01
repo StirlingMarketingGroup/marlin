@@ -26,6 +26,7 @@ import { emit } from '@tauri-apps/api/event';
 import { open as openShell } from '@tauri-apps/plugin-shell';
 import { ask, message, open as openDialog } from '@tauri-apps/plugin-dialog';
 import { getPlatform } from '@/hooks/usePlatform';
+import { GOOGLE_ACCOUNTS_CHANGED_EVENT } from '@/utils/events';
 import { getExtractableArchiveFormat, isArchiveFile, isMacOSBundle } from '@/utils/fileTypes';
 import {
   basename,
@@ -2197,6 +2198,9 @@ export const useAppStore = create<AppState>((set, get) => ({
           ? state.googleAccounts.map((a) => (a.email === newAccount.email ? newAccount : a))
           : [...state.googleAccounts, newAccount],
       }));
+      emit(GOOGLE_ACCOUNTS_CHANGED_EVENT).catch((error) => {
+        console.warn('Failed to tell other windows the Google accounts changed:', error);
+      });
       return newAccount;
     } catch (error) {
       const errorMessage = error instanceof Error ? error.message : String(error);
@@ -2210,6 +2214,9 @@ export const useAppStore = create<AppState>((set, get) => ({
       set((state) => ({
         googleAccounts: state.googleAccounts.filter((a) => a.email !== email),
       }));
+      emit(GOOGLE_ACCOUNTS_CHANGED_EVENT).catch((error) => {
+        console.warn('Failed to tell other windows the Google accounts changed:', error);
+      });
     } catch (error) {
       console.error('Failed to remove Google account:', error);
       throw error;

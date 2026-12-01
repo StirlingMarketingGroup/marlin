@@ -422,6 +422,13 @@ export interface MountStatus {
   readOnly?: MountReadOnly;
 }
 
+// A saved account the window mounts: the helper's provider and account, and the folder name stored with the account.
+export interface SavedMount {
+  provider: string;
+  account: string;
+  name: string;
+}
+
 export type UnsentFileState =
   | { state: 'open' }
   | { state: 'waiting' }

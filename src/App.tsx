@@ -28,6 +28,7 @@ import Toast from './components/Toast';
 import FilterInput from './components/FilterInput';
 import { FULL_DISK_ACCESS_DISMISSED_KEY } from '@/utils/fullDiskAccessPrompt';
 import {
+  GOOGLE_ACCOUNTS_CHANGED_EVENT,
   PREFERENCES_UPDATED_EVENT,
   SMB_CONNECT_SUCCESS_EVENT,
   SFTP_CONNECT_SUCCESS_EVENT,
@@ -332,51 +333,43 @@ function App() {
 
   // Every window's sidebar lists the saved servers, so each window reloads its list after a connect.
   useEffect(() => {
-    let unlisten: (() => void) | undefined;
-
-    (async () => {
-      try {
-        unlisten = await listen(SMB_CONNECT_SUCCESS_EVENT, async () => {
-          try {
-            await useAppStore.getState().loadSmbServers();
-          } catch (error) {
-            console.warn('Failed to refresh SMB server list after connect:', error);
-          }
-        });
-      } catch (error) {
-        console.warn('Failed to listen for SMB connect success:', error);
-      }
-    })();
-
+    const stop = listen(
+      SMB_CONNECT_SUCCESS_EVENT,
+      () => void useAppStore.getState().loadSmbServers()
+    ).catch((error) => {
+      console.warn('Failed to listen for SMB connect success:', error);
+      return undefined;
+    });
     return () => {
-      if (unlisten) {
-        unlisten();
-      }
+      void stop.then((unlisten) => unlisten?.());
     };
   }, []);
 
   // Every window's sidebar lists the saved servers, so each window reloads its list after a connect.
   useEffect(() => {
-    let unlisten: (() => void) | undefined;
-
-    (async () => {
-      try {
-        unlisten = await listen(SFTP_CONNECT_SUCCESS_EVENT, async () => {
-          try {
-            await useAppStore.getState().loadSftpServers();
-          } catch (error) {
-            console.warn('Failed to refresh SFTP server list after connect:', error);
-          }
-        });
-      } catch (error) {
-        console.warn('Failed to listen for SFTP connect success:', error);
-      }
-    })();
-
+    const stop = listen(
+      SFTP_CONNECT_SUCCESS_EVENT,
+      () => void useAppStore.getState().loadSftpServers()
+    ).catch((error) => {
+      console.warn('Failed to listen for SFTP connect success:', error);
+      return undefined;
+    });
     return () => {
-      if (unlisten) {
-        unlisten();
-      }
+      void stop.then((unlisten) => unlisten?.());
+    };
+  }, []);
+
+  // Every window's sidebar lists the saved Google accounts, so each window reloads its list after an account is added or removed.
+  useEffect(() => {
+    const stop = listen(
+      GOOGLE_ACCOUNTS_CHANGED_EVENT,
+      () => void useAppStore.getState().loadGoogleAccounts()
+    ).catch((error) => {
+      console.warn('Failed to listen for Google account changes:', error);
+      return undefined;
+    });
+    return () => {
+      void stop.then((unlisten) => unlisten?.());
     };
   }, []);
 

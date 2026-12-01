@@ -23,7 +23,7 @@ On macOS, each mount is a folder directly in `~/Library/CloudStorage`, where Dro
 
 **The helper cannot own `~/Library/CloudStorage`.** macOS and other apps keep folders there, so the helper can neither mark it as its own nor sweep everything in it. It needs to know each folder it made, one by one.
 
-**No release mounts anything yet** (#687 is the first change that makes one). So no user has mounts in `~/Marlin` to move, and the list needs no migration from the marker.
+**No release had mounted anything when this was decided.** So no user has mounts in `~/Marlin` to move, and the list needs no migration from the marker.
 
 ## Rejected
 

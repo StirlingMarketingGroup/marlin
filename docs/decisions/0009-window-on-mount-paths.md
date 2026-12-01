@@ -20,8 +20,9 @@ Marlin's window opens a remote at its mount path, the same path every other app 
    - History lives in memory only, and holds mount paths.
 3. **The path bar shows the mount path** (question 1). My Drive › Projects of `ana@example.com` shows as `<mount folder>/gdrive-ana@example.com/My Drive/Projects`, the path Terminal and every other app uses. Decision 0001 (choice 5) and #541 set the mount folder. Typing either the mount path or the provider address opens the folder.
 4. **Every saved account mounts when Marlin opens** (question 2), so Finder and other apps see it while Marlin runs. An SMB server on an Intel Mac is an exception: that build has no `marlin-smb`, so Marlin offers no SMB mount there ([decision 0006](0006-smb-mounts.md), choice 7).
-   - Each account's row in the sidebar shows a mark while its mount is starting, is offline or failing (`degraded`), needs a sign-in, or failed, with the reason on hover. #687 maps the helper's states ([Mount helper](../mount-helper.md#mounts)) to these marks.
+   - Each account's row in the sidebar shows a mark while its mount is starting, is offline or failing (`degraded`), needs a sign-in, or failed, with the reason on hover. #843 maps the helper's states ([Mount helper](../mount-helper.md#mounts)) to these marks.
    - A row whose mount is up (`mounted`, `degraded`, `offline`, or `auth-required`) has an eject button, which unmounts it. Opening an ejected or failed account tries to mount it (choice 2), and so does the next launch.
+   - A failed mount waits for the user. An automatic mount refused with -1009 is sent again every 3 seconds while the connection lasts, and a mount the user asked for that is refused with -1009 starts no timer of its own. A new helper tries the saved accounts again (#687). A mount that went away since the helper started, by an eject in Marlin or outside it, waits for the user too.
    - Preferences shows each account's mount too, with the same state, and Mount or Eject as fits (#688).
    - With no saved account, Marlin starts no helper. Every mount command can start one, `list_mounts` too (first comment on #377), so #684 decides when the window first lists mounts.
    - Quitting Marlin asks the helper to unmount every mount (`stop_at_quit` in `src-tauri/src/mount_helper.rs`). The helper waits until no file is waiting or uploading, then unmounts, and keeps serving a mount it could not unmount ([Mount helper](../mount-helper.md#the-app-side), "When the user quits").
@@ -102,17 +103,17 @@ Other routes:
 
 **The work.** Each piece of #377 builds part of this record. #377 lists their order and what blocks each one.
 
-| Choice | Built by                                                                                                                         |
-| ------ | -------------------------------------------------------------------------------------------------------------------------------- |
-| 1, 3   | #690 (Google Drive), #693 (SFTP), #696 (SMB)                                                                                     |
-| 2      | #689, with #680 (the helper maps an item to its path) and #701                                                                   |
-| 4, 5   | #687 (Google accounts in the sidebar), #688 (Preferences, for every kind of account), #692 (SFTP), #695 (SMB)                    |
-| 6      | #701                                                                                                                             |
-| 7      | #681 (the provider copy in the core, the helper, and the Drive provider), #682 (Marlin's paste uses it), #683 (Drive thumbnails) |
-| 8      | #678, #679, #682                                                                                                                 |
-| 9      | #677, #686                                                                                                                       |
-| 10     | #684, #685                                                                                                                       |
-| 11     | #691, #694, #698                                                                                                                 |
+| Choice | Built by                                                                                                                                                                             |
+| ------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| 1, 3   | #690 (Google Drive), #693 (SFTP), #696 (SMB)                                                                                                                                         |
+| 2      | #689, with #680 (the helper maps an item to its path) and #701                                                                                                                       |
+| 4, 5   | #687 (Google accounts mount by themselves, and Disconnect), #843 (a Google account row's states and actions), #688 (Preferences, for every kind of account), #692 (SFTP), #695 (SMB) |
+| 6      | #701                                                                                                                                                                                 |
+| 7      | #681 (the provider copy in the core, the helper, and the Drive provider), #682 (Marlin's paste uses it), #683 (Drive thumbnails)                                                     |
+| 8      | #678, #679, #682                                                                                                                                                                     |
+| 9      | #677, #686                                                                                                                                                                           |
+| 10     | #684, #685                                                                                                                                                                           |
+| 11     | #691, #694, #698                                                                                                                                                                     |
 
 **Easier after this.** A new provider gets the whole window by mounting: no new pair in `paste_items_to_location`, no download command, no thumbnail branch ([Location providers](../location-providers.md#adding-a-provider-today)). An editor's save reaches the remote. Marlin and every other app show the same files.
 
@@ -127,8 +128,6 @@ Other routes:
 
 **Not settled here.**
 
-- Which shared items `Shared with me` lists, so that no folder has two places. #701 writes that in a decision record of its own.
-- Whether Marlin also mounts an account again by itself after its mount failed at launch, for example with no network (-1014). Opening the account tries again (choice 2). #687 decides the rest.
 - What a move does when a mount refuses a rename inside it as not supported: a Drive folder moved between My Drive and a shared drive, or a duplicate link file moved under its shown name ([Google Drive mount provider](../mount-gdrive.md#the-three-change-calls)). #678 decides. If it copies, the link-file rule of choice 8 holds there too.
 - How SFTP and SMB addresses map to mount paths. #693 sets that for an SFTP address, its port included. An SMB mount is one saved host with its shares as the top folders ([decision 0006](0006-smb-mounts.md)), and #696 sets how a share and a path map to the names the mount shows. A saved SFTP server and a saved SMB server store no mount name yet (the note from #477 on #377).
 - Whether a move by copy syncs the copy to the disk before it deletes the source (#678). Choice 8 covers a helper crash, not a power loss.

@@ -7818,7 +7818,10 @@ pub async fn add_google_account(login_hint: Option<String>) -> Result<GoogleAcco
 /// Remove a Google account
 #[command]
 pub async fn remove_google_account(email: String) -> Result<(), String> {
-    remove_gdrive_account(&email).await
+    remove_gdrive_account(&email).await?;
+    // An account added again mounts by itself. The mount belonged to the account that just left.
+    crate::mount_helper::forget_mount("gdrive", &email);
+    Ok(())
 }
 
 /// Result of resolving a Google Drive URL

@@ -3,9 +3,9 @@ import { createPortal } from 'react-dom';
 import { ask } from '@tauri-apps/plugin-dialog';
 import { CloudArrowUp, Warning } from 'phosphor-react';
 import { useAppStore } from '@/store/useAppStore';
-import { mountKey, retryOrDiscardUnsent, useMountStore } from '@/store/useMountStore';
+import { commandError, mountKey, retryOrDiscardUnsent, useMountStore } from '@/store/useMountStore';
 import { useToastStore } from '@/store/useToastStore';
-import type { MountCommandError, UnsentFile } from '@/types';
+import type { UnsentFile } from '@/types';
 import { formatBytes } from '@/utils/formatBytes';
 import { parentPath } from '@/utils/pathUtils';
 
@@ -91,7 +91,7 @@ export default function UnsentFiles({
     try {
       await retryOrDiscardUnsent(action, files, file);
     } catch (error) {
-      const { code, message } = error as MountCommandError;
+      const { code, message } = commandError(error);
       const { addToast } = useToastStore.getState();
       if (code === -1015) {
         addToast({
