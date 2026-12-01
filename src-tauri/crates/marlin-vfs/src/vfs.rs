@@ -1308,15 +1308,7 @@ impl Vfs {
                 }
             } else {
                 // Asked before the listing: a new file whose upload lands while the listing is on its way would be in neither.
-                let sends_a_new_file = {
-                    let state = self.state.lock().unwrap();
-                    state.new_files.get(&planned_id).is_some_and(|files| {
-                        files.values().any(|node| {
-                            matches!(state.nodes[node].bytes, Bytes::Spooled(spool_id) if self.sends(&state, spool_id).is_some())
-                        })
-                    })
-                };
-                if sends_a_new_file {
+                if self.holds_a_new_file_that_uploads(&self.state.lock().unwrap(), &planned_id) {
                     return Ok(Copied::NotEligible);
                 }
                 let listing = self.listing(&planned_id).await?;
@@ -1429,7 +1421,7 @@ impl Vfs {
         })
     }
 
-    /// Removes `name` from `parent`. `kind` is what the OS call removes: [`Kind::Folder`] for rmdir, and [`Kind::File`] for unlink, which also removes a link. The wrong kind is [`VfsError::IsAFolder`] or [`VfsError::NotAFolder`]. A new file is found in the folder listing and removed from the spool, with no change call. A folder that holds a new file is [`VfsError::NotEmpty`].
+    /// Removes `name` from `parent`. `kind` is what the OS call removes: [`Kind::Folder`] for rmdir, and [`Kind::File`] for unlink, which also removes a link. The wrong kind is [`VfsError::IsAFolder`] or [`VfsError::NotAFolder`]. A new file is found in the folder listing and removed from the spool, with no change call. A folder that holds a new file whose bytes go to the remote is [`VfsError::NotEmpty`]. New files under names that stay on this computer go with the folder.
     pub async fn remove(&self, parent: NodeId, name: &str, kind: Kind) -> Result<(), VfsError> {
         let _changes = self.lock_changes().await?;
         let parent_item = self.folder_of(parent)?;
@@ -1458,12 +1450,12 @@ impl Vfs {
         self.remove_item(&parent_item, item.id).await
     }
 
-    /// Removes the remote item `id` from the folder `parent`. The caller holds the changes lock. A folder that holds a new file is [`VfsError::NotEmpty`].
+    /// Removes the remote item `id` from the folder `parent`. The caller holds the changes lock. A folder that holds a new file whose bytes go to the remote is [`VfsError::NotEmpty`].
     async fn remove_item(&self, parent: &ItemId, id: ItemId) -> Result<(), VfsError> {
         {
             let mut state = self.state.lock().unwrap();
-            // The remote does not know the new files in a folder, so it would remove the folder and lose them.
-            if state.new_files.contains_key(&id) {
+            // The remote does not know the new files in a folder, so it would remove the folder and lose them. Names that stay on this computer are the exception: they go with the folder (`mark_removed`). Answering "not empty" for them would make macOS remove them and try again, and that retry can stall inside macOS or macFUSE (#845).
+            if self.holds_a_new_file_that_uploads(&state, &id) {
                 return Err(VfsError::NotEmpty);
             }
             // A replace that answered after the remove would find the item gone and make it again. The file is not tried again while the remove can still be running: the call time limit bounds it.
@@ -1499,7 +1491,7 @@ impl Vfs {
         Ok(())
     }
 
-    /// Renames `name` in `parent` to `new_name` in `new_parent`. The names are the names the OS sent, and the provider gets `new_name` unescaped: moving a duplicate shown as `a (2).txt` names the remote item `a (2).txt`. `if_exists` says what to do when `new_name` is taken. A file and a link may replace each other, as `rename(2)` allows. A folder over anything that is not a folder is [`VfsError::NotAFolder`], and anything that is not a folder over a folder is [`VfsError::IsAFolder`]. A rename of an item onto a name that another item in the destination also holds on the remote is [`VfsError::Conflict`]. A new file renamed over a file keeps its own node and bytes and takes that file's id. A new file renamed over a link removes the link first, then takes the name as a new file, because a link has no bytes for it to take. A new file renamed over a file the provider marks read-only is [`VfsError::AccessDenied`], and nothing is spooled for that file. Replacing a folder that holds a new file is [`VfsError::NotEmpty`]. On a provider whose ids are paths, a rename moves every node, new file, and place at or under the old path to the new one. A new file renamed or moved to a name the remote cannot hold there is the error [`Provider::check_new_item`] gives, and one moved into a folder the provider marks read-only, or the provider's answer to [`Provider::ask_may_add`] is no, is [`VfsError::AccessDenied`]. Nothing changes in either case, unless the new file takes a file's place or its new name stays on this computer.
+    /// Renames `name` in `parent` to `new_name` in `new_parent`. The names are the names the OS sent, and the provider gets `new_name` unescaped: moving a duplicate shown as `a (2).txt` names the remote item `a (2).txt`. `if_exists` says what to do when `new_name` is taken. A file and a link may replace each other, as `rename(2)` allows. A folder over anything that is not a folder is [`VfsError::NotAFolder`], and anything that is not a folder over a folder is [`VfsError::IsAFolder`]. A rename of an item onto a name that another item in the destination also holds on the remote is [`VfsError::Conflict`]. A new file renamed over a file keeps its own node and bytes and takes that file's id. A new file renamed over a link removes the link first, then takes the name as a new file, because a link has no bytes for it to take. A new file renamed over a file the provider marks read-only is [`VfsError::AccessDenied`], and nothing is spooled for that file. Replacing a folder that holds a new file whose bytes go to the remote is [`VfsError::NotEmpty`]. New files under names that stay on this computer go with the folder. On a provider whose ids are paths, a rename moves every node, new file, and place at or under the old path to the new one. A new file renamed or moved to a name the remote cannot hold there is the error [`Provider::check_new_item`] gives, and one moved into a folder the provider marks read-only, or the provider's answer to [`Provider::ask_may_add`] is no, is [`VfsError::AccessDenied`]. Nothing changes in either case, unless the new file takes a file's place or its new name stays on this computer.
     pub async fn rename(
         &self,
         parent: NodeId,
@@ -1556,7 +1548,7 @@ impl Vfs {
         };
         // The remote does not know the new files in a folder, so it would replace the folder and lose them.
         if let Some(replace) = &replace {
-            if self.state.lock().unwrap().new_files.contains_key(replace) {
+            if self.holds_a_new_file_that_uploads(&self.state.lock().unwrap(), replace) {
                 return Err(VfsError::NotEmpty);
             }
         }
@@ -2205,8 +2197,38 @@ impl Vfs {
         state.listings.insert(folder.clone(), listing);
     }
 
+    /// Whether `folder` holds a new file whose bytes go to the remote, so removing or replacing the folder there would lose it. A new file under a name that stays on this computer (decision 0005, choice 14) does not count: the remote never holds it.
+    fn holds_a_new_file_that_uploads(&self, state: &State, folder: &ItemId) -> bool {
+        state.new_files.get(folder).is_some_and(|files| {
+            files
+                .values()
+                .any(|&node| self.unsent_spool(state, node).is_some())
+        })
+    }
+
+    /// The item at `id` is gone. Its new files under names that stay on this computer (decision 0005, choice 14) go with it: the remote never held them. On a provider whose ids are paths, so do those in every folder under its path, which are kept by path even after the OS forgets the folder's node. A new file whose bytes go to the remote keeps its place, so its bytes still upload.
+    fn retire_local_new_files(&self, state: &mut State, id: &ItemId) {
+        let local_nodes: Vec<NodeId> = state
+            .new_files
+            .iter()
+            .filter(|(folder, _)| {
+                if self.paths {
+                    under(folder, id).is_some()
+                } else {
+                    *folder == id
+                }
+            })
+            .flat_map(|(_, files)| files.values().copied())
+            .filter(|&node| self.unsent_spool(state, node).is_none())
+            .collect();
+        for node in local_nodes {
+            unname(state, &self.rules, &self.room, node);
+        }
+    }
+
     /// This mount removed `id`, or replaced it by a rename. The node that held it is retired: it keeps the id for its open handles on a provider whose ids stay with their items, and keeps none on a provider whose ids are paths, where the listings at and under `id` are dropped too. Its bytes go nowhere.
     fn mark_removed(&self, state: &mut State, id: ItemId) {
+        self.retire_local_new_files(state, &id);
         if let Some(node) = state.by_item.remove(&id) {
             state.nodes.get_mut(&node).unwrap().identity =
                 Identity::Removed((!self.paths).then(|| id.clone()));
@@ -2221,20 +2243,15 @@ impl Vfs {
         }
     }
 
-    /// On a provider whose ids are paths, this mount is about to give `path` to a node: a folder it made, a file an upload made, or the new path of a rename. The listings at and under it are dropped. A node that still holds the path, or one inside it, was left there by another client's change. A spooled one whose bytes upload becomes a new file beside it, named as a conflict copy, so its unsent bytes still upload and never overwrite what is at the path now (decision 0005, choices 7 and 8). Any other one, clean or under a name that stays on this computer, is retired with no id.
+    /// On a provider whose ids are paths, this mount is about to give `path` to a node: a folder it made, a file an upload made, or the new path of a rename. The listings at and under it are dropped. A node that still holds the path, or one inside it, was left there by another client's change. A spooled one whose bytes upload becomes a new file beside it, named as a conflict copy, so its unsent bytes still upload and never overwrite what is at the path now (decision 0005, choices 7 and 8). Any other one, clean or under a name that stays on this computer, is retired with no id. A new file under a name that stays on this computer, in a folder at or under the path, is retired too.
     fn take_path(&self, state: &mut State, path: &ItemId) {
         if !self.paths {
             return;
         }
         forget_paths(state, path);
+        self.retire_local_new_files(state, path);
         for (id, node) in held_under(state, path) {
-            let spooled = match state.nodes[&node].bytes {
-                Bytes::Spooled(spool_id) => self
-                    .sends(state, spool_id)
-                    .map(|(_, place)| (spool_id, place)),
-                _ => None,
-            };
-            let Some((spool_id, place)) = spooled else {
+            let Some((spool_id, place)) = self.unsent_spool(state, node) else {
                 self.mark_removed(state, id);
                 continue;
             };

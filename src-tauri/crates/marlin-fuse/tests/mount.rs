@@ -211,16 +211,19 @@ async fn remote_files(provider: &MemoryProvider) -> BTreeMap<String, Option<Vec<
 }
 
 /// Runs `sh -c script`. A failure shows the script's stderr.
+///
+/// A script that runs over three minutes fails its test, with the script in the message, and its shell is killed. A file call that the OS never finishes then shows as a failed test instead of a run that never ends, and the test's `Mount` still tries its unmount as it drops. The limit is longer than `osascript`'s own two minutes, so a Finder call that never answers fails with its own message.
 async fn sh(script: &str) {
-    let script = script.to_owned();
-    let output = tokio::task::spawn_blocking(move || {
-        std::process::Command::new("sh")
+    let output = tokio::time::timeout(
+        Duration::from_secs(180),
+        tokio::process::Command::new("sh")
             .arg("-c")
             .arg(script)
-            .output()
-            .unwrap()
-    })
+            .kill_on_drop(true)
+            .output(),
+    )
     .await
+    .unwrap_or_else(|_| panic!("the script ran over three minutes: {script}"))
     .unwrap();
     assert!(
         output.status.success(),

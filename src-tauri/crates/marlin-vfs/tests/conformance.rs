@@ -2285,6 +2285,155 @@ async fn removing_a_folder_that_holds_a_new_file_is_not_empty() {
 }
 
 #[tokio::test]
+async fn a_folder_that_holds_only_names_that_stay_local_is_removed_with_them() {
+    let (provider, vfs, dir) = spooled_mount(Options::default(), 1024 * 1024, finder_files);
+    provider.add_folder(&provider.root(), "docs");
+    let docs = vfs.lookup(Vfs::ROOT, "docs").await.unwrap();
+    let (notes, notes_handle) = vfs
+        .create(docs.node, "._a.txt", Access::Write)
+        .await
+        .unwrap();
+    vfs.release(notes_handle);
+    vfs.forget(notes.node, 1);
+    let (store, store_handle) = vfs
+        .create(docs.node, ".DS_Store", Access::Write)
+        .await
+        .unwrap();
+    vfs.release(store_handle);
+    vfs.forget(store.node, 1);
+    vfs.remove(Vfs::ROOT, "docs", Kind::Folder).await.unwrap();
+    let names: Vec<String> = root_items(&provider)
+        .await
+        .into_iter()
+        .map(|item| item.name)
+        .collect();
+    assert!(names.is_empty());
+    assert_eq!(vfs.lookup(Vfs::ROOT, "docs").await, Err(VfsError::NotFound));
+    assert_eq!(spool_files(&dir), 0);
+}
+
+#[tokio::test]
+async fn a_folder_that_holds_a_local_name_and_a_new_file_is_not_empty() {
+    let (provider, vfs, _dir) = spooled_mount(Options::default(), 1024 * 1024, finder_files);
+    provider.add_folder(&provider.root(), "docs");
+    let docs = vfs.lookup(Vfs::ROOT, "docs").await.unwrap();
+    let (notes, notes_handle) = vfs
+        .create(docs.node, "._a.txt", Access::Write)
+        .await
+        .unwrap();
+    vfs.release(notes_handle);
+    vfs.forget(notes.node, 1);
+    let (text, text_handle) = vfs.create(docs.node, "a.txt", Access::Write).await.unwrap();
+    vfs.release(text_handle);
+    vfs.forget(text.node, 1);
+    let calls = provider.calls();
+    assert_eq!(
+        vfs.remove(Vfs::ROOT, "docs", Kind::Folder).await,
+        Err(VfsError::NotEmpty)
+    );
+    assert_eq!(provider.calls(), calls);
+    vfs.lookup(docs.node, "._a.txt").await.unwrap();
+    vfs.lookup(docs.node, "a.txt").await.unwrap();
+}
+
+#[tokio::test]
+async fn a_folder_that_holds_a_local_name_and_a_remote_item_is_not_empty() {
+    let (provider, vfs, _dir) = spooled_mount(Options::default(), 1024 * 1024, finder_files);
+    let docs_id = provider.add_folder(&provider.root(), "docs");
+    provider.add_file(&docs_id, "b.txt", b"b");
+    let docs = vfs.lookup(Vfs::ROOT, "docs").await.unwrap();
+    let (notes, notes_handle) = vfs
+        .create(docs.node, "._a.txt", Access::Write)
+        .await
+        .unwrap();
+    vfs.release(notes_handle);
+    vfs.forget(notes.node, 1);
+    let calls = provider.calls();
+    assert_eq!(
+        vfs.remove(Vfs::ROOT, "docs", Kind::Folder).await,
+        Err(VfsError::NotEmpty)
+    );
+    assert!(provider.calls() > calls);
+    vfs.lookup(docs.node, "._a.txt").await.unwrap();
+}
+
+#[tokio::test]
+async fn a_folder_that_holds_a_finder_name_is_not_empty_where_no_name_stays_local() {
+    let (provider, vfs, _dir) = spooled_mount(Options::default(), 1024 * 1024, never_local);
+    provider.add_folder(&provider.root(), "docs");
+    let docs = vfs.lookup(Vfs::ROOT, "docs").await.unwrap();
+    let (notes, notes_handle) = vfs
+        .create(docs.node, "._a.txt", Access::Write)
+        .await
+        .unwrap();
+    vfs.release(notes_handle);
+    vfs.forget(notes.node, 1);
+    let calls = provider.calls();
+    assert_eq!(
+        vfs.remove(Vfs::ROOT, "docs", Kind::Folder).await,
+        Err(VfsError::NotEmpty)
+    );
+    assert_eq!(provider.calls(), calls);
+}
+
+#[tokio::test]
+async fn replacing_a_folder_that_holds_only_names_that_stay_local_takes_them_with_it() {
+    let (provider, vfs, dir) = spooled_mount(Options::default(), 1024 * 1024, finder_files);
+    provider.add_folder(&provider.root(), "old");
+    let moved = provider.add_folder(&provider.root(), "new");
+    let old = vfs.lookup(Vfs::ROOT, "old").await.unwrap();
+    let (notes, notes_handle) = vfs
+        .create(old.node, "._a.txt", Access::Write)
+        .await
+        .unwrap();
+    vfs.release(notes_handle);
+    vfs.forget(notes.node, 1);
+    vfs.rename(Vfs::ROOT, "new", Vfs::ROOT, "old", IfExists::Replace)
+        .await
+        .unwrap();
+    let root = root_items(&provider).await;
+    assert_eq!(root.len(), 1);
+    assert_eq!(root[0].name, "old");
+    assert_eq!(root[0].id, moved);
+    assert_eq!(spool_files(&dir), 0);
+}
+
+#[tokio::test]
+async fn replacing_a_folder_that_holds_a_local_name_and_a_new_file_is_not_empty() {
+    let (provider, vfs, dir) = spooled_mount(Options::default(), 1024 * 1024, finder_files);
+    provider.add_folder(&provider.root(), "old");
+    provider.add_folder(&provider.root(), "new");
+    let old = vfs.lookup(Vfs::ROOT, "old").await.unwrap();
+    let (notes, notes_handle) = vfs
+        .create(old.node, "._a.txt", Access::Write)
+        .await
+        .unwrap();
+    vfs.release(notes_handle);
+    vfs.forget(notes.node, 1);
+    let (text, text_handle) = vfs.create(old.node, "a.txt", Access::Write).await.unwrap();
+    vfs.release(text_handle);
+    vfs.forget(text.node, 1);
+    let calls = provider.calls();
+    let spool = spool_files(&dir);
+    assert_eq!(
+        vfs.rename(Vfs::ROOT, "new", Vfs::ROOT, "old", IfExists::Replace)
+            .await,
+        Err(VfsError::NotEmpty)
+    );
+    assert_eq!(provider.calls(), calls);
+    assert_eq!(spool_files(&dir), spool);
+    let mut names: Vec<String> = root_items(&provider)
+        .await
+        .into_iter()
+        .map(|item| item.name)
+        .collect();
+    names.sort();
+    assert_eq!(names, vec!["new".to_string(), "old".to_string()]);
+    vfs.lookup(old.node, "._a.txt").await.unwrap();
+    vfs.lookup(old.node, "a.txt").await.unwrap();
+}
+
+#[tokio::test]
 async fn create_and_write_report_a_taken_name_a_missing_spool_and_a_read_handle() {
     let (provider, vfs, _dir) = spooled_mount(Options::default(), 1024 * 1024, never_local);
     provider.add_file(&provider.root(), "a.txt", b"hello");
@@ -5692,6 +5841,59 @@ async fn a_spooled_file_that_stays_local_is_retired_when_another_item_takes_its_
     assert_eq!(items.len(), 1);
     assert_eq!(items[0].attributes.kind, Kind::Folder);
     assert_eq!(provider.uploads(), 0);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_folder_made_at_a_freed_path_shows_none_of_the_local_names_the_old_one_held() {
+    let (provider, vfs, dir) = spooled_path_mount(Options::default(), 1024, finder_files);
+    provider.add_folder(&provider.root(), "docs");
+    let docs = vfs.lookup(Vfs::ROOT, "docs").await.unwrap();
+    let (store, store_handle) = vfs
+        .create(docs.node, ".DS_Store", Access::Write)
+        .await
+        .unwrap();
+    vfs.release(store_handle);
+    vfs.forget(store.node, 1);
+    let (text, text_handle) = vfs.create(docs.node, "a.txt", Access::Write).await.unwrap();
+    vfs.write(text_handle, 0, b"mine").await.unwrap();
+    vfs.release(text_handle);
+    vfs.forget(text.node, 1);
+    // The OS forgets the folder, so no node holds its path when another client removes it.
+    vfs.forget(docs.node, 1);
+    provider.remote_remove(&path("/docs"));
+    vfs.refresh();
+    let made = vfs.create_folder(Vfs::ROOT, "docs").await.unwrap();
+    assert_eq!(
+        vfs.lookup(made.node, ".DS_Store").await,
+        Err(VfsError::NotFound)
+    );
+    assert_eq!(spool_files(&dir), 1);
+    assert_eq!(
+        vfs.lookup(made.node, "a.txt").await.unwrap().node,
+        text.node
+    );
+    let _uploads = start_uploads(&vfs);
+    advance(settle()).await;
+    yield_until("a.txt did not upload", || spool_files(&dir) == 0).await;
+    assert_eq!(provider.contents(&path("/docs/a.txt")), b"mine");
+}
+
+#[tokio::test]
+async fn removing_a_folder_takes_the_local_names_of_a_folder_under_it_another_client_removed() {
+    let (provider, vfs, dir) = spooled_path_mount(Options::default(), 1024, finder_files);
+    provider.add_folder(&provider.root(), "docs");
+    provider.add_folder(&path("/docs"), "sub");
+    let docs = vfs.lookup(Vfs::ROOT, "docs").await.unwrap();
+    let sub = vfs.lookup(docs.node, "sub").await.unwrap();
+    let (store, store_handle) = vfs
+        .create(sub.node, ".DS_Store", Access::Write)
+        .await
+        .unwrap();
+    vfs.release(store_handle);
+    vfs.forget(store.node, 1);
+    provider.remote_remove(&path("/docs/sub"));
+    vfs.remove(Vfs::ROOT, "docs", Kind::Folder).await.unwrap();
+    assert_eq!(spool_files(&dir), 0);
 }
 
 #[tokio::test]
