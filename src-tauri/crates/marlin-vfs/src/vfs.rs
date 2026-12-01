@@ -180,13 +180,16 @@ impl Asked {
     }
 }
 
-/// A folder, and a remote name in it.
+/// Where the mount shows an item or a new file: a folder, and a name in it.
 #[derive(Clone, PartialEq)]
 struct Place {
     folder: ItemId,
 
     /// `unescape` of the name the mount shows, so a duplicate shown as `a (2).txt` is `a (2).txt` here.
     name: String,
+
+    /// The item's remote name when the mount showed it under `name`: `a.txt` for that duplicate. The item keeps `name` only while its remote name is still this (decision 0017). `None` for a new file, whose `name` is its remote name, and for a place read back from a spool record.
+    remote: Option<String>,
 }
 
 /// What a node is.
@@ -311,8 +314,8 @@ enum Opened {
 
 /// What holds one name in a folder, as the mount shows it.
 enum Holder {
-    /// An item in the provider's listing, with its shown name.
-    Item(Item),
+    /// An item in the provider's listing, with its remote name, and its shown name.
+    Item { item: Item, name: String },
 
     /// A file that is only in the spool, and its shown name (`escape` of its remote name).
     New { node: NodeId, name: String },
@@ -321,14 +324,13 @@ enum Holder {
 impl Holder {
     fn name(&self) -> &str {
         match self {
-            Holder::Item(item) => &item.name,
-            Holder::New { name, .. } => name,
+            Holder::Item { name, .. } | Holder::New { name, .. } => name,
         }
     }
 
     fn kind(&self) -> Kind {
         match self {
-            Holder::Item(item) => item.attributes.kind,
+            Holder::Item { item, .. } => item.attributes.kind,
             Holder::New { .. } => Kind::File,
         }
     }
@@ -353,12 +355,13 @@ struct Listing {
 }
 
 impl Listing {
-    /// A listing of `remote`, with the names the mount shows and the index that finds them.
+    /// A listing of `remote`, with the names the mount shows and the index that finds them. `last_shown` is [`last_shown`] of the folder.
     fn new(
         asked: Asked,
         remote: Arc<Vec<Item>>,
         rules: &NameRules,
         provider: &dyn Provider,
+        last_shown: &HashMap<ItemId, String>,
     ) -> Self {
         let endings = remote
             .iter()
@@ -369,7 +372,7 @@ impl Listing {
             })
             .collect();
         let mut shown = remote.to_vec();
-        unique_names(&mut shown, rules, &[], &endings);
+        unique_names(&mut shown, rules, &[], &endings, last_shown);
         let index = shown
             .iter()
             .enumerate()
@@ -1148,7 +1151,7 @@ impl Vfs {
                     return Err(VfsError::NotAFolder);
                 }
                 match holder {
-                    Holder::Item(item) => found = (item.id, item.attributes.kind),
+                    Holder::Item { item, .. } => found = (item.id, item.attributes.kind),
                     Holder::New { .. } => return Ok(None),
                 }
             }
@@ -1341,7 +1344,7 @@ impl Vfs {
             .await?;
         let mut state = self.state.lock().unwrap();
         let node = node_for(&mut state, created.id);
-        set_place(&mut state, node, &parent_item, remote_name);
+        set_place(&mut state, node, &parent_item, remote_name, created.name);
         let found_node = state.nodes.get_mut(&node).unwrap();
         found_node.lookups += 1;
         let attributes = remember(&mut found_node.attributes, asked, created.attributes);
@@ -1378,7 +1381,7 @@ impl Vfs {
                 );
                 return Ok(());
             }
-            Holder::Item(item) => item,
+            Holder::Item { item, .. } => item,
         };
         self.remove_item(&parent_item, item.id).await
     }
@@ -1417,7 +1420,7 @@ impl Vfs {
         };
         self.call(self.provider.remove(&id, parent)).await?;
         let mut state = unsettled.confirmed();
-        self.change_listing(&mut state, parent, |remote| {
+        self.change_listing(&mut state, parent, None, |remote| {
             remote.retain(|listed| listed.id != id)
         });
         self.mark_removed(&mut state, id);
@@ -1450,7 +1453,9 @@ impl Vfs {
         // A holder that is the source itself, as in a case-only rename under a key that folds case, is no target.
         let target = target.filter(|target| match (&source, target) {
             (Holder::New { node: left, .. }, Holder::New { node: right, .. }) => left != right,
-            (Holder::Item(left), Holder::Item(right)) => left.id != right.id,
+            (Holder::Item { item: left, .. }, Holder::Item { item: right, .. }) => {
+                left.id != right.id
+            }
             _ => true,
         });
         if let Some(target) = &target {
@@ -1470,11 +1475,11 @@ impl Vfs {
                     .rename_new(node, new_parent, &to, new_name, target, destination.asked)
                     .await;
             }
-            Holder::Item(item) => item,
+            Holder::Item { item, .. } => item,
         };
         let remote_name = unescape(new_name, &self.rules);
         let replace = match &target {
-            Some(Holder::Item(item)) => Some(item.id.clone()),
+            Some(Holder::Item { item, .. }) => Some(item.id.clone()),
             _ => None,
         };
         // The remote does not know the new files in a folder, so it would replace the folder and lose them.
@@ -1483,7 +1488,7 @@ impl Vfs {
                 return Err(VfsError::NotEmpty);
             }
         }
-        // Google Drive can hold one name twice in a folder, and `unique_names` gives the name to the one with the lower ID. With another holder left, the moved item would get `new_name` only by the luck of its ID.
+        // Google Drive can hold one name twice in a folder. With another holder left, the moved item keeps `new_name` only while the OS holds it or the core holds the folder's listing: after that, `unique_names` gives the name to the one with the lower ID.
         let new_key = (self.rules.key)(new_name);
         let held_by_another = destination.remote.iter().any(|item| {
             item.id != source.id
@@ -1516,20 +1521,10 @@ impl Vfs {
             answered: Instant::now(),
         };
         let mut state = unsettled.confirmed();
-        if from != to {
-            self.change_listing(&mut state, &from, |remote| {
-                remote.retain(|item| item.id != source.id)
-            });
-        }
-        self.change_listing(&mut state, &to, |remote| {
-            remote.retain(|item| {
-                item.id != source.id && item.id != moved.id && replace.as_ref() != Some(&item.id)
-            });
-            remote.push(moved.clone());
-        });
+        // The moved node's place is the name the OS holds it under, and the listings rebuilt below keep that name, so the place changes first.
         // The replaced item goes first: a provider whose ids are paths gives the moved item the replaced item's path.
         match target {
-            Some(Holder::Item(item)) => self.mark_removed(&mut state, item.id),
+            Some(Holder::Item { item, .. }) => self.mark_removed(&mut state, item.id),
             Some(Holder::New { node, .. }) => unname(&mut state, &self.rules, &self.room, node),
             None => {}
         }
@@ -1537,9 +1532,9 @@ impl Vfs {
             self.move_paths(&mut state, &source.id, &moved.id);
         }
         if let Some(node) = state.by_item.get(&moved.id).copied() {
-            set_place(&mut state, node, &to, remote_name);
+            set_place(&mut state, node, &to, remote_name, moved.name.clone());
             let found = state.nodes.get_mut(&node).unwrap();
-            remember(&mut found.attributes, asked, moved.attributes);
+            remember(&mut found.attributes, asked, moved.attributes.clone());
             // The new name can move the file into or out of the names that stay local, so the uploader looks at it again. It is also a reason to send a refused file again.
             if let Bytes::Spooled(spool_id) = found.bytes {
                 upload::try_again(
@@ -1550,6 +1545,18 @@ impl Vfs {
                 );
             }
         }
+        if from != to {
+            self.change_listing(&mut state, &from, None, |remote| {
+                remote.retain(|item| item.id != source.id)
+            });
+        }
+        // The moved item takes the name it was given, not the one the old listing showed it under, also when no node holds it.
+        self.change_listing(&mut state, &to, Some(&source.id), |remote| {
+            remote.retain(|item| {
+                item.id != source.id && item.id != moved.id && replace.as_ref() != Some(&item.id)
+            });
+            remote.push(moved.clone());
+        });
         Ok(())
     }
 
@@ -1605,7 +1612,7 @@ impl Vfs {
             answered: Instant::now(),
         };
         let mut state = unsettled.confirmed();
-        self.change_listing(&mut state, folder, |remote| {
+        self.change_listing(&mut state, folder, None, |remote| {
             remote.retain(|item| item.id != created.id);
             remote.push(created.clone());
         });
@@ -1659,7 +1666,24 @@ impl Vfs {
             generation,
             answered: Instant::now(),
         };
-        let listing = Listing::new(asked, Arc::new(remote), &self.rules, self.provider.as_ref());
+        // Only the names the items keep are read under the lock: building the listing of a big folder takes a while. The held listing gives the names the OS saw, new files laid over it included.
+        let last_shown = {
+            let state = self.state.lock().unwrap();
+            let before = state
+                .listings
+                .get(folder)
+                .map_or_else(HashMap::new, |held| {
+                    shown_names(held, &shown_items(&state, &self.rules, folder, held))
+                });
+            last_shown(&state, &self.rules, folder, &remote, &before)
+        };
+        let listing = Listing::new(
+            asked,
+            Arc::new(remote),
+            &self.rules,
+            self.provider.as_ref(),
+            &last_shown,
+        );
         let mut state = self.state.lock().unwrap();
         let later = state
             .listings
@@ -2015,7 +2039,7 @@ impl Vfs {
         asked: Asked,
     ) -> Result<(), VfsError> {
         // A new file renamed over an item takes that item's id and place, which the remote already holds. Any other rename gives the new file a place of its own.
-        if !matches!(target, Some(Holder::Item(_))) {
+        if !matches!(target, Some(Holder::Item { .. })) {
             self.check_new_file(new_parent, to, new_name).await?;
         }
         let mut state = self.state.lock().unwrap();
@@ -2024,7 +2048,7 @@ impl Vfs {
             unreachable!("a new file has a spool file");
         };
         match target {
-            Some(Holder::Item(item)) => {
+            Some(Holder::Item { item, name }) => {
                 // The latest answer the core holds about the item: its node's own, or the listing's when that is newer. The new file goes on from those facts (choice 9: the revision the core holds at the rename). The same answer decides a read-only refusal.
                 let target_node = node_for(&mut state, item.id.clone());
                 let held = &mut state.nodes.get_mut(&target_node).unwrap().attributes;
@@ -2041,7 +2065,8 @@ impl Vfs {
                     id: item.id.clone(),
                     place: Some(Place {
                         folder: to.clone(),
-                        name: unescape(&item.name, &self.rules),
+                        name: unescape(&name, &self.rules),
+                        remote: Some(item.name.clone()),
                     }),
                 };
                 state.by_item.insert(item.id, node);
@@ -2068,23 +2093,32 @@ impl Vfs {
         Ok(())
     }
 
-    /// Edits the cached listing of `folder`, if one is held, so this mount's own change shows without asking the provider.
+    /// Edits the cached listing of `folder`, if one is held, so this mount's own change shows without asking the provider. Every item keeps the name the OS saw it under, new files laid over the listing included, except `renamed`, which this change gave a new name.
     fn change_listing(
         &self,
         state: &mut State,
         folder: &ItemId,
+        renamed: Option<&ItemId>,
         edit: impl FnOnce(&mut Vec<Item>),
     ) {
-        let Some(listing) = state.listings.get_mut(folder) else {
+        let Some(listing) = state.listings.remove(folder) else {
             return;
         };
-        edit(Arc::make_mut(&mut listing.remote));
-        *listing = Listing::new(
+        let mut before = shown_names(&listing, &shown_items(state, &self.rules, folder, &listing));
+        if let Some(renamed) = renamed {
+            before.remove(renamed);
+        }
+        let mut remote = listing.remote;
+        edit(Arc::make_mut(&mut remote));
+        let last_shown = last_shown(state, &self.rules, folder, &remote, &before);
+        let listing = Listing::new(
             listing.asked,
-            Arc::clone(&listing.remote),
+            remote,
             &self.rules,
             self.provider.as_ref(),
+            &last_shown,
         );
+        state.listings.insert(folder.clone(), listing);
     }
 
     /// This mount removed `id`, or replaced it by a rename. The node that held it is retired: it keeps the id for its open handles on a provider whose ids stay with their items, and keeps none on a provider whose ids are paths, where the listings at and under `id` are dropped too. Its bytes go nowhere.
@@ -2333,6 +2367,47 @@ fn new_file_name(state: &State, rules: &NameRules, node: NodeId) -> String {
     escape(&place.name, rules)
 }
 
+/// Each item of `listing` by id: its remote name, and its name in `shown`, which is `listing.remote` in the same order under the names the mount shows.
+fn shown_names(listing: &Listing, shown: &[Item]) -> HashMap<ItemId, (String, String)> {
+    listing
+        .remote
+        .iter()
+        .zip(shown)
+        .map(|(remote, shown)| (remote.id.clone(), (remote.name.clone(), shown.name.clone())))
+        .collect()
+}
+
+/// The names, as the OS shows them, that the items of `remote` keep in `folder` (decision 0017). An item keeps the name `before` holds for it, from [`shown_names`] of the listing of `folder` the core holds: a program may have read that listing and act on its names one after another. Over that, an item whose node lives with its place in `folder` keeps the name the node records, which the OS may hold after the listing is gone. Each keeps a name only while the item's remote name is the one it was shown for: an item renamed since, by this mount or another client, takes a name afresh. It is read each time, because a lookup or a forget changes it while a listing stays cached.
+fn last_shown(
+    state: &State,
+    rules: &NameRules,
+    folder: &ItemId,
+    remote: &[Item],
+    before: &HashMap<ItemId, (String, String)>,
+) -> HashMap<ItemId, String> {
+    let mut names = HashMap::new();
+    for item in remote {
+        if let Some((remote_name, shown)) = before.get(&item.id) {
+            if *remote_name == item.name {
+                names.insert(item.id.clone(), shown.clone());
+            }
+        }
+        let Some(node) = state.by_item.get(&item.id) else {
+            continue;
+        };
+        let Identity::Item {
+            place: Some(place), ..
+        } = &state.nodes[node].identity
+        else {
+            continue;
+        };
+        if place.folder == *folder && place.remote.as_ref() == Some(&item.name) {
+            names.insert(item.id.clone(), escape(&place.name, rules));
+        }
+    }
+    names
+}
+
 /// The remote items of `folder` as the mount shows them when a new file holds a name one of them shows under: the new file keeps the name, and the remote item gets a suffix. `None` when no name collides, so `listing.shown` stands.
 fn renamed_items(
     state: &State,
@@ -2356,7 +2431,14 @@ fn renamed_items(
         .collect();
     let names: Vec<&str> = names.iter().map(String::as_str).collect();
     let mut remote = listing.remote.to_vec();
-    unique_names(&mut remote, rules, &names, &listing.endings);
+    // Only nodes hold names here. A new file never takes a name the OS was shown, so the names `listing.shown` gives the items it covers were never shown.
+    unique_names(
+        &mut remote,
+        rules,
+        &names,
+        &listing.endings,
+        &last_shown(state, rules, folder, &listing.remote, &HashMap::new()),
+    );
     Some(remote)
 }
 
@@ -2389,16 +2471,22 @@ fn resolve(
             name: new_file_name(state, rules, *node),
         });
     }
-    let item = match renamed_items(state, rules, folder, listing) {
+    // `shown`, and the items `renamed_items` gives, are `listing.remote` in the same order under the names the mount shows.
+    let found = match renamed_items(state, rules, folder, listing) {
         None => listing
             .index
             .get(&wanted)
-            .map(|at| listing.shown[*at].clone()),
+            .map(|at| (*at, listing.shown[*at].name.clone())),
         Some(items) => items
             .into_iter()
-            .find(|item| (rules.key)(&item.name) == wanted),
+            .enumerate()
+            .find(|(_, item)| (rules.key)(&item.name) == wanted)
+            .map(|(at, item)| (at, item.name)),
     };
-    item.map(Holder::Item)
+    found.map(|(at, name)| Holder::Item {
+        item: listing.remote[at].clone(),
+        name,
+    })
 }
 
 /// The frozen listing of `folder`, with one handle reference added to each entry node.
@@ -2418,7 +2506,15 @@ fn folder_entries(
             .collect()
     });
     let mut entries = Vec::with_capacity(items.len() + new_files.len());
-    let holders = items.iter().cloned().map(Holder::Item).chain(new_files);
+    // `items` is `listing.remote` in the same order, under the names the mount shows.
+    let holders = items
+        .iter()
+        .zip(listing.remote.iter())
+        .map(|(shown, item)| Holder::Item {
+            item: item.clone(),
+            name: shown.name.clone(),
+        })
+        .chain(new_files);
     for holder in holders {
         let entry = entry_for(state, rules, folder, listing, holder);
         state.nodes.get_mut(&entry.node).unwrap().handles += 1;
@@ -2441,29 +2537,30 @@ fn entry_for(
             name,
             attributes: spool_attributes(state, node).unwrap(),
         },
-        Holder::Item(item) => {
+        Holder::Item { item, name } => {
             let node = node_for(state, item.id);
-            set_place(state, node, folder, unescape(&item.name, rules));
+            set_place(state, node, folder, unescape(&name, rules), item.name);
             let found = state.nodes.get_mut(&node).unwrap();
             let held = remember(&mut found.attributes, listing.asked, item.attributes);
             Entry {
                 node,
-                name: item.name,
+                name,
                 attributes: spool_attributes(state, node).unwrap_or(held),
             }
         }
     }
 }
 
-/// Notes where the mount shows an item. A spooled item's record holds the place, so a new place is saved there too.
-fn set_place(state: &mut State, node: NodeId, folder: &ItemId, remote_name: String) {
+/// Notes where the mount shows an item: `name` is `unescape` of its shown name, and `remote` its remote name. A spooled item's record holds the place, so a new place is saved there too.
+fn set_place(state: &mut State, node: NodeId, folder: &ItemId, name: String, remote: String) {
     let found = state.nodes.get_mut(&node).unwrap();
     let Identity::Item { place, .. } = &mut found.identity else {
         return;
     };
     let new = Place {
         folder: folder.clone(),
-        name: remote_name,
+        name,
+        remote: Some(remote),
     };
     if place.as_ref() == Some(&new) {
         return;
@@ -2543,6 +2640,7 @@ fn list(state: &mut State, rules: &NameRules, node: NodeId, folder: &ItemId, nam
     state.nodes.get_mut(&node).unwrap().identity = Identity::New(Place {
         folder: folder.clone(),
         name: remote_name,
+        remote: None,
     });
     state
         .new_files
@@ -2551,7 +2649,7 @@ fn list(state: &mut State, rules: &NameRules, node: NodeId, folder: &ItemId, nam
         .insert(key, node);
 }
 
-/// Takes a new file out of its folder's new files.
+/// Takes a new file out of its folder's new files. When a remote item in the cached listing shows under the file's name, the listing is dropped too (decision 0017, item 6).
 fn unlist(state: &mut State, rules: &NameRules, node: NodeId) {
     let Identity::New(place) = &state.nodes[&node].identity else {
         return;
@@ -2562,6 +2660,14 @@ fn unlist(state: &mut State, rules: &NameRules, node: NodeId) {
     held.remove(&key);
     if held.is_empty() {
         state.new_files.remove(&folder);
+    }
+    // A remote item may show under a mark because this file held its name, and the OS may hold it by that mark. The cached listing would show it under the name again, so it goes: the next one is built from the names the OS holds.
+    if state
+        .listings
+        .get(&folder)
+        .is_some_and(|listing| listing.index.contains_key(&key))
+    {
+        state.listings.remove(&folder);
     }
 }
 

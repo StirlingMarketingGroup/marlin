@@ -130,26 +130,43 @@ pub(crate) fn split_extension(name: &str) -> (&str, &str) {
     }
 }
 
-/// Rewrites `item.name` so one folder can be shown on this OS. `held` are names, as the OS shows them, that other entries in the folder hold: an item with one of them gets a suffix. `endings` are, by item id, the ending [`crate::Provider::name_ending`] gave for that item: a suffix goes before that ending instead of before the extension. The result depends only on the set of ids and names, on `held`, and on `endings`. Nothing is stored, so adding or removing a duplicate can change another item's suffix.
+/// Rewrites `item.name` so one folder can be shown on this OS. `new_files` are names, as the OS shows them, that new files in the folder hold: an item with one of them gets a suffix. `endings` are, by item id, the ending [`crate::Provider::name_ending`] gave for that item: a suffix goes before that ending instead of before the extension. `last_shown` is, by item id, a name the item keeps, as the OS shows it, when the name is free: the name a listing the core still holds, or the OS, may name it by, which the caller gives only while the item's remote name is the one that name was shown for. The other items keep a name that occurs once and is still free, and the rest take the first free mark in `ItemId` order. So a held mark moves only when a new file takes it.
 pub fn unique_names(
     items: &mut [Item],
     rules: &NameRules,
-    held: &[&str],
+    new_files: &[&str],
     endings: &HashMap<ItemId, String>,
+    last_shown: &HashMap<ItemId, String>,
 ) {
     for item in items.iter_mut() {
         item.name = escape(&item.name, rules);
     }
-    let mut counts: HashMap<String, usize> = HashMap::new();
-    for item in items.iter() {
-        *counts.entry((rules.key)(&item.name)).or_default() += 1;
+    let mut taken: HashSet<String> = new_files.iter().map(|name| (rules.key)(name)).collect();
+    let mut done = vec![false; items.len()];
+    let mut with_shown: Vec<usize> = (0..items.len())
+        .filter(|&index| last_shown.contains_key(&items[index].id))
+        .collect();
+    with_shown.sort_by(|&left, &right| items[left].id.cmp(&items[right].id));
+    for index in with_shown {
+        let shown = &last_shown[&items[index].id];
+        if taken.insert((rules.key)(shown)) {
+            items[index].name = shown.clone();
+            done[index] = true;
+        }
     }
-    let held: HashSet<String> = held.iter().map(|name| (rules.key)(name)).collect();
-    let mut taken = held.clone();
+    let mut counts: HashMap<String, usize> = HashMap::new();
+    for (index, item) in items.iter().enumerate() {
+        if !done[index] {
+            *counts.entry((rules.key)(&item.name)).or_default() += 1;
+        }
+    }
     let mut pending = Vec::new();
     for (index, item) in items.iter().enumerate() {
+        if done[index] {
+            continue;
+        }
         let key = (rules.key)(&item.name);
-        if counts[&key] == 1 && !held.contains(&key) {
+        if counts[&key] == 1 && !taken.contains(&key) {
             taken.insert(key);
         } else {
             pending.push(index);
@@ -220,7 +237,7 @@ mod tests {
 
     fn mapped(pairs: &[(&str, &str)], rules: &NameRules) -> Vec<(String, String)> {
         let mut items = sample(pairs);
-        unique_names(&mut items, rules, &[], &HashMap::new());
+        unique_names(&mut items, rules, &[], &HashMap::new(), &HashMap::new());
         let mut names: Vec<_> = items
             .into_iter()
             .map(|item| (item.id.0, item.name))
@@ -375,7 +392,13 @@ mod tests {
             ("item-2", "b.txt"),
             ("item-3", "b.txt"),
         ]);
-        unique_names(&mut items, &POSIX, &["a.txt", "b (2).txt"], &HashMap::new());
+        unique_names(
+            &mut items,
+            &POSIX,
+            &["a.txt", "b (2).txt"],
+            &HashMap::new(),
+            &HashMap::new(),
+        );
         let mut names: Vec<_> = items
             .into_iter()
             .map(|item| (item.id.0, item.name))
@@ -400,7 +423,7 @@ mod tests {
                 .iter()
                 .map(|id| (ItemId((*id).to_string()), ".document.html".to_string()))
                 .collect();
-            unique_names(&mut items, &POSIX, &[], &endings);
+            unique_names(&mut items, &POSIX, &[], &endings, &HashMap::new());
             let mut names: Vec<_> = items
                 .into_iter()
                 .map(|item| (item.id.0, item.name))
@@ -443,6 +466,57 @@ mod tests {
                 &["x", "y"],
             ),
             expect(&[("x", ".document.html"), ("y", " (2).document.html")])
+        );
+    }
+
+    #[test]
+    fn an_item_keeps_the_name_it_was_last_shown_under() {
+        let shown = |pairs: &[(&str, &str)], last: &[(&str, &str)], new_files: &[&str]| {
+            let mut items = sample(pairs);
+            let last_shown = last
+                .iter()
+                .map(|(id, name)| (ItemId((*id).to_string()), (*name).to_string()))
+                .collect();
+            unique_names(&mut items, &POSIX, new_files, &HashMap::new(), &last_shown);
+            let mut names: Vec<_> = items
+                .into_iter()
+                .map(|item| (item.id.0, item.name))
+                .collect();
+            names.sort();
+            names
+        };
+        // Two of three duplicates, after the first left.
+        assert_eq!(
+            shown(
+                &[("b", "a.txt"), ("c", "a.txt")],
+                &[("b", "a (2).txt"), ("c", "a (3).txt")],
+                &[],
+            ),
+            expect(&[("b", "a (2).txt"), ("c", "a (3).txt")])
+        );
+        // The last one left keeps its mark.
+        assert_eq!(
+            shown(&[("b", "a.txt")], &[("b", "a (2).txt")], &[]),
+            expect(&[("b", "a (2).txt")])
+        );
+        // An item whose own name is a held mark takes a mark of its own.
+        assert_eq!(
+            shown(
+                &[("b", "a.txt"), ("d", "a (2).txt")],
+                &[("b", "a (2).txt")],
+                &[],
+            ),
+            expect(&[("b", "a (2).txt"), ("d", "a (2) (2).txt")])
+        );
+        // A new file's name comes first.
+        assert_eq!(
+            shown(&[("b", "a.txt")], &[("b", "a (2).txt")], &["a (2).txt"]),
+            expect(&[("b", "a.txt")])
+        );
+        // A held name comes before item-ID order.
+        assert_eq!(
+            shown(&[("a", "a.txt"), ("b", "a.txt")], &[("b", "a.txt")], &[],),
+            expect(&[("a", "a (2).txt"), ("b", "a.txt")])
         );
     }
 

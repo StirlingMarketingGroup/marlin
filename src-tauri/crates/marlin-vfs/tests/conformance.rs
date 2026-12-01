@@ -1,4 +1,4 @@
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::future::Future;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, UNIX_EPOCH};
@@ -1101,6 +1101,337 @@ async fn a_moved_duplicate_keeps_its_shown_name() {
         duplicate.node
     );
     assert!(vfs.lookup(x.node, "a.txt").await.is_ok());
+    assert_eq!(
+        vfs.lookup(x.node, "a (2).txt").await,
+        Err(VfsError::NotFound)
+    );
+}
+
+#[tokio::test]
+async fn a_batch_move_of_duplicates_moves_the_items_it_named() {
+    let (provider, vfs) = mount(Options::default());
+    let root = provider.root();
+    let folder_x = provider.add_folder(&root, "x");
+    let folder_y = provider.add_folder(&root, "y");
+    let first = provider.add_file(&folder_x, "a.txt", b"first");
+    let second = provider.add_file(&folder_x, "a.txt", b"second");
+    let third = provider.add_file(&folder_x, "a.txt", b"third");
+    let x = vfs.lookup(Vfs::ROOT, "x").await.unwrap();
+    let y = vfs.lookup(Vfs::ROOT, "y").await.unwrap();
+    vfs.lookup(x.node, "a.txt").await.unwrap();
+    vfs.lookup(x.node, "a (2).txt").await.unwrap();
+    let third_node = vfs.lookup(x.node, "a (3).txt").await.unwrap();
+    vfs.rename(x.node, "a.txt", y.node, "a.txt", IfExists::Replace)
+        .await
+        .unwrap();
+    // A batch that outlasts the listing's time limit lists the folder again: the OS still holds the names.
+    vfs.refresh();
+    vfs.rename(x.node, "a (2).txt", y.node, "a (2).txt", IfExists::Replace)
+        .await
+        .unwrap();
+    let in_y: HashMap<_, _> = provider
+        .list(&folder_y)
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|item| (item.name, item.id))
+        .collect();
+    assert_eq!(
+        in_y,
+        HashMap::from([
+            ("a.txt".to_string(), first),
+            ("a (2).txt".to_string(), second)
+        ])
+    );
+    let in_x = provider.list(&folder_x).await.unwrap();
+    assert_eq!(in_x.len(), 1);
+    assert_eq!(in_x[0].id, third);
+    assert_eq!(
+        vfs.lookup(x.node, "a (3).txt").await.unwrap().node,
+        third_node.node
+    );
+}
+
+#[tokio::test]
+async fn duplicates_move_one_after_another_in_any_order() {
+    let (provider, vfs) = mount(Options::default());
+    let root = provider.root();
+    let folder_x = provider.add_folder(&root, "x");
+    let folder_y = provider.add_folder(&root, "y");
+    let first = provider.add_file(&folder_x, "a.txt", b"first");
+    let second = provider.add_file(&folder_x, "a.txt", b"second");
+    let third = provider.add_file(&folder_x, "a.txt", b"third");
+    let x = vfs.lookup(Vfs::ROOT, "x").await.unwrap();
+    let y = vfs.lookup(Vfs::ROOT, "y").await.unwrap();
+    vfs.lookup(x.node, "a.txt").await.unwrap();
+    vfs.lookup(x.node, "a (2).txt").await.unwrap();
+    vfs.lookup(x.node, "a (3).txt").await.unwrap();
+    vfs.rename(x.node, "a (2).txt", y.node, "a (2).txt", IfExists::Replace)
+        .await
+        .unwrap();
+    vfs.rename(x.node, "a (3).txt", y.node, "a (3).txt", IfExists::Replace)
+        .await
+        .unwrap();
+    vfs.rename(x.node, "a.txt", y.node, "a.txt", IfExists::Replace)
+        .await
+        .unwrap();
+    let in_y: HashMap<_, _> = provider
+        .list(&folder_y)
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|item| (item.name, item.id))
+        .collect();
+    assert_eq!(
+        in_y,
+        HashMap::from([
+            ("a.txt".to_string(), first),
+            ("a (2).txt".to_string(), second),
+            ("a (3).txt".to_string(), third)
+        ])
+    );
+    assert!(provider.list(&folder_x).await.unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn a_batch_remove_of_duplicates_removes_the_items_it_named() {
+    let (provider, vfs) = mount(Options::default());
+    let folder_x = provider.add_folder(&provider.root(), "x");
+    provider.add_file(&folder_x, "a.txt", b"first");
+    provider.add_file(&folder_x, "a.txt", b"second");
+    let third = provider.add_file(&folder_x, "a.txt", b"third");
+    let x = vfs.lookup(Vfs::ROOT, "x").await.unwrap();
+    vfs.lookup(x.node, "a.txt").await.unwrap();
+    vfs.lookup(x.node, "a (2).txt").await.unwrap();
+    vfs.lookup(x.node, "a (3).txt").await.unwrap();
+    vfs.remove(x.node, "a.txt", Kind::File).await.unwrap();
+    vfs.refresh();
+    vfs.remove(x.node, "a (2).txt", Kind::File).await.unwrap();
+    let left = provider.list(&folder_x).await.unwrap();
+    assert_eq!(left.len(), 1);
+    assert_eq!(left[0].id, third);
+}
+
+#[tokio::test]
+async fn duplicates_nothing_looked_up_keep_their_names_through_a_batch_remove() {
+    let (provider, vfs) = mount(Options::default());
+    let folder_x = provider.add_folder(&provider.root(), "x");
+    provider.add_file(&folder_x, "a.txt", b"first");
+    provider.add_file(&folder_x, "a.txt", b"second");
+    let third = provider.add_file(&folder_x, "a.txt", b"third");
+    let x = vfs.lookup(Vfs::ROOT, "x").await.unwrap();
+    // A shell removes one path after another and looks up none of them first.
+    vfs.remove(x.node, "a.txt", Kind::File).await.unwrap();
+    vfs.remove(x.node, "a (2).txt", Kind::File).await.unwrap();
+    let left = provider.list(&folder_x).await.unwrap();
+    assert_eq!(left.len(), 1);
+    assert_eq!(left[0].id, third);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_listing_past_its_time_limit_keeps_the_names_it_showed() {
+    let (provider, vfs) = mount(Options::default());
+    let folder_x = provider.add_folder(&provider.root(), "x");
+    provider.add_file(&folder_x, "a.txt", b"first");
+    provider.add_file(&folder_x, "a.txt", b"second");
+    let third = provider.add_file(&folder_x, "a.txt", b"third");
+    let x = vfs.lookup(Vfs::ROOT, "x").await.unwrap();
+    vfs.remove(x.node, "a.txt", Kind::File).await.unwrap();
+    tokio::time::advance(Options::default().listing_ttl + Duration::from_secs(1)).await;
+    // A file only a new listing shows proves the core asked the provider again.
+    provider.add_file(&folder_x, "fresh.txt", b"fresh");
+    vfs.lookup(x.node, "fresh.txt").await.unwrap();
+    vfs.remove(x.node, "a (2).txt", Kind::File).await.unwrap();
+    let left: Vec<_> = provider
+        .list(&folder_x)
+        .await
+        .unwrap()
+        .into_iter()
+        .filter(|item| item.name == "a.txt")
+        .map(|item| item.id)
+        .collect();
+    assert_eq!(left, [third]);
+}
+
+#[tokio::test]
+async fn a_remote_item_keeps_its_mark_when_the_new_file_that_took_its_name_goes() {
+    let (provider, vfs, _dir) = spooled_mount(Options::default(), 1024 * 1024, never_local);
+    let (_made, handle) = vfs.create(Vfs::ROOT, "a.txt", Access::Write).await.unwrap();
+    vfs.release(handle);
+    provider.add_file(&provider.root(), "a.txt", b"remote");
+    vfs.refresh();
+    let remote = vfs.lookup(Vfs::ROOT, "a (2).txt").await.unwrap();
+    vfs.remove(Vfs::ROOT, "a.txt", Kind::File).await.unwrap();
+    assert_eq!(
+        vfs.lookup(Vfs::ROOT, "a (2).txt").await.unwrap().node,
+        remote.node
+    );
+    assert_eq!(
+        vfs.lookup(Vfs::ROOT, "a.txt").await,
+        Err(VfsError::NotFound)
+    );
+}
+
+#[tokio::test]
+async fn a_batch_remove_beside_a_new_file_of_that_name_removes_the_items_it_named() {
+    let (provider, vfs, _dir) = spooled_mount(Options::default(), 1024 * 1024, never_local);
+    let (made, handle) = vfs.create(Vfs::ROOT, "a.txt", Access::Write).await.unwrap();
+    vfs.release(handle);
+    provider.add_file(&provider.root(), "a.txt", b"first");
+    let second = provider.add_file(&provider.root(), "a.txt", b"second");
+    vfs.refresh();
+    // The new file keeps `a.txt`, and the remote items take marks in item-ID order: the first `a (2).txt`, the second `a (3).txt`. A shell removes them with no lookup first.
+    vfs.remove(Vfs::ROOT, "a (2).txt", Kind::File)
+        .await
+        .unwrap();
+    let left = provider.list(&provider.root()).await.unwrap();
+    assert_eq!(left.len(), 1);
+    assert_eq!(left[0].id, second);
+    vfs.remove(Vfs::ROOT, "a (3).txt", Kind::File)
+        .await
+        .unwrap();
+    assert!(provider.list(&provider.root()).await.unwrap().is_empty());
+    assert_eq!(
+        vfs.lookup(Vfs::ROOT, "a.txt").await.unwrap().node,
+        made.node
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_uploaded_file_keeps_its_name_beside_an_older_item_of_that_name() {
+    let (provider, vfs, dir) = spooled_mount(Options::default(), 1024, never_local);
+    let _uploads = start_uploads(&vfs);
+    let (made, handle) = vfs.create(Vfs::ROOT, "a.txt", Access::Write).await.unwrap();
+    vfs.write(handle, 0, b"mine").await.unwrap();
+    vfs.release(handle);
+    // Another client's item of the same name gets an older id than the upload makes.
+    provider.add_file(&provider.root(), "a.txt", b"theirs");
+    advance(settle()).await;
+    yield_until("the new file did not upload", || {
+        spool_files(&dir) == 0 && provider.uploads() >= 1
+    })
+    .await;
+    // Only the uploaded file's node holds its name after the refresh.
+    vfs.refresh();
+    assert_eq!(
+        vfs.lookup(Vfs::ROOT, "a.txt").await.unwrap().node,
+        made.node
+    );
+    let theirs = vfs.lookup(Vfs::ROOT, "a (2).txt").await.unwrap();
+    let handle = vfs.open(theirs.node, Access::Read).await.unwrap();
+    assert_eq!(vfs.read(handle, 0, 16).await.unwrap(), b"theirs");
+}
+
+#[tokio::test]
+async fn a_lone_mark_refuses_a_rename_onto_its_remote_name_and_takes_a_copy() {
+    let (provider, vfs, _dir) = spooled_mount(Options::default(), 1024 * 1024, never_local);
+    provider.add_file(&provider.root(), "a.txt", b"first");
+    provider.add_file(&provider.root(), "a.txt", b"second");
+    provider.add_file(&provider.root(), "b.txt", b"b");
+    vfs.lookup(Vfs::ROOT, "a.txt").await.unwrap();
+    let lone = vfs.lookup(Vfs::ROOT, "a (2).txt").await.unwrap();
+    vfs.lookup(Vfs::ROOT, "b.txt").await.unwrap();
+    vfs.remove(Vfs::ROOT, "a.txt", Kind::File).await.unwrap();
+    // The second item still holds the remote name `a.txt`.
+    assert_eq!(
+        vfs.rename(Vfs::ROOT, "b.txt", Vfs::ROOT, "a.txt", IfExists::Replace)
+            .await,
+        Err(VfsError::Conflict)
+    );
+    assert_eq!(
+        vfs.copy("b.txt", "a.txt").await.unwrap(),
+        Copied::To("a.txt".into())
+    );
+    assert_eq!(
+        vfs.lookup(Vfs::ROOT, "a (2).txt").await.unwrap().node,
+        lone.node
+    );
+    let copy = vfs.lookup(Vfs::ROOT, "a.txt").await.unwrap();
+    let handle = vfs.open(copy.node, Access::Read).await.unwrap();
+    assert_eq!(vfs.read(handle, 0, 16).await.unwrap(), b"b");
+}
+
+#[tokio::test]
+async fn a_rename_with_nothing_looked_up_shows_the_name_it_gave() {
+    let (provider, vfs) = mount(Options::default());
+    provider.add_file(&provider.root(), "a.txt", b"first");
+    let second = provider.add_file(&provider.root(), "a.txt", b"second");
+    vfs.rename(
+        Vfs::ROOT,
+        "a (2).txt",
+        Vfs::ROOT,
+        "a.txt",
+        IfExists::Replace,
+    )
+    .await
+    .unwrap();
+    let left = provider.list(&provider.root()).await.unwrap();
+    assert_eq!(left.len(), 1);
+    assert_eq!(left[0].id, second);
+    let found = vfs.lookup(Vfs::ROOT, "a.txt").await.unwrap();
+    let handle = vfs.open(found.node, Access::Read).await.unwrap();
+    assert_eq!(vfs.read(handle, 0, 16).await.unwrap(), b"second");
+    assert_eq!(
+        vfs.lookup(Vfs::ROOT, "a (2).txt").await,
+        Err(VfsError::NotFound)
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_item_another_client_renames_shows_its_new_name() {
+    let (provider, vfs) = mount(Options::default());
+    let id = provider.add_file(&provider.root(), "report (2).pdf", b"report");
+    let held = vfs.lookup(Vfs::ROOT, "report (2).pdf").await.unwrap();
+    provider.remote_rename(&id, &provider.root(), "report.pdf");
+    tokio::time::advance(Options::default().listing_ttl + Duration::from_secs(1)).await;
+    assert_eq!(
+        vfs.lookup(Vfs::ROOT, "report.pdf").await.unwrap().node,
+        held.node
+    );
+    assert_eq!(
+        vfs.lookup(Vfs::ROOT, "report (2).pdf").await,
+        Err(VfsError::NotFound)
+    );
+}
+
+#[tokio::test]
+async fn after_a_refresh_an_item_another_client_renamed_shows_its_new_name() {
+    let (provider, vfs) = mount(Options::default());
+    let id = provider.add_file(&provider.root(), "report (2).pdf", b"report");
+    let held = vfs.lookup(Vfs::ROOT, "report (2).pdf").await.unwrap();
+    provider.remote_rename(&id, &provider.root(), "report.pdf");
+    // The refresh drops the listing, so only the node holds the old name.
+    vfs.refresh();
+    assert_eq!(
+        vfs.lookup(Vfs::ROOT, "report.pdf").await.unwrap().node,
+        held.node
+    );
+    assert_eq!(
+        vfs.lookup(Vfs::ROOT, "report (2).pdf").await,
+        Err(VfsError::NotFound)
+    );
+}
+
+#[tokio::test]
+async fn a_mark_goes_once_the_os_forgets_the_item() {
+    let (provider, vfs) = mount(Options::default());
+    let folder_x = provider.add_folder(&provider.root(), "x");
+    provider.add_file(&folder_x, "a.txt", b"first");
+    provider.add_file(&folder_x, "a.txt", b"second");
+    let x = vfs.lookup(Vfs::ROOT, "x").await.unwrap();
+    vfs.lookup(x.node, "a.txt").await.unwrap();
+    let marked = vfs.lookup(x.node, "a (2).txt").await.unwrap();
+    vfs.remove(x.node, "a.txt", Kind::File).await.unwrap();
+    assert_eq!(
+        vfs.lookup(x.node, "a (2).txt").await.unwrap().node,
+        marked.node
+    );
+    // The lookup above and the one that found the mark are both on this node.
+    vfs.forget(marked.node, 2);
+    vfs.refresh();
+    let found = vfs.lookup(x.node, "a.txt").await.unwrap();
+    let handle = vfs.open(found.node, Access::Read).await.unwrap();
+    assert_eq!(vfs.read(handle, 0, 16).await.unwrap(), b"second");
     assert_eq!(
         vfs.lookup(x.node, "a (2).txt").await,
         Err(VfsError::NotFound)
