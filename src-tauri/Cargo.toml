@@ -109,7 +109,7 @@ reqwest = { version = "0.13", features = ["json", "form"] }
 open = "5"
 bytes = "1"
 mime_guess = "2.0.5"
-rustls = { version = "0.23.40", features = ["ring"] }
+rustls = "0.23.40"
 
 # UnRAR's license is not open source, and WinFsp's license exception does not
 # cover software linked with it. A Windows build must not link it (#569).
