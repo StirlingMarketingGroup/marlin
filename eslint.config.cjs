@@ -14,6 +14,9 @@ module.exports = tseslint.config(
       'e2e/**',
       'src-tauri/target/**',
       'eslint.config.cjs',
+      // Git worktrees: each is a whole copy of the repo, and `lint:fix` would rewrite it.
+      '.claude/**',
+      '.worktrees/**',
     ],
   },
   {

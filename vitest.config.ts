@@ -13,6 +13,7 @@ export default defineConfig({
     environment: 'jsdom',
     setupFiles: ['./src/test-setup.ts'],
     globals: true,
-    exclude: ['**/node_modules/**', '**/e2e/**', '**/app-tests/**'],
+    // Named folders only: a git worktree under the root is a whole copy of the repo, tests included.
+    include: ['src/**/*.test.{ts,tsx}', 'scripts/**/*.test.mjs'],
   },
 });

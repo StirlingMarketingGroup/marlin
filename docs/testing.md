@@ -36,6 +36,7 @@ CI skips a job's steps when the files they cover did not change (`check.yml` use
 ## Unit tests
 
 - They live in `src/__tests__/unit/` (store, hooks, utils), in `src/components/__tests__/`, and beside the code as `*.test.ts` (`*.test.mjs` in `scripts/`).
+- Vitest runs only the `*.test.ts` and `*.test.tsx` files under `src/` and the `*.test.mjs` files under `scripts/` (`include` in `vitest.config.ts`). A test anywhere else does not run.
 - `src/test-setup.ts` mocks `@tauri-apps/api/core` and `@tauri-apps/plugin-dialog`. A test sets what `invoke` returns.
 - Most of the weight is on `useAppStore`: navigation, per-folder preferences, the hidden-files toggle, and the filter.
 
