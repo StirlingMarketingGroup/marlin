@@ -23,10 +23,10 @@ use std::sync::OnceLock;
 pub fn ensure_rustls_crypto_provider() {
     static PROVIDER_ONCE: OnceLock<()> = OnceLock::new();
     PROVIDER_ONCE.get_or_init(|| {
-        // rustls 0.23 requires explicitly selecting a CryptoProvider when multiple (or none)
-        // are available from crate features. Installing the ring provider avoids runtime panics
-        // in networked providers (e.g. Google Drive).
-        let _ = rustls::crypto::ring::default_provider().install_default();
+        // rustls 0.23 requires explicitly selecting a CryptoProvider when both aws-lc-rs and ring
+        // are compiled in. Installing aws-lc-rs avoids runtime panics in networked providers
+        // (e.g. Google Drive), and it is the one with post-quantum key exchange.
+        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
     });
 }
 
