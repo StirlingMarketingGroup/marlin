@@ -73,7 +73,7 @@ once_cell = "1.21"
 num_cpus = "1.16"
 hayro = "0.10"
 resvg = { version = "0.50", default-features = true }
-usvg = { version = "0.50", default-features = true, features = ["text"] }
+usvg = { version = "0.51", default-features = true, features = ["text"] }
 ffmpeg-sidecar = "2.5"
 psd = "0.3"
 # File system watching
