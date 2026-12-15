@@ -91,7 +91,7 @@ zstd = "0.14"
 ab_glyph = "0.2"
 async-trait = "0.1"
 trash = "5.2.6"
-zpl-rs = "0.1"
+zpl-rs = "0.2"
 keyring = { version = "3.6.3", default-features = false, features = ["apple-native", "windows-native", "sync-secret-service", "crypto-rust", "vendored"] }
 
 # SFTP integration (SSH keys and known_hosts are in russh::keys)
