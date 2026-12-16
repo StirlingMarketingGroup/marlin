@@ -5447,9 +5447,9 @@ pub fn get_application_icon(path: String, size: Option<u32>) -> Result<String, S
 
 #[tauri::command]
 pub fn render_svg_to_png(svg: String, size: Option<u32>) -> Result<String, String> {
-    // Parse SVG (usvg 0.43 API)
     let opt = resvg::usvg::Options::default();
-    let tree = resvg::usvg::Tree::from_data(svg.as_bytes(), &opt)
+    let resolvers = resvg::usvg::Resolvers::default();
+    let tree = resvg::usvg::Tree::from_data(svg.as_bytes(), &opt, &resolvers)
         .map_err(|e| format!("SVG parse error: {:?}", e))?;
 
     // Allocate pixmap
@@ -5473,7 +5473,7 @@ pub fn render_svg_to_png(svg: String, size: Option<u32>) -> Result<String, Strin
     let mut pmut = pixmap.as_mut();
     resvg::render(&tree, ts, &mut pmut);
 
-    // Convert premultiplied BGRA pixels -> non-premultiplied RGBA for PNG encoder
+    // Convert premultiplied RGBA to straight RGBA
     let data = pixmap.data();
     let mut rgba = Vec::with_capacity(data.len());
     for px in data.chunks_exact(4) {
@@ -5484,7 +5484,6 @@ pub fn render_svg_to_png(svg: String, size: Option<u32>) -> Result<String, Strin
         if a == 0 {
             rgba.extend_from_slice(&[0, 0, 0, 0]);
         } else {
-            // Un-premultiply and reorder to RGBA
             let ur = ((r * 255 + a / 2) / a).min(255) as u8;
             let ug = ((g * 255 + a / 2) / a).min(255) as u8;
             let ub = ((b * 255 + a / 2) / a).min(255) as u8;
