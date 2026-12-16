@@ -6150,20 +6150,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "read-fonts"
-version = "0.47.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a39d2f8f681030a7bcbbcf3e8568775ac2393afd51401a2e2133ee89e3953897"
-dependencies = [
- "bytemuck",
- "foldhash 0.2.0",
- "font-types",
- "once_cell",
- "smallvec",
- "yoke",
-]
-
-[[package]]
 name = "redox_syscall"
 version = "0.5.18"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -10482,9 +10468,9 @@ dependencies = [
 
 [[package]]
 name = "zpl-rs"
-version = "0.2.0"
+version = "0.2.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a57eda16c8757f7d849af82602d78e287423b9b289d732ba548dedf19cef5a51"
+checksum = "bfd519fafe2044d4d31cd98ad450c865c80b04533cf5f48c4c463ad91bb18cfc"
 dependencies = [
  "flate2",
  "reqwest 0.12.28",

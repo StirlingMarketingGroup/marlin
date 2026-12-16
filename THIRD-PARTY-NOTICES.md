@@ -45,7 +45,7 @@ The `keyring` crate builds [libdbus](https://www.freedesktop.org/wiki/Software/d
 Marlin draws label previews with `libzpl`, a library built from [go-zpl](https://github.com/StirlingMarketingGroup/go-zpl) (MIT, Stirling Marketing Group). The `zpl-rs` crate downloads it when Marlin is built. It contains:
 
 - The Go runtime (BSD 3-Clause, The Go Authors).
-- Go packages: `boombuler/barcode`, `fogleman/gg`, and `skip2/go-qrcode` (MIT), `golang.org/x/image` and `golang.org/x/text` (BSD 3-Clause), and three barcode packages in go-zpl's `internal/` folder (MIT).
+- Go packages: `boombuler/barcode` and `fogleman/gg` (MIT), `golang.org/x/image`, `golang.org/x/text`, and `rsc.io/qr` (BSD 3-Clause), and three barcode packages in go-zpl's `internal/` folder (MIT).
 - Freetype-Go, used under the FreeType License, which asks for this credit:
 
   > Portions of this software are copyright © 2017 The FreeType Project (www.freetype.org). All rights reserved.
