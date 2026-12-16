@@ -4,9 +4,7 @@ use std::io::Cursor;
 use std::path::Path;
 use std::sync::Mutex;
 
-/// Mutex to serialize ZPL renders — the underlying Go library is not thread-safe.
-/// Two renders at once make the Go side panic, which aborts the whole process
-/// (go-zpl issue 33). Every call into `zpl_rs` holds this lock, tests included.
+/// Marlin renders one ZPL label at a time, including in tests.
 /// Recovery from poisoning is safe since the lock guards no shared state.
 static RENDER_LOCK: Mutex<()> = Mutex::new(());
 
@@ -41,7 +39,6 @@ impl ZplGenerator {
         // Read ZPL content as raw bytes — ZPL can contain binary graphic data
         let zpl_bytes = std::fs::read(path).map_err(|e| format!("Failed to read ZPL file: {e}"))?;
 
-        // Render to PNG (serialized due to Go runtime thread safety)
         let png_bytes = {
             let _lock = RENDER_LOCK.lock().unwrap_or_else(|e| e.into_inner());
             zpl_rs::render_bytes(&zpl_bytes).map_err(|e| format!("Failed to render ZPL: {e}"))?
@@ -138,8 +135,7 @@ mod tests {
 
     #[test]
     fn test_zpl_generate_from_many_threads() {
-        // The thumbnail worker runs one generator per CPU core. Text is what
-        // races in the Go library, so the label is all text.
+        // Use text fields so every worker exercises the font renderer.
         let mut zpl = String::from("^XA");
         for i in 0..40 {
             zpl.push_str(&format!(
