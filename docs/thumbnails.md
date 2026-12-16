@@ -31,6 +31,8 @@ Leaving a folder calls `cancel_all_thumbnails`. A row that scrolls away ignores 
 | `apps.rs`           | macOS `.app`, `.dmg`, `.pkg` icons                                      |
 | `smb.rs`, `sftp.rs` | Not formats. They fetch file identity and contents for those providers. |
 
+SVG thumbnails and `render_svg_to_png` use the default `usvg` image resolver and load no fonts.
+
 ## Limits
 
 | Limit                 | Value                        | Where               |

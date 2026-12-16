@@ -8,9 +8,9 @@ impl SvgGenerator {
     pub fn generate(request: &ThumbnailRequest) -> Result<ThumbnailGenerationResult, String> {
         let svg_data = fs::read(&request.path).map_err(|e| format!("Failed to read SVG: {}", e))?;
 
-        // Parse SVG using resvg/usvg
         let opt = resvg::usvg::Options::default();
-        let tree = resvg::usvg::Tree::from_data(&svg_data, &opt)
+        let resolvers = resvg::usvg::Resolvers::default();
+        let tree = resvg::usvg::Tree::from_data(&svg_data, &opt, &resolvers)
             .map_err(|e| format!("SVG parse error: {:?}", e))?;
 
         // Determine output size while preserving aspect ratio
@@ -36,7 +36,7 @@ impl SvgGenerator {
         let mut pmut = pixmap.as_mut();
         resvg::render(&tree, ts, &mut pmut);
 
-        // Convert premultiplied BGRA to straight RGBA
+        // Convert premultiplied RGBA to straight RGBA
         let data = pixmap.data();
         let mut rgba = Vec::with_capacity(data.len());
         for px in data.chunks_exact(4) {
@@ -71,5 +71,62 @@ impl SvgGenerator {
             image_width: Some(w.round() as u32),
             image_height: Some(h.round() as u32),
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::thumbnails::{
+        ThumbnailFormat, ThumbnailPriority, ThumbnailQuality, ThumbnailRequest,
+    };
+    use base64::engine::general_purpose::STANDARD;
+    use base64::Engine as _;
+    use image::GenericImageView;
+
+    #[test]
+    fn renders_an_svg_with_an_embedded_image() {
+        let red = image::Rgba([255, 0, 0, 255]);
+        let mut embedded = std::io::Cursor::new(Vec::new());
+        image::RgbaImage::from_pixel(1, 1, red)
+            .write_to(&mut embedded, image::ImageFormat::Png)
+            .expect("encode embedded png");
+        let svg = format!(
+            r#"<svg xmlns="http://www.w3.org/2000/svg" width="100" height="100">
+                <image href="data:image/png;base64,{}" width="100" height="100"/>
+            </svg>"#,
+            STANDARD.encode(embedded.into_inner())
+        );
+
+        let dir = tempfile::tempdir().expect("create tempdir");
+        let path = dir.path().join("red.svg");
+        fs::write(&path, &svg).expect("write svg");
+
+        let request = ThumbnailRequest {
+            id: "test".to_string(),
+            path: path.to_string_lossy().to_string(),
+            size: 32,
+            quality: ThumbnailQuality::Medium,
+            format: ThumbnailFormat::PNG,
+            priority: ThumbnailPriority::High,
+            accent: None,
+        };
+
+        let thumbnail = SvgGenerator::generate(&request).expect("generate thumbnail");
+        assert_eq!(thumbnail.image_width, Some(100));
+        assert_eq!(thumbnail.image_height, Some(100));
+        assert!(thumbnail.has_transparency);
+
+        let command = crate::commands::render_svg_to_png(svg, Some(request.size)).expect("render");
+        for data_url in [thumbnail.data_url, command] {
+            let encoded = data_url
+                .strip_prefix("data:image/png;base64,")
+                .expect("png data url prefix");
+            let png = STANDARD.decode(encoded).expect("decode base64");
+            let image = image::load_from_memory(&png).expect("decode png");
+            assert_eq!(image.dimensions(), (32, 32));
+            assert_eq!(image.get_pixel(16, 16), red);
+            assert_eq!(image.get_pixel(0, 0).0, [0, 0, 0, 0]);
+        }
     }
 }
