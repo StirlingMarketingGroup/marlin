@@ -1295,6 +1295,15 @@ fn should_skip_path(_path: &Path) -> bool {
     false
 }
 
+fn format_walkdir_error(err: &walkdir::Error, fallback_path: &Path) -> String {
+    if let Some(io_error) = err.io_error() {
+        let path = err.path().unwrap_or(fallback_path);
+        format!("{}: {io_error}", path.display())
+    } else {
+        err.to_string()
+    }
+}
+
 fn walk_paths_for_size(
     app: &AppHandle,
     request_id: &str,
@@ -1406,14 +1415,21 @@ fn walk_paths_for_size(
                 let entry = match entry {
                     Ok(value) => value,
                     Err(err) => {
-                        warn!("Failed to traverse directory {:?}: {err}", root);
+                        warn!(
+                            "Failed to traverse directory: {}",
+                            format_walkdir_error(&err, root)
+                        );
                         continue;
                     }
                 };
 
                 let entry_path = entry.path();
-                let file_type = entry.file_type();
-                let metadata = match entry.metadata() {
+                if !entry.file_type().is_file() {
+                    reporter.add_entry(Some(entry_path));
+                    continue;
+                }
+
+                let metadata = match fs::symlink_metadata(entry_path) {
                     Ok(meta) => meta,
                     Err(err) => {
                         warn!("Failed to read metadata for {:?}: {err}", entry_path);
@@ -1421,9 +1437,7 @@ fn walk_paths_for_size(
                     }
                 };
 
-                if file_type.is_symlink() {
-                    reporter.add_entry(Some(entry_path));
-                } else if metadata.is_file() {
+                if metadata.is_file() {
                     reporter.add_file(&metadata, &mut seen_inodes, Some(entry_path));
                 } else {
                     reporter.add_entry(Some(entry_path));
@@ -4409,10 +4423,61 @@ fn ensure_safe_zip_entry_name(raw: &str) -> Result<String, String> {
     Ok(trimmed.to_string())
 }
 
+fn special_file_zip_error(path: &Path) -> String {
+    format!(
+        "Cannot compress {} because it is a special file",
+        path.display()
+    )
+}
+
 #[derive(Debug, Clone)]
 struct LocalZipEntry {
     source_path: PathBuf,
     zip_path: String,
+    expected_identity: Option<(u64, u64)>,
+}
+
+impl LocalZipEntry {
+    fn open_regular_file(&self) -> Result<fs::File, String> {
+        let mut options = fs::OpenOptions::new();
+        options.read(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            // A link or pipe can replace the file between the walk and this open.
+            options.custom_flags(libc::O_NONBLOCK | libc::O_NOFOLLOW);
+        }
+
+        // Allow a write lease to break (45s by default on Linux, 60s on macOS).
+        const LEASE_BREAK_WAIT: Duration = Duration::from_secs(61);
+        let started = Instant::now();
+        let file = loop {
+            match options.open(&self.source_path) {
+                Err(err)
+                    if cfg!(unix)
+                        && err.kind() == ErrorKind::WouldBlock
+                        && started.elapsed() < LEASE_BREAK_WAIT =>
+                {
+                    std::thread::sleep(Duration::from_millis(50));
+                }
+                result => break result,
+            }
+        }
+        .map_err(|err| format!("Failed to open {}: {}", self.source_path.display(), err))?;
+        let metadata = file
+            .metadata()
+            .map_err(|err| format!("Failed to inspect {}: {}", self.source_path.display(), err))?;
+        if !metadata.is_file() {
+            return Err(special_file_zip_error(&self.source_path));
+        }
+        if self.expected_identity.is_some() && file_identity(&metadata) != self.expected_identity {
+            return Err(format!(
+                "Cannot compress {} because it changed before it was opened",
+                self.source_path.display()
+            ));
+        }
+        Ok(file)
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -4455,7 +4520,8 @@ fn collect_local_zip_entries(
             continue;
         }
 
-        let strip_this_root = strip_root && root.is_dir();
+        let root_is_dir = root.is_dir();
+        let strip_this_root = strip_root && root_is_dir;
         let base = if strip_this_root {
             root.as_path()
         } else {
@@ -4464,21 +4530,20 @@ fn collect_local_zip_entries(
         let walker = WalkDir::new(root)
             .follow_links(false)
             .into_iter()
-            .filter_entry(|entry| {
-                let name = entry.file_name().to_string_lossy();
-                if is_junk_name(&name) {
-                    return false;
-                }
-                !entry.file_type().is_symlink()
-            });
+            .filter_entry(|entry| !is_junk_name(&entry.file_name().to_string_lossy()));
 
         for entry in walker {
             let entry = entry
-                .map_err(|err| format!("Failed to walk {}: {}", root.to_string_lossy(), err))?;
+                .map_err(|err| format!("Failed to walk {}", format_walkdir_error(&err, root)))?;
 
             let file_type = entry.file_type();
-            if file_type.is_symlink() {
+            let is_dir =
+                file_type.is_dir() || (entry.depth() == 0 && file_type.is_symlink() && root_is_dir);
+            if file_type.is_symlink() && !is_dir {
                 continue;
+            }
+            if !is_dir && !file_type.is_file() {
+                return Err(special_file_zip_error(entry.path()));
             }
 
             let rel = entry
@@ -4492,27 +4557,31 @@ fn collect_local_zip_entries(
 
             let zip_path = zip_entry_name_from_path(rel)?;
 
-            if file_type.is_dir() {
-                all_dirs.push(zip_path.clone());
-                if let Some(parent) = Path::new(&zip_path).parent() {
-                    let parent_str = parent.to_string_lossy().replace('\\', "/");
-                    if !parent_str.is_empty() {
-                        non_empty_dirs.insert(parent_str);
-                    }
-                }
-                continue;
-            }
-
-            file_entries.push(LocalZipEntry {
-                source_path: entry.path().to_path_buf(),
-                zip_path: zip_path.clone(),
-            });
-
             if let Some(parent) = Path::new(&zip_path).parent() {
                 let parent_str = parent.to_string_lossy().replace('\\', "/");
                 if !parent_str.is_empty() {
                     non_empty_dirs.insert(parent_str);
                 }
+            }
+
+            if is_dir {
+                all_dirs.push(zip_path);
+            } else {
+                #[cfg(unix)]
+                let expected_identity = {
+                    let metadata = fs::symlink_metadata(entry.path()).map_err(|err| {
+                        format!("Failed to inspect {}: {}", entry.path().display(), err)
+                    })?;
+                    file_identity(&metadata)
+                };
+                #[cfg(not(unix))]
+                let expected_identity = None;
+
+                file_entries.push(LocalZipEntry {
+                    source_path: entry.path().to_path_buf(),
+                    zip_path,
+                    expected_identity,
+                });
             }
         }
     }
@@ -4649,10 +4718,9 @@ fn write_zip_from_local_entries(
     }
 
     for entry in entries {
+        let mut src = entry.open_regular_file()?;
         zip.start_file(&entry.zip_path, options)
             .map_err(|err| format!("Failed to add zip entry: {}", err))?;
-        let mut src = fs::File::open(&entry.source_path)
-            .map_err(|err| format!("Failed to open {}: {}", entry.source_path.display(), err))?;
         std::io::copy(&mut src, &mut zip)
             .map_err(|err| format!("Failed to write zip entry: {}", err))?;
 
@@ -5306,6 +5374,7 @@ pub async fn compress_to_zip(
                         local_entries.push(LocalZipEntry {
                             source_path: PathBuf::from(temp_path),
                             zip_path: entry.zip_path.clone(),
+                            expected_identity: None,
                         });
                     }
                     Err(err) => {
@@ -8827,7 +8896,7 @@ pub async fn download_and_copy_to_clipboard(
 
 #[cfg(test)]
 mod zip_tests {
-    use super::extract_zip_contents;
+    use super::{collect_local_zip_entries, extract_zip_contents};
     use std::fs;
     use std::io::{Cursor, Write};
     use zip::write::SimpleFileOptions;
@@ -8860,6 +8929,159 @@ mod zip_tests {
         );
         assert_eq!(extracted_entries, ["folder/café.txt"]);
         assert!(!temp.path().join("escape.txt").exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_zip_follows_a_selected_folder_link_but_skips_links_inside_it() {
+        use std::os::unix::fs::symlink;
+
+        let temp = tempfile::tempdir().unwrap();
+        let target = temp.path().join("target");
+        let nested = target.join("nested");
+        fs::create_dir_all(&nested).unwrap();
+        fs::write(target.join("a.txt"), b"a").unwrap();
+        fs::write(nested.join("b.txt"), b"b").unwrap();
+        fs::write(target.join(".DS_Store"), b"junk").unwrap();
+        symlink(target.join("a.txt"), target.join("inner_link.txt")).unwrap();
+        symlink(&nested, target.join("nested_link")).unwrap();
+
+        let root_link = temp.path().join("linked");
+        symlink(&target, &root_link).unwrap();
+        let roots = [root_link];
+        for (strip_root, expected) in [
+            (true, ["a.txt", "nested/b.txt"]),
+            (false, ["linked/a.txt", "linked/nested/b.txt"]),
+        ] {
+            let (entries, empty_dirs) = collect_local_zip_entries(&roots, strip_root).unwrap();
+            let mut names: Vec<_> = entries.into_iter().map(|entry| entry.zip_path).collect();
+            names.sort();
+            assert_eq!(names, expected);
+            assert!(empty_dirs.is_empty());
+        }
+
+        let file_link = temp.path().join("file_link.txt");
+        symlink(target.join("a.txt"), &file_link).unwrap();
+        let (entries, empty_dirs) = collect_local_zip_entries(&[file_link], false).unwrap();
+        assert!(entries.is_empty() && empty_dirs.is_empty());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_zip_keeps_a_selected_empty_folder_link_with_another_file() {
+        use std::os::unix::fs::symlink;
+
+        let temp = tempfile::tempdir().unwrap();
+        let empty = temp.path().join("empty_target");
+        fs::create_dir(&empty).unwrap();
+        let empty_link = temp.path().join("empty_link");
+        symlink(&empty, &empty_link).unwrap();
+        let file = temp.path().join("note.txt");
+        fs::write(&file, b"note").unwrap();
+
+        let (entries, empty_dirs) = collect_local_zip_entries(&[empty_link, file], false).unwrap();
+        let names: Vec<_> = entries.into_iter().map(|entry| entry.zip_path).collect();
+        assert_eq!(names, ["note.txt"]);
+        assert_eq!(empty_dirs, ["empty_link"]);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_zip_rejects_a_special_file_instead_of_reading_it() {
+        use std::os::unix::net::UnixListener;
+
+        let temp = tempfile::tempdir().unwrap();
+        let socket_path = temp.path().join("pipe.sock");
+        let _listener = UnixListener::bind(&socket_path).unwrap();
+
+        let err = collect_local_zip_entries(std::slice::from_ref(&socket_path), false).unwrap_err();
+        assert!(err.contains(&socket_path.display().to_string()), "{err}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_zip_open_rejects_a_regular_file_replaced_by_a_fifo() {
+        use std::ffi::CString;
+        use std::os::unix::ffi::OsStrExt;
+        use std::os::unix::fs::OpenOptionsExt;
+        use std::sync::mpsc;
+        use std::time::Duration;
+
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("note.txt");
+        fs::write(&path, b"hello").unwrap();
+
+        let (entries, empty_dirs) =
+            collect_local_zip_entries(std::slice::from_ref(&path), false).unwrap();
+        assert_eq!(entries.len(), 1);
+        assert!(empty_dirs.is_empty());
+
+        fs::remove_file(&path).unwrap();
+        let name = CString::new(path.as_os_str().as_bytes()).unwrap();
+        assert_eq!(unsafe { libc::mkfifo(name.as_ptr(), 0o644) }, 0);
+
+        let (sender, receiver) = mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = sender.send(entries[0].open_regular_file());
+        });
+
+        let Ok(result) = receiver.recv_timeout(Duration::from_secs(5)) else {
+            // Release a blocked reader before failing the test.
+            let _ = fs::OpenOptions::new()
+                .write(true)
+                .custom_flags(libc::O_NONBLOCK)
+                .open(&path);
+            panic!("opening the pipe did not return");
+        };
+        assert_eq!(
+            result.unwrap_err(),
+            format!(
+                "Cannot compress {} because it is a special file",
+                path.display()
+            )
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_zip_open_rejects_a_file_whose_parent_dir_was_replaced_by_a_symlink() {
+        use std::os::unix::fs::symlink;
+
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("root");
+        let sub = root.join("sub");
+        let note = sub.join("note.txt");
+        fs::create_dir_all(&sub).unwrap();
+        fs::write(&note, b"original").unwrap();
+
+        let (entries, _) = collect_local_zip_entries(&[root], false).unwrap();
+        fs::rename(&sub, temp.path().join("moved")).unwrap();
+        let other = temp.path().join("other");
+        fs::create_dir(&other).unwrap();
+        fs::write(other.join("note.txt"), b"replacement").unwrap();
+        symlink(&other, &sub).unwrap();
+
+        let err = entries[0].open_regular_file().unwrap_err();
+        assert_eq!(
+            err,
+            format!(
+                "Cannot compress {} because it changed before it was opened",
+                note.display()
+            )
+        );
+    }
+
+    #[test]
+    fn a_zip_walk_error_names_the_missing_path_and_the_os_error() {
+        let temp = tempfile::tempdir().unwrap();
+        let missing = temp.path().join("missing");
+        let expected = fs::metadata(&missing).unwrap_err();
+
+        let err = collect_local_zip_entries(std::slice::from_ref(&missing), false).unwrap_err();
+        assert_eq!(
+            err,
+            format!("Failed to walk {}: {expected}", missing.display())
+        );
     }
 }
 
