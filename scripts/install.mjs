@@ -1,7 +1,9 @@
 #!/usr/bin/env node
 import os from 'os';
+import { realpathSync } from 'fs';
 import fs from 'fs/promises';
 import path from 'path';
+import { fileURLToPath } from 'url';
 import { spawn } from 'child_process';
 import { pipeline } from 'stream/promises';
 
@@ -57,9 +59,31 @@ async function getLatestRelease() {
   return response.json();
 }
 
+const MAC_SUFFIX = { arm64: '_macos_arm64.dmg', x64: '_macos_amd64.dmg' };
+const LINUX_SUFFIXES = { x64: ['amd64'], arm64: ['aarch64', 'arm64'] };
+
+export function selectMacAsset(assets, arch = process.arch) {
+  const suffix = MAC_SUFFIX[arch];
+  if (!suffix) return null;
+  return (
+    assets.find(({ name }) => name.endsWith(suffix)) ||
+    assets.find(({ name }) => name.endsWith('_universal.dmg')) ||
+    null
+  );
+}
+
+export function selectLinuxAsset(assets, arch = process.arch) {
+  const suffixes = LINUX_SUFFIXES[arch];
+  if (!suffixes) return null;
+  const find = (extension) =>
+    assets.find(({ name }) => suffixes.some((suffix) => name.endsWith(`${suffix}.${extension}`))) ||
+    null;
+  return { appImage: find('AppImage'), deb: find('deb') };
+}
+
 async function installMac(assets, version) {
-  const asset = assets.find(({ name }) => name.endsWith('_universal.dmg'));
-  if (!asset) fatal('Unable to locate macOS DMG in release assets.');
+  const asset = selectMacAsset(assets);
+  if (!asset) fatal(`Unable to locate macOS DMG (${process.arch}) in release assets.`);
   const tmp = await fs.mkdtemp(path.join(os.tmpdir(), 'marlin-dmg-'));
   const dmgPath = path.join(tmp, asset.name);
   console.log(`Downloading ${asset.name}...`);
@@ -122,22 +146,15 @@ async function installWindows(assets, version) {
 }
 
 async function installLinux(assets, version) {
-  const arch = (() => {
-    switch (process.arch) {
-      case 'x64':
-        return 'amd64';
-      case 'arm64':
-        return 'aarch64';
-      default:
-        return null;
-    }
-  })();
-  if (!arch) fatal(`Unsupported Linux architecture ${process.arch}.`);
-  const suffixes = arch === 'aarch64' ? ['aarch64', 'arm64'] : [arch];
-  const asset = assets.find(({ name }) =>
-    suffixes.some((suffix) => name.endsWith(`${suffix}.AppImage`))
-  );
-  if (!asset) fatal(`Unable to locate Linux AppImage (${arch}) in release assets.`);
+  const match = selectLinuxAsset(assets);
+  if (!match) fatal(`Unsupported Linux architecture ${process.arch}.`);
+  if (!match.appImage && match.deb) {
+    fatal(
+      `No Linux AppImage is published for ${process.arch}. Download the Debian package (.deb) instead: ${match.deb.browser_download_url}`
+    );
+  }
+  const asset = match.appImage;
+  if (!asset) fatal(`Unable to locate Linux AppImage (${process.arch}) in release assets.`);
   const tmp = await fs.mkdtemp(path.join(os.tmpdir(), 'marlin-appimage-'));
   const appImagePath = path.join(tmp, asset.name);
   console.log(`Downloading ${asset.name}...`);
@@ -194,4 +211,7 @@ async function main() {
   }
 }
 
-main();
+// Node resolves symlinks in import.meta.url but not in argv.
+if (process.argv[1] && realpathSync(process.argv[1]) === fileURLToPath(import.meta.url)) {
+  main();
+}

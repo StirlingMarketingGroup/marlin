@@ -4,158 +4,110 @@ on:
   push:
     branches:
       - master
-    tags:
-      - 'v*'
   pull_request:
   workflow_dispatch:
     inputs:
       tag:
         description: 'Release tag (for example v1.2.3)'
         required: true
+        type: string
+  workflow_run:
+    workflows: ['Release Tag']
+    types: [completed]
+
+permissions:
+  contents: read
 
 concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}
-  # Only PR runs are cancelled by a newer push. A cancelled master run still
-  # saves its Rust cache (cache-on-failure), under the final key, with whatever
-  # it had compiled so far. That key is never written again, so every later run
-  # restores the partial cache and recompiles the rest.
+  group: >-
+    ${{ github.workflow }}-${{
+      github.event_name == 'workflow_dispatch' && format('release-{0}', inputs.tag) ||
+      github.event_name == 'workflow_run' && format('release-{0}', github.event.workflow_run.head_branch) ||
+      github.event_name == 'pull_request' && format('dry-run-pr-{0}', github.event.pull_request.number) ||
+      format('dry-run-{0}', github.sha)
+    }}
+  # Only PR dry runs are cancelled by a newer push. Master dry runs use github.sha so
+  # intervening master pushes never cancel each other or leave partial Rust caches.
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
-  sync-version:
-    name: Sync Version Metadata
-    if: ${{ (github.ref_type == 'tag' && startsWith(github.ref_name, 'v')) || (github.event.inputs.tag && startsWith(github.event.inputs.tag, 'v')) }}
+  validate-release:
+    name: Validate Release
+    if: >-
+      github.ref == 'refs/heads/master' && (
+        (github.event_name == 'workflow_run' && github.event.workflow_run.conclusion == 'success') ||
+        (github.event_name == 'workflow_dispatch' && !endsWith(github.actor, '[bot]') && !endsWith(github.triggering_actor, '[bot]'))
+      )
     runs-on: ubuntu-latest
+    cache-mode: none
+    # A manual release may need to create the tag on this commit.
     permissions:
       contents: write
     outputs:
-      release_tag: ${{ steps.context.outputs.release_tag }}
-      release_ref: ${{ steps.context.outputs.release_ref }}
-      release_version: ${{ steps.context.outputs.release_version }}
-      default_branch: ${{ steps.context.outputs.default_branch }}
-      changes_detected: ${{ steps.diff.outputs.changed }}
+      release_tag: ${{ steps.validate.outputs.release_tag }}
     steps:
-      - name: Generate GitHub App token
-        id: smg-actions
-        uses: getsentry/action-github-app-token@v3
-        with:
-          app_id: ${{ secrets.APP_ID }}
-          private_key: ${{ secrets.APP_PRIVATE_KEY }}
-
-      - name: Resolve release context
-        id: context
-        shell: bash
-        env:
-          EVENT_NAME: ${{ github.event_name }}
-          REF_TYPE: ${{ github.ref_type }}
-          REF_NAME: ${{ github.ref_name }}
-          INPUT_TAG: ${{ github.event.inputs.tag || '' }}
-          DEFAULT_BRANCH: ${{ github.event.repository.default_branch || 'master' }}
-        run: |
-          tag=""
-          if [[ "$EVENT_NAME" == "workflow_dispatch" ]]; then
-            tag="$INPUT_TAG"
-          elif [[ "$REF_TYPE" == "tag" ]]; then
-            tag="$REF_NAME"
-          fi
-
-          if [[ -z "$tag" ]]; then
-            echo "Release tag is required (tag push or workflow input)." >&2
-            exit 1
-          fi
-
-          version="${tag#v}"
-          if [[ "$version" == "$tag" ]]; then
-            version="$tag"
-          fi
-
-          echo "release_tag=$tag" >> "$GITHUB_OUTPUT"
-          echo "release_ref=refs/tags/$tag" >> "$GITHUB_OUTPUT"
-          echo "release_version=$version" >> "$GITHUB_OUTPUT"
-          echo "default_branch=$DEFAULT_BRANCH" >> "$GITHUB_OUTPUT"
-
-          echo "RELEASE_TAG=$tag" >> "$GITHUB_ENV"
-          echo "RELEASE_REF=refs/tags/$tag" >> "$GITHUB_ENV"
-          echo "RELEASE_VERSION=$version" >> "$GITHUB_ENV"
-          echo "TARGET_BRANCH=$DEFAULT_BRANCH" >> "$GITHUB_ENV"
-
-      - name: Checkout target branch
+      - name: Checkout trusted master commit
         uses: actions/checkout@v7
         with:
+          ref: ${{ github.sha }}
           fetch-depth: 0
-          ref: ${{ steps.context.outputs.default_branch }}
-          token: ${{ steps.smg-actions.outputs.token }}
+          persist-credentials: false
 
       - uses: actions/setup-node@v7
         with:
           node-version: '24'
 
-      - name: Update npm metadata
+      - name: Validate release context and ensure tag
+        id: validate
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: node scripts/set-release-version.mjs plan
+
+  check-release-secrets:
+    name: Check Release Secrets
+    needs: validate-release
+    runs-on: ubuntu-latest
+    environment:
+      name: release
+      deployment: false
+    cache-mode: none
+    permissions: {}
+    steps:
+      - name: Verify required release secrets
         shell: bash
+        env:
+          HAS_RELEASE_GOOGLE_CLIENT_ID: ${{ secrets.GOOGLE_CLIENT_ID != '' }}
+          HAS_RELEASE_GOOGLE_CLIENT_SECRET: ${{ secrets.GOOGLE_CLIENT_SECRET != '' }}
+          HAS_RELEASE_APPLE_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE != '' }}
+          HAS_RELEASE_APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD != '' }}
+          HAS_RELEASE_APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY != '' && secrets.APPLE_SIGNING_IDENTITY != '-' }}
+          HAS_RELEASE_APPLE_ID: ${{ secrets.APPLE_ID != '' }}
+          HAS_RELEASE_APPLE_PASSWORD: ${{ secrets.APPLE_PASSWORD != '' }}
+          HAS_RELEASE_APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID != '' }}
         run: |
-          current=$(node -p "require('./package.json').version")
-          if [[ "$current" == "$RELEASE_VERSION" ]]; then
-            echo "package.json already version $current; skipping."
-          else
-            npm version "$RELEASE_VERSION" --no-git-tag-version
-          fi
-
-      - name: Update Tauri config
-        run: |
-          node <<'NODE'
-          const fs = require('fs');
-          const version = process.env.RELEASE_VERSION;
-          const file = 'src-tauri/tauri.conf.json';
-          const content = fs.readFileSync(file, 'utf8');
-          const json = JSON.parse(content);
-          json.version = version;
-          fs.writeFileSync(file, JSON.stringify(json, null, 2) + '\n');
-          NODE
-
-      - name: Format version metadata
-        run: npx --yes prettier@3.6.2 --write package.json package-lock.json src-tauri/tauri.conf.json
-
-      - name: Detect changes
-        id: diff
-        run: |
-          if git diff --quiet; then
-            echo "changed=false" >> "$GITHUB_OUTPUT"
-          else
-            echo "changed=true" >> "$GITHUB_OUTPUT"
-          fi
-
-      - name: Commit version bump
-        if: steps.diff.outputs.changed == 'true'
-        uses: stefanzweifel/git-auto-commit-action@v7
-        with:
-          commit_message: 'chore: sync version to ${{ env.RELEASE_TAG }}'
-          branch: ${{ env.TARGET_BRANCH }}
-          commit_user_name: marlin-release-bot
-          commit_user_email: releases@marlin.app
-
-      - name: Ensure release tag exists
-        if: steps.diff.outputs.changed == 'true'
-        run: |
-          git fetch --tags --force
-          git tag -f "$RELEASE_TAG"
-          git push origin "refs/tags/$RELEASE_TAG" --force
-
-      - name: Verify tag matches synced version
-        if: steps.diff.outputs.changed == 'true'
-        run: |
-          if ! git diff --quiet; then
-            echo "Version sync failed; release tag $RELEASE_TAG still differs." >&2
+          set -euo pipefail
+          missing=()
+          for var in "${!HAS_RELEASE_@}"; do
+            if [ "${!var}" != "true" ]; then
+              missing+=("${var#HAS_RELEASE_}")
+            fi
+          done
+          if [ "${#missing[@]}" -gt 0 ]; then
+            echo "::error::Missing or invalid required secrets in the release environment: ${missing[*]}"
             exit 1
           fi
 
   release:
     name: Release (${{ matrix.arch }}-${{ matrix.target }})
-    needs: sync-version
-    if: ${{ github.event_name != 'pull_request' && needs.sync-version.result == 'success' }}
+    needs: [validate-release, check-release-secrets]
     runs-on: ${{ matrix.os }}
+    environment:
+      name: release
+      deployment: false
+    cache-mode: none
     strategy:
       fail-fast: false
-      matrix:
+      matrix: &build-targets
         include:
           # macOS Apple Silicon (M1/M2/M3)
           - os: macos-15
@@ -189,41 +141,19 @@ jobs:
             smb: true
             friendly_os: linux
             friendly_arch: arm64
-    permissions:
-      contents: write
     env:
-      RELEASE_TAG: ${{ needs.sync-version.outputs.release_tag || github.ref_name }}
-      RELEASE_REF: ${{ needs.sync-version.outputs.release_ref || github.ref }}
+      RELEASE_TAG: ${{ needs.validate-release.outputs.release_tag }}
       # Must match bundle.macOS.minimumSystemVersion (Tauri's default is 10.13).
       # `tauri build` sets this variable and plain `cargo build` does not. Every
       # crate that compiles C watches it, so when the sidecar build and the bundle
       # build disagree, each one rebuilds what the other just built.
       MACOSX_DEPLOYMENT_TARGET: '10.13'
     steps:
-      - name: Check the Google sign-in client
-        env:
-          GOOGLE_CLIENT_ID: ${{ secrets.GOOGLE_CLIENT_ID }}
-          GOOGLE_CLIENT_SECRET: ${{ secrets.GOOGLE_CLIENT_SECRET }}
-        run: |
-          # Without both, the build still succeeds, but the app cannot sign in to Google (#536).
-          if [ -z "$GOOGLE_CLIENT_ID" ] || [ -z "$GOOGLE_CLIENT_SECRET" ]; then
-            echo "::error::Set the GOOGLE_CLIENT_ID and GOOGLE_CLIENT_SECRET repository secrets."
-            exit 1
-          fi
-
-      - name: Validate release tag
-        shell: bash
-        run: |
-          if [ -z "$RELEASE_TAG" ]; then
-            echo "RELEASE_TAG is not available." >&2
-            exit 1
-          fi
-
       - name: Checkout code
         uses: actions/checkout@v7
         with:
-          fetch-depth: 0
-          ref: ${{ env.RELEASE_REF }}
+          ref: ${{ github.sha }}
+          persist-credentials: false
 
       - name: Install dependencies (Ubuntu)
         if: runner.os == 'Linux'
@@ -264,91 +194,33 @@ jobs:
         run: |
           brew install samba
 
-      # The npm cache key leaves out the version, which every release changes.
-      - name: Normalize npm lockfile for caching
-        run: |
-          python3 - <<'PY'
-          import json
-          from pathlib import Path
-
-          src = Path('package-lock.json')
-          data = json.loads(src.read_text())
-
-          data['version'] = ''
-          root_pkg = data.get('packages', {}).get('')
-          if isinstance(root_pkg, dict):
-            root_pkg['version'] = ''
-
-          Path('package-lock.ci.json').write_text(
-            json.dumps(data, sort_keys=True, separators=(',', ':'))
-          )
-          PY
-
       - uses: actions/setup-node@v7
         with:
           node-version: '24'
-          cache: npm
-          cache-dependency-path: package-lock.ci.json
 
       - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@stable
+        uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
         with:
           toolchain: stable
           targets: ${{ matrix.rust-targets }}
 
-      - name: Cache Rust build artifacts
-        uses: Swatinem/rust-cache@v2
-        with:
-          workspaces: |
-            src-tauri -> target
-          # The release and the dry run share this cache. A new version in the key starts it over.
-          shared-key: release-v2-${{ matrix.target }}
-          cache-all-crates: true
-          cache-workspace-crates: true
-          cache-on-failure: true
-          save-if: ${{ github.ref == 'refs/heads/master' }}
-
-      - name: Prepare Tauri cache directory (Linux)
-        if: runner.os == 'Linux'
-        run: mkdir -p ~/.cache/tauri
-
-      - name: Cache Tauri downloads (Linux)
-        if: runner.os == 'Linux'
-        uses: actions/cache@v6
-        with:
-          path: ~/.cache/tauri
-          key: tauri-${{ runner.os }}-${{ matrix.target }}-${{ hashFiles('src-tauri/tauri.conf.json') }}
-          restore-keys: |
-            tauri-${{ runner.os }}-${{ matrix.target }}-
-            tauri-${{ runner.os }}-
-
-      - name: Prepare Tauri cache directory (macOS)
-        if: runner.os == 'macOS'
-        run: mkdir -p ~/Library/Caches/tauri
-
-      - name: Cache Tauri downloads (macOS)
-        if: runner.os == 'macOS'
-        uses: actions/cache@v6
-        with:
-          path: ~/Library/Caches/tauri
-          key: tauri-${{ runner.os }}-${{ matrix.target }}-${{ hashFiles('src-tauri/tauri.conf.json') }}
-          restore-keys: |
-            tauri-${{ runner.os }}-${{ matrix.target }}-
-            tauri-${{ runner.os }}-
-
       - name: Install frontend dependencies
         run: npm ci
 
-      # The build writes the license texts with it. Does nothing when the Rust cache restored this version.
       - name: Install cargo-about
         run: npm run install:cargo-about
 
+      - &set-version
+        name: Set release version
+        run: node scripts/set-release-version.mjs apply "$RELEASE_TAG"
+
       - name: Import Apple Certificate
-        if: runner.os == 'macOS' && env.APPLE_CERTIFICATE != ''
+        if: runner.os == 'macOS'
         env:
           APPLE_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE }}
           APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
         run: |
+          set -euo pipefail
           # Create temporary keychain
           KEYCHAIN_PATH=$RUNNER_TEMP/app-signing.keychain-db
           KEYCHAIN_PASSWORD=$(openssl rand -base64 32)
@@ -369,7 +241,7 @@ jobs:
           echo "$APPLE_CERTIFICATE" | base64 --decode > $RUNNER_TEMP/certificate.p12
           security import $RUNNER_TEMP/certificate.p12 -P "$APPLE_CERTIFICATE_PASSWORD" -A -t cert -f pkcs12 -k "$KEYCHAIN_PATH"
 
-          # Add temp keychain to search list, keeping existing valid keychains (other runners may be active on this machine)
+          # Add temp keychain ahead of existing user keychains so codesign finds the imported certificate
           EXISTING_KEYCHAINS=$(security list-keychains -d user | tr -d '"' | tr '\n' ' ')
           security list-keychain -d user -s "$KEYCHAIN_PATH" $EXISTING_KEYCHAINS
 
@@ -378,22 +250,6 @@ jobs:
 
           # Clean up certificate file
           rm -f $RUNNER_TEMP/certificate.p12
-
-      - name: Clean up stale build artifacts (macOS)
-        if: runner.os == 'macOS'
-        run: |
-          # Remove stale bundle artifacts from previous builds to avoid "File exists" errors
-          TARGET_DIR="${CARGO_TARGET_DIR:-src-tauri/target}"
-          rm -rf "$TARGET_DIR/${{ matrix.target }}/release/bundle/dmg" || true
-          rm -rf "$TARGET_DIR/${{ matrix.target }}/release/bundle/macos" || true
-
-      - name: Clean up stale build artifacts (Linux)
-        if: runner.os == 'Linux'
-        run: |
-          # A stale AppImage folder makes linuxdeploy fail with "Cannot deploy non-existing library".
-          # The package checks must read the deb and the rpm that this build makes.
-          TARGET_DIR="${CARGO_TARGET_DIR:-src-tauri/target}"
-          rm -rf "$TARGET_DIR/${{ matrix.target }}/release/bundle"
 
       - name: Build SMB sidecar
         if: matrix.smb
@@ -407,53 +263,28 @@ jobs:
           chmod +x binaries/marlin-smb-${{ matrix.target }}
 
       - name: Codesign SMB sidecar (macOS)
-        if: matrix.smb && runner.os == 'macOS' && env.APPLE_SIGNING_IDENTITY != '-'
+        if: matrix.smb && runner.os == 'macOS'
         env:
-          APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY || '-' }}
+          APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
         run: |
           codesign --force --options runtime --sign "$APPLE_SIGNING_IDENTITY" src-tauri/binaries/marlin-smb-${{ matrix.target }}
 
-      - name: Build and publish installers
-        uses: tauri-apps/tauri-action@v1
+      - name: Build installers
+        shell: bash
+        run: |
+          set -euo pipefail
+          npm run tauri build -- --ci --target ${{ matrix.target }} ${{ runner.os == 'macOS' && '--bundles app updater' || '' }} ${{ matrix.target == 'aarch64-unknown-linux-gnu' && '--bundles deb' || '' }}
         env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          TAURI_PRIVATE_KEY: ${{ secrets.TAURI_PRIVATE_KEY }}
-          TAURI_KEY_PASSWORD: ${{ secrets.TAURI_KEY_PASSWORD }}
           # marlin-gdrive's build script compiles these into the app and the mount helper.
           GOOGLE_CLIENT_ID: ${{ secrets.GOOGLE_CLIENT_ID }}
           GOOGLE_CLIENT_SECRET: ${{ secrets.GOOGLE_CLIENT_SECRET }}
           APPIMAGE_EXTRACT_AND_RUN: ${{ runner.os == 'Linux' && '1' || '' }}
-          TAURI_BUNDLE_DEBUG: '1'
-          TAURI_LOG: trace
-          RUST_LOG: tauri_bundler=debug
-          TAURI_BUNDLE_LINUX_APPIMAGE_ARGS: ${{ runner.os == 'Linux' && '--verbosity=2' || '' }}
           # linuxdeploy needs to find libzpl.so when bundling the AppImage. It runs from
           # another folder, so the path must be absolute.
           LD_LIBRARY_PATH: ${{ runner.os == 'Linux' && format('{0}/{1}/release', env.CARGO_TARGET_DIR || format('{0}/src-tauri/target', github.workspace), matrix.target) || '' }}
-          # Apple code signing (use ad-hoc signing with '-' if secrets not configured)
           # Only pass APPLE_SIGNING_IDENTITY here — omit APPLE_ID/PASSWORD/TEAM_ID
           # so Tauri signs without trying to notarize (our DMG step handles notarization)
-          APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY || '-' }}
-        with:
-          tagName: ${{ env.RELEASE_TAG }}
-          releaseName: ${{ env.RELEASE_TAG }}
-          releaseBody: |
-            Automated binaries for Marlin. Download the file matching your platform.
-
-            **macOS**: `macos_arm64` for Apple Silicon (M1/M2/M3) or `macos_amd64` for Intel.
-            **Linux**: `linux_amd64` or `linux_arm64`.
-          generateReleaseNotes: true
-          releaseDraft: false
-          prerelease: false
-          releaseAssetNamePattern: 'marlin_[version]_${{ matrix.friendly_os }}_${{ matrix.friendly_arch }}[_setup][ext]'
-          # macOS: skip DMG (create-dmg uses AppleScript/Finder which requires TCC approval)
-          # We create a notarized DMG manually in the next step using hdiutil instead
-          # arm64 Linux: deb only (no AppImage on arm64)
-          args: >-
-            --target ${{ matrix.target }}
-            --verbose
-            ${{ runner.os == 'macOS' && '--bundles app updater' || '' }}
-            ${{ matrix.target == 'aarch64-unknown-linux-gnu' && '--bundles deb' || '' }}
+          APPLE_SIGNING_IDENTITY: ${{ runner.os == 'macOS' && secrets.APPLE_SIGNING_IDENTITY || '' }}
 
       - name: Create DMG (macOS)
         if: runner.os == 'macOS'
@@ -477,9 +308,8 @@ jobs:
           cp -R "$APP_PATH" "$STAGING/"
           ln -s /Applications "$STAGING/Applications"
 
-          # Create DMG using hdiutil (no AppleScript/Finder needed)
-          # Use arch-specific volume name to avoid "Resource busy" when two
-          # macOS runners create DMGs on the same machine simultaneously.
+          # Create DMG using hdiutil (no AppleScript/Finder needed).
+          # Retry because hdiutil occasionally hits transient "Resource busy" errors on macOS runners.
           created=false
           for attempt in 1 2 3; do
             rm -f "$DMG_PATH"
@@ -517,11 +347,6 @@ jobs:
           DMG_NAME="marlin_${VERSION}_${FRIENDLY_OS}_${FRIENDLY_ARCH}.dmg"
           DMG_PATH="$TARGET_DIR/${{ matrix.target }}/release/bundle/dmg/$DMG_NAME"
 
-          if [ -z "${APPLE_ID:-}" ] || [ -z "${APPLE_PASSWORD:-}" ] || [ -z "${APPLE_TEAM_ID:-}" ]; then
-            echo "Apple notarization credentials are not configured." >&2
-            exit 1
-          fi
-
           echo "Notarizing $DMG_NAME..."
           xcrun notarytool submit "$DMG_PATH" \
             --apple-id "$APPLE_ID" \
@@ -532,20 +357,6 @@ jobs:
           xcrun stapler staple "$DMG_PATH"
           echo "DMG notarized and stapled: $DMG_PATH"
 
-      - name: Upload DMG to release (macOS)
-        if: runner.os == 'macOS'
-        env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: |
-          TARGET_DIR="${CARGO_TARGET_DIR:-src-tauri/target}"
-          VERSION="${RELEASE_TAG#v}"
-          FRIENDLY_OS="${{ matrix.friendly_os }}"
-          FRIENDLY_ARCH="${{ matrix.friendly_arch }}"
-          DMG_NAME="marlin_${VERSION}_${FRIENDLY_OS}_${FRIENDLY_ARCH}.dmg"
-          DMG_PATH="$TARGET_DIR/${{ matrix.target }}/release/bundle/dmg/$DMG_NAME"
-          gh release upload "${{ env.RELEASE_TAG }}" "$DMG_PATH" --clobber
-
-      # Last on purpose: every installer is already uploaded. The dry run is the gate before a release; these steps make a bad release show as a failed job.
       - name: Check the bundled mount helper
         run: node scripts/check-bundled-mount-helper.mjs "${CARGO_TARGET_DIR:-src-tauri/target}/${{ matrix.target }}/release/bundle"
 
@@ -558,9 +369,126 @@ jobs:
       - name: Check the license texts in the installers
         run: node scripts/check-bundled-licenses.mjs "${CARGO_TARGET_DIR:-src-tauri/target}/${{ matrix.target }}/release/bundle" ${{ runner.os == 'macOS' && 'app' || (matrix.target == 'aarch64-unknown-linux-gnu' && 'deb' || 'deb rpm appimage') }}
 
+      - name: Stage release assets
+        shell: bash
+        run: |
+          set -euo pipefail
+          BUNDLE_DIR="${CARGO_TARGET_DIR:-src-tauri/target}/${{ matrix.target }}/release/bundle"
+          VERSION="${RELEASE_TAG#v}"
+          PREFIX="marlin_${VERSION}_${{ matrix.friendly_os }}_${{ matrix.friendly_arch }}"
+          OUT_DIR="$RUNNER_TEMP/release-assets"
+          mkdir "$OUT_DIR"
+
+          if [ "$RUNNER_OS" = "macOS" ]; then
+            cp "$BUNDLE_DIR/dmg/${PREFIX}.dmg" "$OUT_DIR/"
+            tar -czf "$OUT_DIR/${PREFIX}.app.tar.gz" -C "$BUNDLE_DIR/macos" Marlin.app
+          else
+            cp "$BUNDLE_DIR"/deb/*.deb "$OUT_DIR/${PREFIX}.deb"
+            if [ "${{ matrix.friendly_arch }}" = "amd64" ]; then
+              cp "$BUNDLE_DIR"/rpm/*.rpm "$OUT_DIR/${PREFIX}.rpm"
+              cp "$BUNDLE_DIR"/appimage/*.AppImage "$OUT_DIR/${PREFIX}.AppImage"
+            fi
+          fi
+
+      - name: Upload release assets
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: release-assets-${{ matrix.friendly_os }}-${{ matrix.friendly_arch }}
+          path: ${{ runner.temp }}/release-assets
+          if-no-files-found: error
+          compression-level: 0
+          overwrite: true
+
+  publish:
+    name: Publish Release
+    needs: [validate-release, release]
+    runs-on: ubuntu-latest
+    cache-mode: none
+    permissions:
+      contents: write
+    steps:
+      - name: Download release assets
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: release-assets-*
+          merge-multiple: true
+          path: ${{ runner.temp }}/release-assets
+
+      - name: Publish GitHub release
+        shell: bash
+        env:
+          GH_REPO: ${{ github.repository }}
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          RELEASE_TAG: ${{ needs.validate-release.outputs.release_tag }}
+          RELEASE_NOTES: |
+            Download the Marlin installer for your platform.
+
+            **macOS** users can choose `macos_arm64` for Apple Silicon or `macos_amd64` for Intel.
+            **Linux** users can choose `linux_amd64` or `linux_arm64`.
+        run: |
+          set -euo pipefail
+          ASSET_DIR="$RUNNER_TEMP/release-assets"
+          VERSION="${RELEASE_TAG#v}"
+          assets=(
+            "$ASSET_DIR"/marlin_"$VERSION"_macos_{arm64,amd64}.{dmg,app.tar.gz}
+            "$ASSET_DIR"/marlin_"$VERSION"_linux_amd64.{deb,rpm,AppImage}
+            "$ASSET_DIR"/marlin_"$VERSION"_linux_arm64.deb
+          )
+          for asset in "${assets[@]}"; do
+            if [ ! -s "$asset" ]; then
+              echo "::error::Missing or empty release asset: $asset"
+              exit 1
+            fi
+          done
+
+          existing=$(gh api --paginate "repos/$GH_REPO/releases?per_page=100" --jq '
+            .[] | select(.tag_name == env.RELEASE_TAG)')
+          if [ -z "$existing" ]; then
+            gh release create "$RELEASE_TAG" "${assets[@]}" \
+              --verify-tag --title "$RELEASE_TAG" --generate-notes --notes "$RELEASE_NOTES"
+            exit 0
+          fi
+
+          # --clobber deletes a file before uploading its replacement. Only use
+          # it to clear an unfinished upload, never for a working installer.
+          uploaded() {
+            jq -e --arg name "${1##*/}" \
+              'any(.assets[]; .name == $name and .state == "uploaded" and .size > 0)' >/dev/null
+          }
+          missing=()
+          unfinished=()
+          for asset in "${assets[@]}"; do
+            if uploaded "$asset" <<< "$existing"; then
+              continue
+            elif jq -e --arg name "${asset##*/}" 'any(.assets[]; .name == $name)' <<< "$existing" >/dev/null; then
+              unfinished+=("$asset")
+            else
+              missing+=("$asset")
+            fi
+          done
+          if [ "${#missing[@]}" -gt 0 ]; then
+            gh release upload "$RELEASE_TAG" "${missing[@]}"
+          fi
+          if [ "${#unfinished[@]}" -gt 0 ]; then
+            gh release upload "$RELEASE_TAG" "${unfinished[@]}" --clobber
+          fi
+
+          # A maintainer preparing an announcement decides when it goes public.
+          if jq -e '.draft and .author.login == "github-actions[bot]"' <<< "$existing" >/dev/null; then
+            release_id=$(jq -r '.id' <<< "$existing")
+            release=$(gh api "repos/$GH_REPO/releases/$release_id")
+            for asset in "${assets[@]}"; do
+              if ! uploaded "$asset" <<< "$release"; then
+                echo "::error::Release asset not uploaded: ${asset##*/}"
+                exit 1
+              fi
+            done
+            gh release edit "$RELEASE_TAG" --draft=false --verify-tag
+          fi
+
   dry-run-changes:
     name: Detect changes the dry run builds
-    if: ${{ github.event_name == 'pull_request' || github.ref == 'refs/heads/master' }}
+    if: ${{ github.event_name == 'pull_request' || (github.event_name == 'push' && github.ref == 'refs/heads/master') }}
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -594,6 +522,7 @@ jobs:
               - 'tsconfig.node.json'
               - 'scripts/**'
               - '.github/workflows/release.yml'
+              - '.github/workflows/release-tag.yml'
 
   release-dry-run:
     name: Dry Run (${{ matrix.arch }}-${{ matrix.target }})
@@ -604,36 +533,13 @@ jobs:
     if: ${{ needs.dry-run-changes.outputs.build == 'true' }}
     runs-on: ${{ matrix.os }}
     env:
+      # A dry run has no release tag, so exercise set-release-version.mjs with a sample tag.
+      RELEASE_TAG: v0.1.0
       # Keep in step with the release job. See the comment there.
       MACOSX_DEPLOYMENT_TARGET: '10.13'
     strategy:
       fail-fast: false
-      matrix:
-        include:
-          # macOS Apple Silicon (M1/M2/M3)
-          - os: macos-15
-            target: aarch64-apple-darwin
-            arch: arm64
-            rust-targets: aarch64-apple-darwin
-            smb: true
-          # macOS Intel
-          - os: macos-15-intel
-            target: x86_64-apple-darwin
-            arch: x86_64
-            rust-targets: x86_64-apple-darwin
-            smb: false
-          # Linux x86_64
-          - os: ubuntu-24.04
-            target: x86_64-unknown-linux-gnu
-            arch: x86_64
-            rust-targets: x86_64-unknown-linux-gnu
-            smb: true
-          # Linux arm64
-          - os: ubuntu-24.04-arm
-            target: aarch64-unknown-linux-gnu
-            arch: arm64
-            rust-targets: aarch64-unknown-linux-gnu
-            smb: true
+      matrix: *build-targets
     steps:
       - name: Checkout code
         uses: actions/checkout@v7
@@ -679,34 +585,13 @@ jobs:
         run: |
           brew install samba
 
-      # The npm cache key leaves out the version, which every release changes.
-      - name: Normalize npm lockfile for caching
-        run: |
-          python3 - <<'PY'
-          import json
-          from pathlib import Path
-
-          src = Path('package-lock.json')
-          data = json.loads(src.read_text())
-
-          data['version'] = ''
-          root_pkg = data.get('packages', {}).get('')
-          if isinstance(root_pkg, dict):
-            root_pkg['version'] = ''
-
-          Path('package-lock.ci.json').write_text(
-            json.dumps(data, sort_keys=True, separators=(',', ':'))
-          )
-          PY
-
       - uses: actions/setup-node@v7
         with:
           node-version: '24'
           cache: npm
-          cache-dependency-path: package-lock.ci.json
 
       - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@stable
+        uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
         with:
           toolchain: stable
           targets: ${{ matrix.rust-targets }}
@@ -716,7 +601,6 @@ jobs:
         with:
           workspaces: |
             src-tauri -> target
-          # The release and the dry run share this cache. A new version in the key starts it over.
           shared-key: release-v2-${{ matrix.target }}
           cache-all-crates: true
           cache-workspace-crates: true
@@ -757,6 +641,8 @@ jobs:
       # The build writes the license texts with it. Does nothing when the Rust cache restored this version.
       - name: Install cargo-about
         run: npm run install:cargo-about
+
+      - *set-version
 
       - name: Clean up stale build artifacts (macOS)
         if: runner.os == 'macOS'
@@ -798,7 +684,7 @@ jobs:
           # linuxdeploy needs to find libzpl.so when bundling the AppImage. It runs from
           # another folder, so the path must be absolute.
           LD_LIBRARY_PATH: ${{ runner.os == 'Linux' && format('{0}/{1}/release', env.CARGO_TARGET_DIR || format('{0}/src-tauri/target', github.workspace), matrix.target) || '' }}
-          # Sign ad hoc, as a release without secrets does, so the check below can verify the signatures.
+          # Sign ad hoc so the check below can verify the signatures without release secrets.
           APPLE_SIGNING_IDENTITY: ${{ runner.os == 'macOS' && '-' || '' }}
 
       - name: Check the bundled mount helper

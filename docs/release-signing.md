@@ -1,22 +1,24 @@
 # Release signing
 
-A release is built, signed, and notarized by `.github/workflows/release.yml`. Pushing a `v*` tag, or running the workflow by hand with a tag, starts it. Signing needs six Apple secrets and two Tauri updater secrets in the repository settings. The build also needs Marlin's Google OAuth client.
+**Push a new tag such as `v1.2.3` on the tip of `master`.** The Mac and Linux installers and the app itself use version `1.2.3`. The build sets the version in its own checkout and leaves the tag and `master` in place.
 
-**Covers:** `.github/workflows/release.yml`, `src-tauri/Entitlements.plist`, `src-tauri/Info.plist`, `src-tauri/tauri.conf.json`, `scripts/check-linux-package-libraries.mjs`, `scripts/check-bundled-licenses.mjs`, `src-tauri/build.rs`
-**Checked against the code:** 2026-11-29
+**Covers:** `.github/workflows/release-tag.yml`, `.github/workflows/release.yml`, `scripts/set-release-version.mjs`, `scripts/install.sh`, `scripts/install.mjs`, `src-tauri/Entitlements.plist`, `src-tauri/Info.plist`, `src-tauri/tauri.conf.json`, `scripts/check-linux-package-libraries.mjs`, `scripts/check-bundled-licenses.mjs`, `src-tauri/build.rs`, `src-tauri/src/menu.rs`
+**Checked against the code:** 2026-12-16
 
-## What the workflow does
+## How to release
 
-| Job               | Runs when                                                       | Does                                                                                                                                                      |
-| ----------------- | --------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `sync-version`    | a `v*` tag, or a manual run with a tag                          | Writes the version into `package.json` and `tauri.conf.json`, commits it, and makes sure the tag exists.                                                  |
-| `release`         | after `sync-version`, never on a PR                             | Builds the helpers, builds and publishes installers, and on macOS signs, makes a DMG, and notarizes it.                                                   |
-| `dry-run-changes` | every PR and every push to `master`                             | Checks which files changed and decides whether the dry run needs to build.                                                                                |
-| `release-dry-run` | a PR or a push to `master` that changes something in the bundle | Builds the bundle without publishing, and checks its mount helper, the Linux package libraries, and the license texts. It also keeps the Rust cache warm. |
+Use `v` and three numbers separated by dots, with no leading zeros. A lightweight or annotated tag works. To create the tag from GitHub instead, choose **Actions → Release → Run workflow**, select `master` and enter the tag. A manual run creates a missing tag at the commit the run started on. GitHub's workflow token creates the tag without starting a second build.
 
-The first `release` job to publish creates the GitHub release. Its title is the tag. Its notes are the download line from the workflow, then GitHub's generated notes: the PRs merged since the previous release (`generateReleaseNotes` in "Build and publish installers").
+A tag push starts **Release Tag**. That workflow checks only that the tag is new. It checks out no code and uses no secrets. GitHub then runs **Release** from `master` through [`workflow_run`](https://docs.github.com/en/actions/reference/workflows-and-actions/events-that-trigger-workflows#workflow_run).
 
-Build targets:
+1. `validate-release` checks the source workflow, repository and tag. The commit that started Release Tag and the commit the tag names must both match the tip of `master` when Release starts. A manual run also rejects an existing tag on any other commit. If `master` moves before Release starts, check the new tip and use a fresh tag. To retry a failed build of the same commit, rerun **Release**.
+2. `check-release-secrets` requires all eight [release settings](#secrets) before any platform builds. It also rejects the ad hoc signing identity `-`.
+3. Each `release` job checks out that commit by SHA with read-only access. `scripts/set-release-version.mjs` writes the tag's version into `package.json`, both root entries in `package-lock.json`, and `src-tauri/tauri.conf.json`. **About Marlin** reads the packaged version from Tauri. Each job builds and checks its packages, signs and notarizes on macOS, then uploads one Actions artifact.
+4. `publish` waits for all four jobs. It checks that all eight files from this run are present and nonempty. For a new release, `gh release create` uploads the files to a draft before publishing it with generated notes. For an existing release it keeps already uploaded, nonempty files unchanged, uploads missing ones, replaces only unfinished placeholders, and keeps the title and notes. The job publishes a draft only if GitHub Actions created it and all eight files are uploaded and nonempty. A draft you saved stays private.
+
+A pull request or push to `master` starts `dry-run-changes`. When the bundle's inputs change, `release-dry-run` builds all four targets with the sample tag `v0.1.0`, checks the packages and publishes nothing. The dry run uses no release secrets, so it signs ad hoc and has no Google sign-in client.
+
+## Build targets
 
 | Target                      | Runner                    | SMB helper | Mount helper |
 | --------------------------- | ------------------------- | ---------- | ------------ |
@@ -25,24 +27,24 @@ Build targets:
 | `x86_64-unknown-linux-gnu`  | GitHub `ubuntu-24.04`     | yes        | yes          |
 | `aarch64-unknown-linux-gnu` | GitHub `ubuntu-24.04-arm` | yes        | yes          |
 
-There is no Windows build (issue #135).
+Each Mac build produces a DMG and an `.app.tar.gz` archive. The install scripts choose the DMG for the current processor. Linux x86_64 gets a Debian package, an RPM and an AppImage. Linux arm64 gets a Debian package only, so the scripts show its download link. Windows support is tracked in [#135](https://github.com/StirlingMarketingGroup/marlin/issues/135).
 
 ## The two helpers
 
 Both helpers are Tauri `externalBin` files in `src-tauri/binaries/`. The bundler puts each one beside the app binary.
 
 - **`marlin-smb`** is built by the "Build SMB sidecar" step, on the targets where samba is installed. On the other target the build script leaves an empty placeholder, and that app has no SMB support.
-- **`marlin-mount`** has no step. "Build and publish installers" and "Build Tauri bundle" both run `npm run tauri build`, and that script builds the helper first. See [Mount helper](mount-helper.md#building-and-bundling).
-- **Signing.** On macOS the bundler signs both helpers inside the app, with the hardened runtime and the app's entitlements. In `release`, when a signing identity is set, `marlin-smb` is also signed by its own step before the bundler runs. `marlin-mount` needs `com.apple.security.cs.disable-library-validation` from those entitlements, or it cannot load macFUSE: see [Mount helper](mount-helper.md#building-and-bundling).
-- **The check.** "Check the bundled mount helper" starts `marlin-mount` from the built bundle and verifies the macOS signatures. The dry run signs ad hoc so that the same check runs on a PR. In `release` that step, the Linux package library check, and the license text check run last, after every installer is uploaded: the dry run is the gate, and those steps make a bad release show as a failed job.
+- **`marlin-mount`** has no step. "Build installers" and "Build Tauri bundle" both run `npm run tauri build`, and that script builds the helper first. See [Mount helper](mount-helper.md#building-and-bundling).
+- **Signing.** On macOS the bundler signs both helpers inside the app, with the hardened runtime and the app's entitlements. In `release`, `marlin-smb` is also signed by its own step before the bundler runs. `marlin-mount` needs `com.apple.security.cs.disable-library-validation` from those entitlements, or it cannot load macFUSE: see [Mount helper](mount-helper.md#building-and-bundling).
+- **The check.** "Check the bundled mount helper" starts `marlin-mount` from the built bundle and verifies the macOS signatures. The dry run signs ad hoc so that the same check runs on a PR. A failed check blocks publication.
 
-`release` and `release-dry-run` repeat about 200 lines of the same setup steps. Change both when you change one.
+`release` and `release-dry-run` use the same build dependencies. Change both when you change one.
 
 Both jobs set `MACOSX_DEPLOYMENT_TARGET` to `10.13`. `tauri build` sets that variable from `bundle.macOS.minimumSystemVersion` (default `10.13`), and the plain `cargo build` for a helper does not. When the two disagree, every crate that compiles C is rebuilt by each step. If you set `minimumSystemVersion` in `tauri.conf.json`, change the workflow value to match.
 
 Tauri merges `src-tauri/Info.plist` into the app's `Info.plist`. It holds the text macOS shows when Marlin first reaches a device on the local network: see [macOS Local Network access](location-providers.md#macos-local-network-access).
 
-A newer push cancels a running PR build, but never a `master` build. Only `master` builds save the Rust cache, and a cancelled one would save a partial cache under a key that is never written again. If a cache does get poisoned, delete it with `gh cache delete <id>` and the next `master` build saves a full one.
+A new push to a PR cancels the earlier dry run. Each `master` dry run has its own group and can save a Rust cache for later dry runs. Releases run one at a time per tag. They use fresh GitHub-hosted runners and disable the Actions cache so that another job cannot supply files to a signing job.
 
 The Linux step that installs system packages stops after 10 minutes. It takes one to two minutes. A mirror that stops answering fails the job there, and a rerun gets a new runner.
 
@@ -56,7 +58,7 @@ The dry run is skipped when a change touches nothing that goes into the bundle. 
 | rpm      | `/usr/lib/marlin/libzpl.so` | by the rpath that `build.rs` sets                    |
 | AppImage | `usr/lib/libzpl.so`         | by the rpath that linuxdeploy sets, `$ORIGIN/../lib` |
 
-The two package maps (`deb.files`, `rpm.files`) each name the folder. `build.rs` takes the rpath from the deb map. "Check the libraries in the Linux packages" extracts the deb and the rpm and fails when a program in `usr/bin` needs a library that neither the build machine nor the package's rpath folder holds. The arm64 build makes only the deb, and that job checks only the deb. Both jobs delete the bundle folder before the build, so the check reads the packages that build made.
+The two package maps (`deb.files`, `rpm.files`) each name the folder. `build.rs` takes the rpath from the deb map. "Check the libraries in the Linux packages" extracts the deb and the rpm and fails when a program in `usr/bin` needs a library that neither the build machine nor the package's rpath folder holds. The arm64 build makes only the deb, and that job checks only the deb. The dry run clears the bundle folder after restoring the cache. Release builds start on fresh runners with caching disabled.
 
 The check does not look at the AppImage. It does not install a package on a clean machine. A library the build machine has, and that the package's `depends` does not name, still passes.
 
@@ -66,21 +68,28 @@ Both jobs install cargo-about, because `npm run tauri build` writes the license 
 
 ## Secrets
 
-| Secret                       | Value                                                                                 | Used by                        |
-| ---------------------------- | ------------------------------------------------------------------------------------- | ------------------------------ |
-| `APPLE_CERTIFICATE`          | The Developer ID Application certificate as a base64-encoded `.p12`                   | "Import Apple Certificate"     |
-| `APPLE_CERTIFICATE_PASSWORD` | The password set when exporting the `.p12`                                            | "Import Apple Certificate"     |
-| `APPLE_SIGNING_IDENTITY`     | The certificate's name, such as `Developer ID Application: Example Corp (A1B2C3D4E5)` | codesign steps                 |
-| `APPLE_ID`                   | The Apple ID email                                                                    | "Notarize DMG"                 |
-| `APPLE_PASSWORD`             | An app-specific password for that Apple ID                                            | "Notarize DMG"                 |
-| `APPLE_TEAM_ID`              | The 10-character team ID                                                              | "Notarize DMG"                 |
-| `TAURI_PRIVATE_KEY`          | The Tauri updater signing key                                                         | "Build and publish installers" |
-| `TAURI_KEY_PASSWORD`         | The password for that key                                                             | "Build and publish installers" |
-| `GOOGLE_CLIENT_ID`           | The client ID of Marlin's Google OAuth client                                         | "Build and publish installers" |
-| `GOOGLE_CLIENT_SECRET`       | The client secret of that OAuth client                                                | "Build and publish installers" |
-| `APP_ID`, `APP_PRIVATE_KEY`  | The GitHub App that commits the version bump                                          | `sync-version`                 |
+Restrict the [`release` environment to the `master` branch](https://docs.github.com/en/actions/reference/workflows-and-actions/deployments-and-environments#deployment-branches-and-tags). Leave tags out of its allowlist. A repository or organization secret shared with Marlin can be read by a workflow on another branch even if the release job names an environment.
 
-Without `APPLE_CERTIFICATE` the import step is skipped. Without `APPLE_SIGNING_IDENTITY` the build signs ad hoc (`-`), which Gatekeeper does not accept. Without both Google secrets the `release` job stops at its first step, "Check the Google sign-in client": the app would build but could not sign in to Google. The dry run does not get them, so its bundle has no OAuth client.
+Set these eight values in `release`.
+
+| Secret                       | Value                                                                                 | Used by                    |
+| ---------------------------- | ------------------------------------------------------------------------------------- | -------------------------- |
+| `APPLE_CERTIFICATE`          | The Developer ID Application certificate as a base64-encoded `.p12`                   | "Import Apple Certificate" |
+| `APPLE_CERTIFICATE_PASSWORD` | The password set when exporting the `.p12`                                            | "Import Apple Certificate" |
+| `APPLE_SIGNING_IDENTITY`     | The certificate's name, such as `Developer ID Application: Example Corp (A1B2C3D4E5)` | codesign steps             |
+| `APPLE_ID`                   | The Apple ID email                                                                    | "Notarize DMG (macOS)"     |
+| `APPLE_PASSWORD`             | An app-specific password for that Apple ID                                            | "Notarize DMG (macOS)"     |
+| `APPLE_TEAM_ID`              | The 10-character team ID                                                              | "Notarize DMG (macOS)"     |
+| `GOOGLE_CLIENT_ID`           | The client ID of Marlin's Google OAuth client                                         | "Build installers"         |
+| `GOOGLE_CLIENT_SECRET`       | The client secret of that OAuth client                                                | "Build installers"         |
+
+### GitHub settings for administrators
+
+1. Set the environment secrets from their original sources. Use the replacement Apple credentials tracked in #797. Verify the environment rules and secret names before removing any other copies.
+2. Once the new workflows are on `master`, remove Marlin from the access list for `APP_PRIVATE_KEY` and the access lists for the six `APPLE_*` secrets. Keep other repositories' access intact. The organization-wide `APP_ID` is a public identifier.
+3. Remove the repository copies of the two Google client settings. Confirm you have any needed backups before removing `TAURI_PRIVATE_KEY`, `TAURI_KEY_PASSWORD`, and `GOOGLE_SERVICE_ACCOUNT_KEY`. No workflow uses those three. Marlin checks GitHub for updates and does not publish Tauri updater signatures.
+4. Remove only the `smg-actions` integration (ID `376496`) from the `master` ruleset's bypass list. Require pull requests for `master`. Block updates and deletions of `v*` tags, while allowing creation.
+5. Choose read-only default workflow permissions and turn off **Allow GitHub Actions to create and approve pull requests**. Verify Marlin has no repository secrets or inherited private keys or signing secrets.
 
 ## Setting up Apple signing from nothing
 
@@ -91,7 +100,7 @@ You need a paid Apple Developer Program membership.
 3. **Encode it.** `base64 -i path/to/certificate.p12 | pbcopy` puts the value for `APPLE_CERTIFICATE` on the clipboard.
 4. **Make an app-specific password.** At [appleid.apple.com](https://appleid.apple.com/), under App-Specific Passwords. This is `APPLE_PASSWORD`.
 5. **Find the team ID.** At [developer.apple.com/account](https://developer.apple.com/account), under Membership Details.
-6. **Add the secrets** in the repository: Settings → Secrets and variables → Actions.
+6. **Add the secrets** under Settings → Environments → `release` → Environment secrets.
 7. **Check it.** Run a release and read the log. "Import Apple Certificate" succeeds, the codesign steps pass, and `notarytool` ends with "Accepted".
 
 A local `npm run tauri build` signs with the Developer ID certificate in your keychain when one is installed.
