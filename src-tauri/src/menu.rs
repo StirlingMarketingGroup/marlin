@@ -65,34 +65,16 @@ pub fn create_menu<R: Runtime>(
         .build(app)?;
 
     // Create App submenu (appears under app name on macOS)
+    let app_submenu = SubmenuBuilder::new(app, "Marlin")
+        .about(Some(AboutMetadata {
+            name: Some("Marlin".to_string()),
+            version: Some(app.package_info().version.to_string()),
+            ..Default::default()
+        }))
+        .separator();
     #[cfg(target_os = "macos")]
-    let app_submenu = SubmenuBuilder::new(app, "Marlin")
-        .about(Some(AboutMetadata {
-            name: Some("Marlin".to_string()),
-            version: Some("0.1.0".to_string()),
-            ..Default::default()
-        }))
-        .separator()
-        .item(&preferences_item)
-        .text("menu:reset_folder_defaults", "Reset Folder Defaults...")
-        .text("menu:clear_thumbnail_cache", "Clear Thumbnail Cache...")
-        .separator()
-        .services()
-        .separator()
-        .hide()
-        .hide_others()
-        .separator()
-        .quit()
-        .build()?;
-
-    #[cfg(not(target_os = "macos"))]
-    let app_submenu = SubmenuBuilder::new(app, "Marlin")
-        .about(Some(AboutMetadata {
-            name: Some("Marlin".to_string()),
-            version: Some("0.1.0".to_string()),
-            ..Default::default()
-        }))
-        .separator()
+    let app_submenu = app_submenu.item(&preferences_item);
+    let app_submenu = app_submenu
         .text("menu:reset_folder_defaults", "Reset Folder Defaults...")
         .text("menu:clear_thumbnail_cache", "Clear Thumbnail Cache...")
         .separator()

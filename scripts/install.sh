@@ -64,7 +64,13 @@ case "$OS" in
   Darwin)
     require hdiutil
     require sudo
-    ASSET=$(select_asset '_universal\.dmg$') || fatal "Unable to locate macOS DMG asset."
+    case "$ARCH" in
+      arm64|aarch64) ARCH_SUFFIX="arm64" ;;
+      x86_64|amd64) ARCH_SUFFIX="amd64" ;;
+      *) fatal "Unsupported macOS CPU architecture '$ARCH'." ;;
+    esac
+    ASSET=$(select_asset "_macos_${ARCH_SUFFIX}\\.dmg$" || select_asset '_universal\.dmg$' || true)
+    [[ -n "$ASSET" ]] || fatal "Unable to locate macOS DMG asset for $ARCH."
     URL="https://github.com/${REPO}/releases/download/${TAG}/${ASSET}"
     DEST="/Applications/Marlin.app"
     DMG="$TMPDIR/$ASSET"
@@ -83,20 +89,20 @@ case "$OS" in
     ;;
   Linux)
     case "$ARCH" in
-      x86_64|amd64)
-        ASSET=$(select_asset '_amd64\.AppImage$')
-        ;;
-      aarch64|arm64)
-        ASSET=$(select_asset '_aarch64\.AppImage$') || ASSET=$(select_asset '_arm64\.AppImage$')
-        ;;
-      armv7l|armhf)
-        fatal "32-bit ARM is not supported yet."
-        ;;
-      *)
-        fatal "Unsupported CPU architecture '$ARCH'."
-        ;;
+      x86_64|amd64) ARCH_PATTERN="amd64" ;;
+      aarch64|arm64) ARCH_PATTERN="(aarch64|arm64)" ;;
+      armv7l|armhf) fatal "32-bit ARM is not supported yet." ;;
+      *) fatal "Unsupported CPU architecture '$ARCH'." ;;
     esac
-    [[ -n "$ASSET" ]] || fatal "Unable to locate Linux AppImage asset for $ARCH."
+    ASSET=$(select_asset "_${ARCH_PATTERN}\\.AppImage$" || true)
+    if [[ -z "$ASSET" ]]; then
+      DEB_ASSET=$(select_asset "_${ARCH_PATTERN}\\.deb$" || true)
+      if [[ -n "$DEB_ASSET" ]]; then
+        DEB_URL="https://github.com/${REPO}/releases/download/${TAG}/${DEB_ASSET}"
+        fatal "No Linux AppImage is published for $ARCH in ${TAG}. Download the Debian package (.deb) instead: ${DEB_URL}"
+      fi
+      fatal "Unable to locate Linux AppImage asset for $ARCH."
+    fi
     URL="https://github.com/${REPO}/releases/download/${TAG}/${ASSET}"
     DEST="/usr/local/bin/marlin"
     echo "Downloading ${ASSET}..."

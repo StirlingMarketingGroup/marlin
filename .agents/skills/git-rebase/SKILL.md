@@ -1,6 +1,6 @@
 ---
 name: git-rebase
-description: Performs git rebases with intelligent conflict resolution through commit message analysis. This skill should be used when rebasing branches, updating feature branches with latest main/master, resolving rebase conflicts, cleaning up commit history with interactive rebase, or when the user mentions "rebase", "squash commits", "update my branch", or has merge/rebase conflicts to resolve.
+description: Performs git rebases with intelligent conflict resolution through commit message analysis. This skill should be used when rebasing branches, updating feature branches with latest master, resolving rebase conflicts, cleaning up commit history with interactive rebase, or when the user mentions "rebase", "squash commits", "update my branch", or has merge/rebase conflicts to resolve.
 ---
 
 # Git Rebase Assistant
@@ -11,7 +11,7 @@ Performs safe, effective rebases with intelligent conflict detection and resolut
 
 **Never resolve a conflict mechanically.** Before touching any conflict:
 
-1. Understand what master/main changed and WHY
+1. Understand what master changed and WHY
 2. Understand what the feature branch changed and WHY
 3. Only then decide how to combine the changes
 
@@ -20,7 +20,7 @@ Performs safe, effective rebases with intelligent conflict detection and resolut
 ```
 User request
     │
-    ├─► "rebase", "update branch", "get latest main"
+    ├─► "rebase", "update branch", "get latest master"
     │       └─► Full Rebase Workflow (below)
     │
     ├─► Conflict during rebase
@@ -50,33 +50,33 @@ git branch backup/$(git branch --show-current)-$(date +%Y%m%d-%H%M%S)
 
 ### Step 3: Gather Full Context (MANDATORY)
 
-Run `scripts/rebase-context.sh` or manually gather:
+From the checkout root, run `bash .agents/skills/git-rebase/scripts/rebase-context.sh` or use the commands below.
 
 ```bash
-# What's NEW in main since we branched?
-git log --oneline HEAD..origin/main
+# What's NEW in master since we branched?
+git log --oneline HEAD..origin/master
 
 # What are OUR commits?
-git log --oneline origin/main..HEAD
+git log --oneline origin/master..HEAD
 
 # Files likely to conflict
-git diff --name-only origin/main...HEAD
+git diff --name-only origin/master...HEAD
 
 # Preview specific file changes on BOTH sides
-git log -p origin/main..HEAD -- <file>   # Our changes to file
-git log -p HEAD..origin/main -- <file>   # Their changes to file
+git log -p origin/master..HEAD -- <file>   # Our changes to file
+git log -p HEAD..origin/master -- <file>   # Their changes to file
 ```
 
 **Read the commit messages.** Understand:
-- What problems were solved in main?
+- What problems were solved in master?
 - What new patterns/APIs were introduced?
 - What assumptions might have changed?
 
 ### Step 4: Execute Rebase
 
 ```bash
-git rebase origin/main           # Standard
-git rebase -i origin/main        # Interactive (for squashing/reordering)
+git rebase origin/master           # Standard
+git rebase -i origin/master        # Interactive (for squashing/reordering)
 ```
 
 ### Step 5: Handle Conflicts
@@ -114,11 +114,11 @@ For each conflicted file:
 # 1. See the conflict
 git diff --name-only --diff-filter=U    # List conflicted files
 
-# 2. Understand THEIR side (what main added)
-git log -p ORIG_HEAD..origin/main -- <conflicted-file>
+# 2. Understand THEIR side (what master added)
+git log -p ORIG_HEAD..origin/master -- <conflicted-file>
 
 # 3. Understand OUR side (what we're replaying)
-git log -p origin/main..ORIG_HEAD -- <conflicted-file>
+git log -p origin/master..ORIG_HEAD -- <conflicted-file>
 ```
 
 ### Resolution Strategies
@@ -136,11 +136,11 @@ git log -p origin/main..ORIG_HEAD -- <conflicted-file>
 **Read `references/ours-vs-theirs.md` - this is critical.**
 
 During rebase, the meaning is REVERSED from merge:
-- `--ours` = the base branch (main)
+- `--ours` = the base branch (master)
 - `--theirs` = your commits being replayed
 
 ```bash
-# Accept main's version (during rebase)
+# Accept master's version (during rebase)
 git checkout --ours <file>
 
 # Accept our feature branch version (during rebase)
@@ -154,7 +154,7 @@ git add <resolved-files>
 git rebase --continue
 
 # Run tests after EACH commit if possible
-git rebase -i --exec "npm test" origin/main
+git rebase -i --exec "npm run test:run" origin/master
 ```
 
 ## Interactive Rebase Workflow
@@ -162,7 +162,7 @@ git rebase -i --exec "npm test" origin/main
 For squashing, reordering, or editing commits:
 
 ```bash
-git rebase -i origin/main     # Rebase onto main
+git rebase -i origin/master     # Rebase onto master
 git rebase -i HEAD~5          # Edit last 5 commits
 ```
 
@@ -207,19 +207,19 @@ git reset --hard HEAD@{n}
 git commit --fixup=<commit-hash>
 
 # Later, autosquash during rebase
-git rebase -i --autosquash origin/main
+git rebase -i --autosquash origin/master
 ```
 
 ### Run Tests After Each Commit
 
 ```bash
-git rebase -i --exec "npm test" origin/main
+git rebase -i --exec "npm run test:run" origin/master
 ```
 
 ### Preserve Merge Commits
 
 ```bash
-git rebase --rebase-merges origin/main
+git rebase --rebase-merges origin/master
 ```
 
 ### Enable Rerere (Reuse Recorded Resolution)

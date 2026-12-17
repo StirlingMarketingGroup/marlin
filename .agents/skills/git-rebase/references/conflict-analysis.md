@@ -13,11 +13,11 @@ This misses the point. **Conflicts are communication.** They tell you that two p
 
 Before touching any conflict, answer these questions:
 
-### 1. What was main trying to accomplish?
+### 1. What was master trying to accomplish?
 
 ```bash
-# Find the commit(s) that touched this file in main
-git log -p ORIG_HEAD..origin/main -- <conflicted-file>
+# Find the commit(s) that touched this file in master
+git log -p ORIG_HEAD..origin/master -- <conflicted-file>
 ```
 
 Look for:
@@ -30,7 +30,7 @@ Look for:
 
 ```bash
 # Find our commits that touched this file
-git log -p origin/main..ORIG_HEAD -- <conflicted-file>
+git log -p origin/master..ORIG_HEAD -- <conflicted-file>
 ```
 
 Look for:
@@ -60,7 +60,7 @@ Main has already been merged and likely deployed. Your code needs to work with t
 
 ```bash
 # See what changed in the function/API
-git diff ORIG_HEAD..origin/main -- <file>
+git diff ORIG_HEAD..origin/master -- <file>
 ```
 
 ### Type 2: Both Added to Same Location
@@ -95,7 +95,7 @@ import { newFeatureB } from './features';
 **Resolution principle:** Always run tests after each commit in the rebase.
 
 ```bash
-git rebase -i --exec "npm test" origin/main
+git rebase -i --exec "npm run test:run" origin/master
 ```
 
 ### Type 4: Delete vs Modify Conflict
@@ -108,7 +108,7 @@ git rebase -i --exec "npm test" origin/main
 
 ```bash
 # Find the deletion commit
-git log --diff-filter=D --summary ORIG_HEAD..origin/main -- <file>
+git log --diff-filter=D --summary ORIG_HEAD..origin/master -- <file>
 ```
 
 If main deleted it intentionally:
@@ -142,8 +142,8 @@ For each conflicted file:
 git diff --name-only --diff-filter=U
 
 # For each file, understand both sides
-git log -p ORIG_HEAD..origin/main -- <file>    # Main's changes
-git log -p origin/main..ORIG_HEAD -- <file>    # Our changes (before rebase started)
+git log -p ORIG_HEAD..origin/master -- <file>    # Changes on master
+git log -p origin/master..ORIG_HEAD -- <file>    # Our changes (before rebase started)
 ```
 
 ### Step 2: Categorize the Conflict
