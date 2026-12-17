@@ -2,7 +2,7 @@
 
 Marlin is a desktop file browser. The frontend is React + TypeScript + Tailwind in `src/`. The backend is Rust + Tauri 2 in `src-tauri/`.
 
-This file holds the rules that always apply. Everything longer lives in the wiki under `docs/`. **Read [`docs/index.md`](docs/index.md) before you start a task**, then read the pages it routes you to. `CLAUDE.md` imports this file, so there is one rule set.
+This file holds the rules that always apply. Everything longer lives in the wiki under `docs/`. **Read [`docs/index.md`](docs/index.md) before you start a task**, then read the pages it routes you to. `CLAUDE.md` imports this file, so there is one rule set. Shared project skills live in [`.agents/skills/`](.agents/skills/).
 
 ## Read before you touch
 

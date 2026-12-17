@@ -1,11 +1,11 @@
 #!/bin/bash
 # rebase-context.sh - Gather full context before rebasing
 # Usage: ./rebase-context.sh [base-branch]
-# Default base-branch: origin/main
+# Default base-branch: origin/master
 
 set -e
 
-BASE_BRANCH="${1:-origin/main}"
+BASE_BRANCH="${1:-origin/master}"
 CURRENT_BRANCH=$(git branch --show-current)
 
 echo "=============================================="

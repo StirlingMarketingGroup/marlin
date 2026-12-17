@@ -141,7 +141,7 @@ Run these commands to find documentation files in the repo:
 
 ```bash
 # Find all README and documentation files
-git ls-files '*.md' 'CLAUDE.md' 'AGENTS.md' '**/*.md'
+git ls-files '*.md' 'AGENTS.md' '**/*.md'
 
 # See which docs are near the files you changed
 git diff --name-only $(git merge-base HEAD origin/master)..HEAD | xargs -I{} dirname {} | sort -u | while read dir; do
@@ -152,9 +152,9 @@ done
 **For each documentation file found, check whether your changes require updates to:**
 
 - **README files** - Do new features, config changes, or API changes need documenting?
-- **CLAUDE.md / AGENTS.md** - Do new patterns, commands, or conventions need recording?
+- **AGENTS.md** - Do new patterns, commands, or conventions need recording?
 - **Inline docs** (e.g., `docs/`, `references/`) - Are there guides that reference changed behavior?
-- **Skill files** (`.claude/skills/`) - Do any skills reference patterns or code you changed?
+- **Skill files** (`.agents/skills/`) - Do any skills reference patterns or code you changed?
 - **Config examples** - Do example configs (`.example`, `.sample`) need updating to reflect new options?
 - **API documentation** - Do endpoint docs match the current request/response shape?
 
@@ -189,7 +189,7 @@ Before creating the PR, verify:
 - [ ] **Screenshots, Not checked, Not fixed** - Each UI change, out-of-reach check, and unfixed defect is under its heading
 - [ ] **Issue search completed** - You searched GitHub issues with relevant keywords
 - [ ] **Issue links checked** - `Closes #XXX` for each issue this PR resolves. If it resolves none, you asked the user
-- [ ] **Documentation checked** - You reviewed README files, CLAUDE.md, AGENTS.md, and other docs near changed files for anything that needs updating based on the diff
+- [ ] **Documentation checked** - You reviewed README files, AGENTS.md, and other docs near changed files for anything that needs updating based on the diff
 
 ## Common Mistakes to Avoid
 

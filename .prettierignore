@@ -6,3 +6,4 @@ playwright-report
 src-tauri/target
 src-tauri/gen
 .claude
+.agents/skills
