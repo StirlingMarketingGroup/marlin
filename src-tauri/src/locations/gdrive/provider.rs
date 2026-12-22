@@ -78,9 +78,13 @@ impl GoogleDriveProvider {
     async fn create_hub(&self, email: &str) -> Result<DriveHubType, String> {
         let access_token = ensure_valid_token(email).await?;
 
+        let crypto_provider = rustls::crypto::CryptoProvider::get_default()
+            .cloned()
+            .ok_or("No TLS crypto provider is installed")?;
+
         // Use the hyper client compatible with google_drive3 v7 (hyper 1.x via hyper-util)
         let connector = google_drive3::hyper_rustls::HttpsConnectorBuilder::new()
-            .with_native_roots()
+            .with_provider_and_native_roots(crypto_provider)
             .map_err(|e| format!("Failed to load native roots: {}", e))?
             .https_or_http()
             .enable_http1()
