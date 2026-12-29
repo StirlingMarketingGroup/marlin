@@ -53,7 +53,7 @@ tauri-plugin-dialog = "=2.8.3"
 tauri-plugin-drag = "2.1.1"
 tauri-plugin-opener = "2.5.4"
 tauri-plugin-wdio-webdriver = { version = "1.5.1", optional = true }
-git2 = { version = "0.21", default-features = false, features = ["https", "vendored-openssl"] }
+git2 = { version = "0.22", default-features = false, features = ["https", "vendored-openssl"] }
 chrono = { version = "0.4", features = ["serde"] }
 dirs = "7.0"
 tokio = { version = "1.50", features = ["full"] }
