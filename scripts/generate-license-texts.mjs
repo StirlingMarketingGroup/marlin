@@ -18,8 +18,9 @@ import { shippingPackages } from './check-licenses.mjs';
 // `comment` marks a source file whose license is its opening comment.
 const CRATE_FILES = [
   { crate: 'unrar_sys', name: 'UnRAR', file: 'vendor/unrar/license.txt' },
+  // Holds the PCRE2 license too, in full.
   { crate: 'libgit2-sys', name: 'libgit2', file: 'libgit2/COPYING' },
-  { crate: 'libgit2-sys', name: 'PCRE in libgit2', file: 'libgit2/deps/pcre/LICENCE' },
+  { crate: 'libgit2-sys', name: 'reftable in libgit2', file: 'libgit2/deps/reftable/LICENSE' },
   {
     crate: 'libgit2-sys',
     name: 'xhistogram.c in libgit2',

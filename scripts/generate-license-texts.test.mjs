@@ -71,20 +71,27 @@ describe('crateFilesSection', () => {
     expect(text).not.toContain('OpenSSL');
   });
 
-  it('takes only the opening comment of a source file', () => {
+  it('takes the libgit2 texts, and only the opening comment of a source file', () => {
     dir = tempDir();
     fs.mkdirSync(path.join(dir, 'libgit2', 'deps', 'xdiff'), { recursive: true });
     fs.writeFileSync(path.join(dir, 'libgit2', 'COPYING'), 'libgit2 license text');
-    fs.mkdirSync(path.join(dir, 'libgit2', 'deps', 'pcre'));
-    fs.writeFileSync(path.join(dir, 'libgit2', 'deps', 'pcre', 'LICENCE'), 'pcre license text');
+    const reftable = path.join(dir, 'libgit2', 'deps', 'reftable', 'LICENSE');
+    fs.mkdirSync(path.dirname(reftable));
+    fs.writeFileSync(reftable, 'reftable license text');
     fs.writeFileSync(
       path.join(dir, 'libgit2', 'deps', 'xdiff', 'xhistogram.c'),
       '/*\n * Copyright (C) 2010, Google Inc.\n */\n\n#include "xinclude.h"\n/* later */\n'
     );
-    const text = crateFilesSection([{ name: 'libgit2-sys', version: '0.18.5', dir }]);
+    const packages = [{ name: 'libgit2-sys', version: '0.19.0+2.0.0', dir }];
+    const text = crateFilesSection(packages);
+    expect(text).toContain('libgit2 license text');
+    expect(text).toContain('reftable license text');
     expect(text).toContain('Copyright (C) 2010, Google Inc.');
     expect(text).not.toContain('#include');
     expect(text).not.toContain('later');
+
+    fs.rmSync(reftable);
+    expect(() => crateFilesSection(packages)).toThrow(/reftable/);
   });
 
   it('throws when the crate is in the graph and its license file is missing', () => {
