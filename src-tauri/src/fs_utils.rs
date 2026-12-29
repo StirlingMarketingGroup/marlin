@@ -75,7 +75,7 @@ pub fn get_fs_info(path: &Path) -> Result<FsInfo, String> {
         })
         .unwrap_or_default();
 
-    // Type names as /proc/self/mountinfo shows them on real mounts (Linux 7.0, 2026-11-24): `nfs`, `nfs4`, `cifs`, `smb3`, and `fuse.sshfs`. Marlin's mounts are `fuse.marlin`, or `fuse` when mounted as root. `9p` (a VM's shared folder, WSL2's `/mnt/c`), `virtiofs` and `vboxsf` (a VM's shared folder), and the network and cluster filesystems `ceph`, `afs`, `coda`, `lustre`, `beegfs`, `gpfs`, and `pvfs2` (OrangeFS) are the type names their kernel modules register, not checked on a real mount.
+    // Type names as /proc/self/mountinfo shows them on real mounts (Linux 7.0, 2026-11-24): `nfs`, `nfs4`, `cifs`, `smb3`, and `fuse.sshfs`. Marlin's mounts are `fuse.marlin`. `9p` (a VM's shared folder, WSL2's `/mnt/c`), `virtiofs` and `vboxsf` (a VM's shared folder), and the network and cluster filesystems `ceph`, `afs`, `coda`, `lustre`, `beegfs`, `gpfs`, and `pvfs2` (OrangeFS) are the type names their kernel modules register, not checked on a real mount.
     let is_network_or_fuse = matches!(
         fs_type.as_str(),
         "nfs"
