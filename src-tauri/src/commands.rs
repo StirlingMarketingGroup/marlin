@@ -1,7 +1,7 @@
 use base64::Engine as _;
 use chrono::{DateTime, Utc};
 use dirs;
-use git2::{Branch, BranchType, ErrorCode as GitErrorCode, Oid, Repository, Status, StatusOptions};
+use git2::{BranchType, ErrorCode as GitErrorCode, Oid, Repository, Status, StatusOptions};
 use log::{info, warn};
 use once_cell::sync::Lazy;
 use serde::{Deserialize, Serialize};
@@ -861,57 +861,64 @@ struct BranchState {
     ahead: u32,
     behind: u32,
     remote_url: Option<String>,
+    remote_branch: Option<String>,
 }
 
+/// The web page of a Git remote, without the credentials, query, or fragment of its URL.
+/// `None` when the URL names no host or no repository.
 fn normalize_remote_url(raw: &str) -> Option<String> {
-    if raw.is_empty() {
+    let trimmed = raw.trim();
+    // Expand the SSH shorthand `git@host:path` before parsing.
+    let url = match trimmed
+        .strip_prefix("git@")
+        .and_then(|rest| rest.split_once(':'))
+    {
+        Some((host, path)) => format!("ssh://{host}/{path}"),
+        None => trimmed.to_string(),
+    };
+    // For `https:///user/repo`, the parser would take `user` as the host.
+    if url.split_once("://")?.1.starts_with('/') {
         return None;
     }
 
-    let trimmed = raw.trim();
-
-    if trimmed.starts_with("http://") || trimmed.starts_with("https://") {
-        return Some(trimmed.trim_end_matches(".git").to_string());
+    let parsed = Url::parse(&url).ok()?;
+    let (scheme, port) = match parsed.scheme() {
+        scheme @ ("http" | "https") => (scheme, parsed.port()),
+        // An SSH or Git port does not serve the web page.
+        "ssh" | "git" => ("https", None),
+        _ => return None,
+    };
+    let host = parsed.host_str()?;
+    let port = port.map(|port| format!(":{port}")).unwrap_or_default();
+    let path = parsed
+        .path()
+        .trim_matches('/')
+        .trim_end_matches(".git")
+        .trim_end_matches('/');
+    if path.is_empty() {
+        return None;
     }
 
-    if trimmed.starts_with("git://") {
-        let without_scheme = trimmed.trim_start_matches("git://");
-        if let Some((host, path)) = without_scheme.split_once('/') {
-            let clean_path = path.trim_end_matches(".git");
-            return Some(format!("https://{host}/{clean_path}"));
-        }
-    }
-
-    if trimmed.starts_with("ssh://") {
-        let without_scheme = trimmed.trim_start_matches("ssh://");
-        let host_and_path = if let Some(idx) = without_scheme.find('@') {
-            &without_scheme[idx + 1..]
-        } else {
-            without_scheme
-        };
-        if let Some((host, path)) = host_and_path.split_once('/') {
-            let clean_path = path.trim_end_matches(".git");
-            return Some(format!("https://{host}/{clean_path}"));
-        }
-    }
-
-    if let Some(rest) = trimmed.strip_prefix("git@") {
-        if let Some((host, path)) = rest.split_once(':') {
-            let clean_path = path.trim_end_matches(".git");
-            return Some(format!("https://{host}/{clean_path}"));
-        }
-    }
-
-    None
+    // An SSH host can hold characters that a web host cannot, so check the result too.
+    Url::parse(&format!("{scheme}://{host}{port}/{path}"))
+        .ok()
+        .map(String::from)
 }
 
-fn upstream_remote_url(repo: &Repository, upstream_branch: &Branch) -> Option<String> {
-    let upstream_name = upstream_branch.name().ok().flatten()?;
-    let trimmed = upstream_name.strip_prefix("refs/remotes/")?;
-    let (remote_name, _) = trimmed.split_once('/')?;
-    let remote = repo.find_remote(remote_name).ok()?;
-    let url = remote.url().ok()?;
-    normalize_remote_url(url)
+/// A branch can track a differently named branch, or a tag with no branch page.
+fn upstream_destination(repo: &Repository, local_ref: &str) -> Option<(String, Option<String>)> {
+    // The branch's config names both, so this works before the first fetch too.
+    let remote_name = repo.branch_upstream_remote(local_ref).ok()?;
+    let merge = repo.branch_upstream_merge(local_ref).ok()?;
+    let remote_name = remote_name.as_str().ok()?;
+    // Git also accepts a URL in place of a remote's name.
+    let remote = repo
+        .find_remote(remote_name)
+        .or_else(|_| repo.remote_anonymous(remote_name))
+        .ok()?;
+    let url = normalize_remote_url(remote.url().ok()?)?;
+    let branch = merge.as_str().ok()?.strip_prefix("refs/heads/");
+    Some((url, branch.map(str::to_string)))
 }
 
 fn fallback_remote_url(repo: &Repository) -> Option<String> {
@@ -924,7 +931,7 @@ fn fallback_remote_url(repo: &Repository) -> Option<String> {
     }
 
     if let Ok(remotes) = repo.remotes() {
-        for name in remotes.iter().filter_map(|name| name.ok().flatten()) {
+        for name in remotes.iter().filter_map(Result::ok) {
             if let Ok(remote) = repo.find_remote(name) {
                 if let Ok(url) = remote.url() {
                     if let Some(normalized) = normalize_remote_url(url) {
@@ -941,22 +948,35 @@ fn fallback_remote_url(repo: &Repository) -> Option<String> {
 fn resolve_branch_state(repo: &Repository) -> BranchState {
     let mut state = BranchState::default();
 
-    let head = match repo.head() {
-        Ok(head) => head,
+    let local_ref = match repo.head() {
+        Ok(head) => {
+            state.name = head.shorthand().ok().map(str::to_string);
+            state.detached = !head.is_branch();
+            state.head_oid = head
+                .target()
+                .or_else(|| head.peel_to_commit().ok().map(|commit| commit.id()));
+            head.name().ok().map(str::to_string)
+        }
+        // Before the first commit, HEAD names a branch that does not exist yet.
+        Err(err) if err.code() == GitErrorCode::UnbornBranch => {
+            let local_ref = repo
+                .find_reference("HEAD")
+                .ok()
+                .and_then(|head| head.symbolic_target().ok().flatten().map(str::to_string));
+            state.name = local_ref
+                .as_deref()
+                .and_then(|name| name.strip_prefix("refs/heads/"))
+                .map(str::to_string);
+            local_ref
+        }
         Err(_) => {
             state.detached = true;
             return state;
         }
     };
 
-    state.name = head.shorthand().ok().map(|s| s.to_string());
-    state.detached = !head.is_branch();
-    state.head_oid = head
-        .target()
-        .or_else(|| head.peel_to_commit().ok().map(|commit| commit.id()));
-
-    if head.is_branch() {
-        if let Ok(short_name) = head.shorthand() {
+    if !state.detached {
+        if let Some(short_name) = state.name.as_deref() {
             if let Ok(local_branch) = repo.find_branch(short_name, BranchType::Local) {
                 if let Ok(upstream_branch) = local_branch.upstream() {
                     if let (Some(local_oid), Some(upstream_oid)) =
@@ -969,15 +989,20 @@ fn resolve_branch_state(repo: &Repository) -> BranchState {
                             state.behind = behind as u32;
                         }
                     }
-
-                    state.remote_url = upstream_remote_url(repo, &upstream_branch);
                 }
             }
         }
     }
 
-    if state.remote_url.is_none() {
-        state.remote_url = fallback_remote_url(repo);
+    match local_ref.and_then(|local_ref| upstream_destination(repo, &local_ref)) {
+        Some((url, branch)) => {
+            state.remote_url = Some(url);
+            state.remote_branch = branch;
+        }
+        None => {
+            state.remote_url = fallback_remote_url(repo);
+            state.remote_branch = state.name.clone();
+        }
     }
 
     state
@@ -1055,6 +1080,7 @@ fn compute_git_status(path: &Path) -> Result<Option<GitStatusResponse>, String> 
         ahead,
         behind,
         remote_url,
+        remote_branch,
     } = resolve_branch_state(&repo);
 
     let mut status_options = StatusOptions::new();
@@ -1062,7 +1088,9 @@ fn compute_git_status(path: &Path) -> Result<Option<GitStatusResponse>, String> 
         .include_untracked(true)
         .recurse_untracked_dirs(true)
         .renames_head_to_index(true)
-        .renames_index_to_workdir(true);
+        .renames_index_to_workdir(true)
+        // Browsing a folder must not write refreshed file times to the Git index.
+        .update_index(false);
 
     let statuses = repo
         .statuses(Some(&mut status_options))
@@ -1085,7 +1113,7 @@ fn compute_git_status(path: &Path) -> Result<Option<GitStatusResponse>, String> 
     }
 
     let remote_branch_url = remote_url.as_ref().and_then(|remote| {
-        build_remote_branch_url(remote, branch_name.as_deref(), detached, head_oid)
+        build_remote_branch_url(remote, remote_branch.as_deref(), detached, head_oid)
     });
 
     Ok(Some(GitStatusResponse {
@@ -8891,6 +8919,209 @@ pub async fn download_and_copy_to_clipboard(
     .map_err(|e| format!("Task join error: {e}"))??;
 
     Ok(())
+}
+
+#[cfg(test)]
+mod git_status_tests {
+    use super::{compute_git_status, normalize_remote_url};
+    use git2::{Repository, Signature};
+    use std::fs::{self, File};
+    use std::path::Path;
+    use std::time::{Duration, SystemTime};
+
+    fn committed_repo(dir: &Path) -> Repository {
+        let repo = Repository::init(dir).unwrap();
+        repo.set_head("refs/heads/main").unwrap();
+        fs::write(dir.join("proof.txt"), "proof").unwrap();
+        let mut index = repo.index().unwrap();
+        index.add_path(Path::new("proof.txt")).unwrap();
+        index.write().unwrap();
+        let tree = repo.find_tree(index.write_tree().unwrap()).unwrap();
+        let author = Signature::now("Test", "test@example.com").unwrap();
+        repo.commit(Some("HEAD"), &author, &author, "first", &tree, &[])
+            .unwrap();
+        drop(tree);
+        repo
+    }
+
+    #[test]
+    fn status_links_to_the_upstream_branch_without_credentials() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = committed_repo(dir.path());
+        repo.remote(
+            "origin",
+            "https://test:placeholder@github.example.test/acme/origin.git",
+        )
+        .unwrap();
+        repo.remote(
+            "team/fork",
+            "https://test:placeholder@github.example.test/acme/fork.git",
+        )
+        .unwrap();
+        let head = repo.head().unwrap();
+        let branch = head.shorthand().unwrap();
+        let mut config = repo.config().unwrap();
+        let remote_key = format!("branch.{branch}.remote");
+        let merge_key = format!("branch.{branch}.merge");
+        config.set_str(&remote_key, "team/fork").unwrap();
+        config
+            .set_str(&merge_key, "refs/heads/release-other")
+            .unwrap();
+        let assert_links = |remote_url: &str, remote_branch: Option<&str>| {
+            let status = compute_git_status(dir.path()).unwrap().unwrap();
+            assert_eq!(status.branch.as_deref(), Some(branch));
+            assert_eq!(status.remote_url.as_deref(), Some(remote_url));
+            assert_eq!(
+                status.remote_branch_url,
+                remote_branch.map(|name| format!("{remote_url}/tree/{name}"))
+            );
+        };
+
+        // Nothing is fetched yet, so the remote-tracking ref does not exist.
+        assert_links(
+            "https://github.example.test/acme/fork",
+            Some("release-other"),
+        );
+
+        repo.reference(
+            "refs/remotes/team/fork/release-other",
+            head.target().unwrap(),
+            false,
+            "fetch",
+        )
+        .unwrap();
+        assert_links(
+            "https://github.example.test/acme/fork",
+            Some("release-other"),
+        );
+
+        // A tag has no branch page.
+        config.set_str(&merge_key, "refs/tags/v1").unwrap();
+        assert_links("https://github.example.test/acme/fork", None);
+
+        // The upstream is a branch of this repository.
+        config.set_str(&remote_key, ".").unwrap();
+        config
+            .set_str(&merge_key, "refs/heads/release-other")
+            .unwrap();
+        assert_links("https://github.example.test/acme/origin", Some(branch));
+
+        // `gh pr checkout` can store the fork's URL instead of a remote name.
+        config
+            .set_str(
+                &remote_key,
+                "https://test:placeholder@github.example.test/acme/direct.git",
+            )
+            .unwrap();
+        assert_links(
+            "https://github.example.test/acme/direct",
+            Some("release-other"),
+        );
+
+        config.remove(&remote_key).unwrap();
+        config.remove(&merge_key).unwrap();
+        assert_links("https://github.example.test/acme/origin", Some(branch));
+    }
+
+    #[test]
+    fn remote_urls_become_safe_web_links() {
+        for (raw, expected) in [
+            (
+                "https://test:placeholder@example.org/user/repo.git?token=x#y",
+                Some("https://example.org/user/repo"),
+            ),
+            (
+                "http://example.org:8080/user/repo.git/",
+                Some("http://example.org:8080/user/repo"),
+            ),
+            (
+                "https://example.org:8443/a/b/repo",
+                Some("https://example.org:8443/a/b/repo"),
+            ),
+            (
+                "ssh://git@example.org:2222/user/repo.git",
+                Some("https://example.org/user/repo"),
+            ),
+            (
+                "ssh://example.org/user/repo",
+                Some("https://example.org/user/repo"),
+            ),
+            (
+                "git://example.org:9418/user/repo.git",
+                Some("https://example.org/user/repo"),
+            ),
+            (
+                "git@example.org:user/repo.git",
+                Some("https://example.org/user/repo"),
+            ),
+            ("https://example.org", None),
+            ("https://example.org/.git", None),
+            ("git@example.org:", None),
+            ("https:///user/repo", None),
+            ("git@:user/repo", None),
+            ("https://exa mple.org/user/repo", None),
+            ("file:///srv/repo.git", None),
+            ("/srv/repo.git", None),
+            ("", None),
+        ] {
+            assert_eq!(normalize_remote_url(raw).as_deref(), expected, "{raw}");
+        }
+    }
+
+    #[test]
+    fn only_a_checked_out_commit_is_detached() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = Repository::init(dir.path()).unwrap();
+        repo.set_head("refs/heads/trunk").unwrap();
+        repo.remote("origin", "git@github.example.test:acme/origin.git")
+            .unwrap();
+
+        let status = compute_git_status(dir.path()).unwrap().unwrap();
+        assert!(!status.detached);
+        assert_eq!(status.branch.as_deref(), Some("trunk"));
+        assert_eq!(
+            status.remote_branch_url.as_deref(),
+            Some("https://github.example.test/acme/origin/tree/trunk")
+        );
+
+        let dir = tempfile::tempdir().unwrap();
+        let repo = committed_repo(dir.path());
+        repo.remote("origin", "git@github.example.test:acme/origin.git")
+            .unwrap();
+        let commit = repo.head().unwrap().target().unwrap();
+        repo.set_head_detached(commit).unwrap();
+
+        let status = compute_git_status(dir.path()).unwrap().unwrap();
+        assert!(status.detached);
+        assert_eq!(status.branch.as_deref(), Some("HEAD"));
+        assert_eq!(
+            status.remote_branch_url,
+            Some(format!(
+                "https://github.example.test/acme/origin/commit/{commit}"
+            ))
+        );
+    }
+
+    #[test]
+    fn reading_status_leaves_the_index_unchanged() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = committed_repo(dir.path());
+        // Change the file time without changing its contents.
+        File::options()
+            .write(true)
+            .open(dir.path().join("proof.txt"))
+            .unwrap()
+            .set_modified(SystemTime::UNIX_EPOCH + Duration::from_secs(1_000_000_000))
+            .unwrap();
+        let index = repo.path().join("index");
+        let before = fs::read(&index).unwrap();
+
+        let status = compute_git_status(dir.path()).unwrap().unwrap();
+
+        assert!(!status.dirty);
+        assert!(!status.has_untracked);
+        assert_eq!(fs::read(&index).unwrap(), before);
+    }
 }
 
 #[cfg(test)]

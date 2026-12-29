@@ -3,7 +3,7 @@
 What license Marlin has, which licenses a dependency may have, how the check works, and which license texts each installer carries. Read this before you add a dependency or upgrade one across a major version.
 
 **Covers:** `LICENSE`, `THIRD-PARTY-NOTICES.md`, `src-tauri/about.toml`, `src-tauri/licenses/`, `bundle.resources` in `src-tauri/tauri.conf.json`, `scripts/check-licenses.mjs`, `scripts/generate-license-texts.mjs`, `scripts/check-bundled-licenses.mjs`, the "Check dependency licenses" step in `.github/workflows/check.yml`
-**Checked against the code:** 2026-11-19
+**Checked against the code:** 2026-12-29
 
 ## Marlin's license
 
@@ -67,6 +67,8 @@ The folder holds six files:
 - **Rust crates.** cargo-about reads the license files of every crate in the workspace for the target, under the rules in `about.toml`.
 - **More license texts from Rust crates.** The `CRATE_FILES` table in the script names license files that cargo-about leaves out. One kind is a part a crate builds in (code, fonts, data) under a license its label does not name (rule 4). The other is a crate's own license file that cargo-about cannot match, because one file holds several licenses or has an unusual name: cargo-about then prints a text with no copyright line. A file goes in when the target's dependency graph has its crate.
 - **npm packages in the frontend.** Every package [the check](#the-check) counts as shipping, Vite and Rolldown among them. The text is the package's own license file. A package that carries none needs an entry in `TEXT_ELSEWHERE` in the script, which says where its text is.
+
+When you upgrade `libgit2-sys`, compare `libgit2/COPYING` with the folders its `build.rs` compiles from `libgit2/deps/`. `COPYING` includes the full PCRE2 license. The generator reads the licenses for reftable and `xhistogram.c` separately.
 
 cargo-about gives no warning when it leaves a file out. To find such files after a large dependency change, generate the texts, then search them for the copyright lines of each `LICENSE*`, `COPYING*`, and `NOTICE*` file in the crates that ship. A crate whose own license file has no line in the output, or a nested license file of code the crate builds, needs an entry.
 

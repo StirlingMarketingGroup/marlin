@@ -26,11 +26,9 @@ Marlin reads Git status with [libgit2](https://libgit2.org), through the `git2` 
 
 > In addition to the permissions in the GNU General Public License, the authors give you unlimited permission to link the compiled version of this library into combinations with other programs, and to distribute those combinations without any restriction coming from the use of this file. (The General Public License restrictions do apply in other respects; for example, they cover modification of the file, and distribution when not linked into a combined executable.)
 
-Marlin links libgit2 unmodified. The full license, and the licenses of most of the code libgit2 bundles, are in its [`COPYING`](https://github.com/libgit2/libgit2/blob/v1.9.4/COPYING) file. One of them asks for this line:
+Marlin links libgit2 unmodified. The full license, and the licenses of most of the code libgit2 bundles, are in its [`COPYING`](https://github.com/libgit2/libgit2/blob/v2.0.0/COPYING) file. `COPYING` does not name the reftable code (BSD 3-Clause, Google LLC), whose license is in [`deps/reftable/LICENSE`](https://github.com/libgit2/libgit2/blob/v2.0.0/deps/reftable/LICENSE).
 
-> This product includes software developed by Rich Salz.
-
-libgit2 also bundles LibXDiff by Davide Libenzi, under the GNU Lesser General Public License, version 2.1 or later. `COPYING` holds the text of that license but does not name LibXDiff. Most files in libgit2's [`deps/xdiff/`](https://github.com/libgit2/libgit2/tree/v1.9.4/deps/xdiff) folder state it at the top. One file there, `xhistogram.c`, states the Eclipse Distribution License 1.0.
+libgit2 also bundles LibXDiff by Davide Libenzi, under the GNU Lesser General Public License, version 2.1 or later. `COPYING` holds the text of that license but does not name LibXDiff. Most files in libgit2's [`deps/xdiff/`](https://github.com/libgit2/libgit2/tree/v2.0.0/deps/xdiff) folder state it at the top. One file there, `xhistogram.c`, states the Eclipse Distribution License 1.0.
 
 ### OpenSSL (macOS and Linux)
 
