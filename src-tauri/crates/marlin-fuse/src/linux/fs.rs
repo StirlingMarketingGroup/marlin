@@ -4,10 +4,10 @@ use std::sync::Arc;
 use std::time::SystemTime;
 
 use fuser::{
-    BsdFileFlags, Errno, FileAttr, FileHandle, FileType, Filesystem, FopenFlags, Generation,
-    INodeNo, InitFlags, KernelConfig, LockOwner, OpenFlags, Owner, RenameFlags, ReplyAttr,
-    ReplyCreate, ReplyData, ReplyDirectory, ReplyEmpty, ReplyEntry, ReplyOpen, ReplyStatfs,
-    ReplyWrite, Request, TimeOrNow, WriteFlags,
+    Errno, FileAttr, FileHandle, FileType, Filesystem, FopenFlags, Generation, INodeNo, InitFlags,
+    KernelConfig, LockOwner, Mode, OpenFlags, Owner, RenameFlags, ReplyAttr, ReplyCreate,
+    ReplyData, ReplyDirectory, ReplyEmpty, ReplyEntry, ReplyOpen, ReplyStatfs, ReplyWrite, Request,
+    SecurityContext, SetAttr, TimeOrNow, WriteFlags,
 };
 use marlin_vfs::{Attributes, HandleId, IfExists, Kind, NodeId, Vfs};
 
@@ -40,7 +40,9 @@ impl Fs {
 
 impl Filesystem for Fs {
     fn init(&mut self, _req: &Request, config: &mut KernelConfig) -> std::io::Result<()> {
-        // fuser asks the kernel for async reads, big writes, and the max page count only.
+        // Keep the parts of one large O_DIRECT read or write in order.
+        config.remove_capabilities(InitFlags::FUSE_ASYNC_DIO);
+
         // FOPEN_KEEP_CACHE keeps a file's pages across opens. Those pages stay safe only
         // with FUSE_AUTO_INVAL_DATA, which drops them when the modified time or the size
         // changes. A kernel that cannot do that must not be asked to keep pages.
@@ -101,24 +103,14 @@ impl Filesystem for Fs {
         &self,
         _req: &Request,
         ino: INodeNo,
-        _mode: Option<u32>,
-        _uid: Option<u32>,
-        _gid: Option<u32>,
-        size: Option<u64>,
-        _atime: Option<TimeOrNow>,
-        mtime: Option<TimeOrNow>,
-        _ctime: Option<SystemTime>,
+        changes: SetAttr,
         _fh: Option<FileHandle>,
-        _crtime: Option<SystemTime>,
-        _chgtime: Option<SystemTime>,
-        _bkuptime: Option<SystemTime>,
-        _flags: Option<BsdFileFlags>,
         _kill_suid_gid: bool,
         reply: ReplyAttr,
     ) {
         // An open with O_TRUNC arrives as a size of 0. The core cuts a clean file to zero
         // without reading it. The adapter does not ask for FUSE_ATOMIC_O_TRUNC.
-        let mtime = mtime.map(|time| match time {
+        let mtime = changes.mtime.map(|time| match time {
             TimeOrNow::SpecificTime(time) => time,
             TimeOrNow::Now => SystemTime::now(),
         });
@@ -126,7 +118,7 @@ impl Filesystem for Fs {
         let shown = self.shown;
         self.runtime.spawn(async move {
             let node = NodeId(ino.0);
-            match crate::set_attributes(&vfs, node, size, mtime).await {
+            match crate::set_attributes(&vfs, node, changes.size, mtime).await {
                 Ok(attributes) => {
                     let attr = shown.file_attr(node, &attributes);
                     reply.attr(&crate::TTL, &attr);
@@ -277,9 +269,10 @@ impl Filesystem for Fs {
         _req: &Request,
         parent: INodeNo,
         name: &OsStr,
-        _mode: u32,
-        _umask: u32,
+        _mode: Mode,
+        _umask: Mode,
         _owner: Owner,
+        _security_contexts: &[SecurityContext<'_>],
         reply: ReplyEntry,
     ) {
         let name = match crate::utf8_name(name.as_bytes(), crate::Name::New) {
@@ -374,18 +367,19 @@ impl Filesystem for Fs {
         _req: &Request,
         parent: INodeNo,
         name: &OsStr,
-        _mode: u32,
-        _umask: u32,
-        flags: i32,
+        _mode: Mode,
+        _umask: Mode,
+        flags: OpenFlags,
         _kill_suid_gid: bool,
         _owner: Owner,
+        _security_contexts: &[SecurityContext<'_>],
         reply: ReplyCreate,
     ) {
         let name = match crate::utf8_name(name.as_bytes(), crate::Name::New) {
             Ok(name) => name,
             Err(errno) => return reply.error(Errno::from_i32(errno)),
         };
-        let access = crate::open_access(flags);
+        let access = crate::open_access(flags.0);
         let vfs = Arc::clone(&self.vfs);
         let shown = self.shown;
         let flags = self.fopen_flags();

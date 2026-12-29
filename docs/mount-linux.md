@@ -5,7 +5,7 @@
 The helper mounts a Google account, a saved SFTP server, or a saved SMB server through it: see [Providers](mount-helper.md#providers). Marlin mounts each saved Google account by itself when it opens ([The window](mount-helper.md#the-window)); #692 and #695 add saved SFTP and SMB servers.
 
 **Covers:** `src-tauri/crates/marlin-fuse/` except its macOS half (`src/macos.rs`, `src/macos/`, `test-on-mac.sh`), and the adapter wiring in `src-tauri/crates/marlin-mount/src/adapter.rs`
-**Checked against the code:** 2026-12-01
+**Checked against the code:** 2026-12-29
 
 The design is in [decision 0001](decisions/0001-mount-architecture.md), choices 2 and 6.
 
@@ -19,7 +19,7 @@ The design is in [decision 0001](decisions/0001-mount-architecture.md), choices 
 | `tests/mount.rs`    | Tests that mount for real. They are marked `#[ignore]`, and `test-in-docker.sh` runs them.                                                                                                                                      |
 | `test-in-docker.sh` | Runs every test in a container, as a user who is not root.                                                                                                                                                                      |
 
-- The crate is the only one that imports `fuser`. The version is pinned exactly (`=0.19.0`), because `fuser` changes its `Filesystem` trait between releases (risk 8 in decision 0001).
+- The crate is the only one that imports `fuser`. [`Cargo.toml`](../src-tauri/crates/marlin-fuse/Cargo.toml) pins its exact version, because `fuser` changes its `Filesystem` trait between releases (risk 8 in decision 0001).
 - The Linux code and `fuser` are behind `cfg(target_os = "linux")`. A Mac compiles the macOS half of the crate, so it never checks this code. The CI check runs on Linux and does. To check it from a Mac, run `rustup target add x86_64-unknown-linux-gnu` once, then `cargo check -p marlin-fuse --all-targets --target x86_64-unknown-linux-gnu` in `src-tauri/`. That does not work for `marlin-mount`: it links the Google Drive provider, whose TLS code is C and needs a Linux C compiler. `test-in-docker.sh` compiles and tests the helper's Linux half.
 - The build links no libfuse. `fuser` speaks the kernel protocol itself and runs `fusermount3` to mount.
 
@@ -42,6 +42,7 @@ The `.deb` and `.rpm` packages depend on `fuse3` (`src-tauri/tauri.conf.json`). 
 - **Times.** Access and change times repeat the modified time. The adapter leaves `statx` out, so a file shows no creation time.
 - **Caching.** The kernel may reuse a name and its attributes for 1 second.
 - **File bytes stay cached across opens.** The adapter answers each open with `FOPEN_KEEP_CACHE`, so a preview and a thumbnailer that open the same file fetch it once. It also asks the kernel for `FUSE_AUTO_INVAL_DATA` when the mount starts. With that flag the kernel checks a file's size and modified time before it serves cached bytes, and drops them when either changed. `fuser` does not ask for that flag by itself. On a kernel without it, the adapter does not keep the bytes. An open within about 6 seconds of a change on the remote can still get the old bytes: the core reuses a listing and a node's attributes for up to 5 seconds, and the kernel keeps its answer for 1 second. The kernel asks for the attributes of a file that is being read at most once a second. The core asks the provider for them at most once in 5 seconds ([Rules the core keeps](mount-core.md#rules-the-core-keeps)).
+- **Direct I/O stays in order.** An app can open a file with `O_DIRECT`. The adapter disables `fuser`'s default `FUSE_ASYNC_DIO` flag so the kernel sends the parts of a large direct read or write one at a time.
 - **Node IDs.** An inode number is the core's node ID, and a file handle is the core's handle ID. The kernel's forget calls go straight to the core ([decision 0002](decisions/0002-node-ids-follow-lookup-counts.md)).
 - **Listings.** A folder lists `.` and `..` first. `..` carries the inode number `0xffffffff`, which is libfuse's value for "not known": the core keeps no parent for a node.
 - **Free space.** `statfs` reports the provider's total and free bytes in 4,096-byte blocks. The core reuses the provider's answer for 30 seconds.
@@ -151,4 +152,4 @@ Known limits:
 - `mknod` answers `ENOSYS`, so no FIFO, socket, or device can be made. An app that makes a file with `open` reaches `create`.
 - In a folder the provider marks read-only, the kernel also refuses a normal user's rename and remove, before the provider sees them. On Google Drive that refuses one thing Drive allows: renaming a file the account may edit inside a folder it may only view. So a save that writes a new file and renames it over that file fails there, while a save that writes the file in place works. A new file the remote refused, in a folder the provider later marked read-only, cannot be moved or removed there by a normal user either: copy it out, then discard it from the app ([decision 0011](decisions/0011-read-only-folders.md)).
 - A modified time set on a folder, or on a file that is not in the spool, succeeds and changes nothing. So `touch` on a file that has uploaded keeps its old time: see `set_modified` in [Mount core](mount-core.md#what-an-adapter-calls).
-- Run as root, `fuser` mounts without `fusermount3`, and the mount's type is `fuse` with no subtype. The helper is a per-user process and is not meant to run as root.
+- Run as root, `fuser` mounts without `fusermount3`. The helper is a per-user process and is not meant to run as root.
